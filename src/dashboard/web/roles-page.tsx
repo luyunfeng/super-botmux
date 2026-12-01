@@ -795,6 +795,29 @@ function RolesPage(props: { tab: RolesTab }) {
                 />
                 <small>仅对该群新建话题生效；留空继承 Agent 配置。</small>
               </section>}
+              {[
+                { label: 'identity', parts: ['intake', 'steward', 'engineer'] },
+                { label: 'protocol', parts: ['decision', 'handoff'] },
+              ].map(({ label, parts }) => (
+                <div key={label} className="roles-editor-inject" role="group" aria-label={tr(`roles.superAgent.${label}`)}>
+                  <span className="roles-field-label">{tr(`roles.superAgent.${label}`)}</span>
+                  {parts.map(part => {
+                    const text = tr(`roles.superAgent.${part}.text`);
+                    const draft = editingContent ? `${editingContent}\n\n${text}` : text;
+                    return (
+                      <button
+                        key={part}
+                        type="button"
+                        title={text}
+                        disabled={roleSaving || editingContent.includes(text) || byteLength(draft) > MAX_ROLE_BYTES}
+                        onClick={() => setEditingContent(draft)}
+                      >
+                        {tr(`roles.superAgent.${part}`)}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
               <textarea
                 id="roles-editor-textarea"
                 placeholder={tr('roles.editorPlaceholder')}

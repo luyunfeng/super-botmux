@@ -100,6 +100,7 @@ const BOT_FIELD_FLAGS: Record<string, keyof SetupBotFlags> = {
 
 export const SETUP_CLI_USAGE = `botmux setup — 脚本化（非 TUI）用法
 
+  botmux setup squad <管理员邮箱> <群 oc_ID> [项目目录] [--plan]
   botmux setup list [--json]
       列出已配置机器人（--json 输出完整字段，secret 脱敏）。
 

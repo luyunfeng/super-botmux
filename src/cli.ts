@@ -24148,6 +24148,25 @@ switch (command) {
     // 带子命令（list/add/configure/edit/remove/help）走脚本化非 TUI 模式；空参数 / 纯
     // flag（如 --no-open-platform-auto / --lang en）保持原交互 TUI，向后兼容。
     const setupArgs = process.argv.slice(3);
+    if (setupArgs[0] === 'squad') {
+      const { setupSuperSquad } = await import('./setup/super-squad.js');
+      const { resolveRoleFile, writeRoleFile } = await import('./core/role-resolver.js');
+      try {
+        await setupSuperSquad(setupArgs.slice(1), {
+          list: loadBotsJson,
+          add: async args => {
+            await cmdSetupScripted(args);
+            if (process.exitCode) throw new Error('飞书接入未完成，请按上方提示恢复后重新运行。');
+          },
+          hasRole: (app, chat) => resolveRoleFile(app, chat) !== null,
+          saveRole: writeRoleFile,
+        });
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+      break;
+    }
     const cleanSetupArgs = setupArgs.filter((a, i) => {
       if (a === '--lang' || a.startsWith('--lang=')) return false;
       if (i > 0 && setupArgs[i - 1] === '--lang') return false;
