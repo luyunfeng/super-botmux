@@ -24381,7 +24381,7 @@ switch (command) {
       try {
         await setupSuperSquad(setupArgs.slice(1), {
           list: loadBotsJson,
-          add: async args => {
+          configure: async args => {
             await cmdSetupScripted(args);
             if (process.exitCode) throw new Error('飞书接入未完成，请按上方提示恢复后重新运行。');
           },
@@ -24417,6 +24417,11 @@ switch (command) {
     break;
   }
   case 'clone': await cmdClone(process.argv.slice(3)); break;
+  case 'personal': {
+    try { await (await import('./cli/personal-agenda.js')).personalAgenda(process.argv.slice(3), () => loadBotsJson().filter(bot => bot.name === 'super-steward').flatMap(bot => bot.allowedChatGroups ?? [])); }
+    catch (err) { console.error(err instanceof Error ? err.message.split('\n')[0] : String(err)); process.exitCode = 1; }
+    break;
+  }
   case 'secretary': {
     const { parseSecretaryV2Args, SECRETARY_V2_ROUTE, SECRETARY_V2_USAGE } = await import('./secretary-v2/cli.js');
     const argv = process.argv.slice(3);

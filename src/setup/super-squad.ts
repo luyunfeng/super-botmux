@@ -1,3 +1,5 @@
+import { parseArgs } from 'node:util';
+import { resolveCliSelection } from './cli-selection.js';
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -12,20 +14,23 @@ const members = [
   },
 ];
 
-export const squadUsage = 'botmux setup squad <管理员邮箱> <群 oc_ID> [项目目录] [--plan]';
+export const squadUsage = 'botmux setup squad <管理员邮箱> <群 oc_ID> [项目目录] [--lead-cli <key>] [--steward-cli <key>] [--plan]';
 
 interface SquadBot {
   name?: string;
   larkAppId: string;
   defaultWorkingDir?: string;
   backendType?: string;
+  cliId?: string;
+  wrapperCli?: string;
+  cliLaunchMode?: string;
   allowedUsers?: string[];
   allowedChatGroups?: string[];
 }
 
 interface SquadServices {
   list(): SquadBot[];
-  add(args: string[]): Promise<void>;
+  configure(args: string[]): Promise<void>;
   hasRole(appId: string, chat: string): boolean;
   saveRole(appId: string, chat: string, role: string): void;
 }
@@ -35,30 +40,48 @@ export async function setupSuperSquad(argv: string[], services: SquadServices): 
     console.log(squadUsage);
     return;
   }
-  const args = argv.filter(arg => arg !== '--plan');
+  const { positionals: args, values } = parseArgs({ args: argv, allowPositionals: true, options: {
+    'lead-cli': { type: 'string' }, 'steward-cli': { type: 'string' }, plan: { type: 'boolean' },
+  } });
+  for (const key of [values['lead-cli'], values['steward-cli']]) {
+    if (key !== undefined) resolveCliSelection(key);
+  }
   const [owner, chat, directory = '.'] = args;
   if (args.length < 2 || args.length > 3 || !/^[^@,\s]+@[^@,\s]+\.[^@,\s]+$/.test(owner) || !/^oc_[\w-]{1,128}$/.test(chat)) {
     throw new Error(squadUsage);
   }
   const project = resolve(directory);
   if (!statSync(project).isDirectory()) throw new Error('项目路径须为目录');
-  const preview = argv.includes('--plan');
+  const preview = values.plan;
   for (const member of members) {
-    console.log(`${member.title} (${member.name}) · Codex · Herdr · ${project}\n${member.role}`);
+    const steward = member.name === 'super-steward';
+    const requested = steward ? values['steward-cli'] : values['lead-cli'];
+    const existing = services.list().find(entry => entry.name === member.name);
+    const cli = requested ?? existing?.cliId ?? (steward ? 'doubao' : 'antigravity');
+    console.log(`${member.title} (${member.name}) · ${cli} · Herdr · ${project}\n${member.role}`);
     if (preview) continue;
-    let bot = services.list().find(entry => entry.name === member.name);
+    let bot = existing;
     if (bot && (bot.defaultWorkingDir !== project || bot.backendType !== 'herdr' ||
       !bot.allowedUsers?.includes(owner) || !bot.allowedChatGroups?.includes(chat))) {
       throw new Error(`${member.name} 已有其他绑定，请在 Dashboard 核对。`);
     }
     if (!bot) {
-      await services.add(['add', '--create-app', '--name', member.name, '--app-name', member.title,
-        '--cli', 'codex', '--backend', 'herdr', '--default-working-dir', project,
+      await services.configure(['add', '--create-app', '--name', member.name, '--app-name', member.title,
+        '--cli', cli, '--backend', 'herdr', '--default-working-dir', project,
         '--allowed-users', owner, '--allowed-chat-groups', chat]);
       bot = services.list().find(entry => entry.name === member.name);
       if (!bot) throw new Error(`未找到刚创建的 ${member.name}`);
+    } else {
+      const changes: string[] = [];
+      if (requested) {
+        const selected = resolveCliSelection(requested);
+        if (bot.cliId !== selected.cliId || bot.wrapperCli !== selected.wrapperCli || bot.cliLaunchMode !== selected.cliLaunchMode) {
+          changes.push('--cli', requested);
+        }
+      }
+      if (changes.length) await services.configure(['edit', bot.larkAppId, ...changes]);
     }
     if (!services.hasRole(bot.larkAppId, chat)) services.saveRole(bot.larkAppId, chat, member.role);
   }
-  if (!preview) console.log('小队配置已就绪。将两个机器人加入目标飞书群，确认 daemon 已启动，然后 @小队接单人 发起任务。');
+  if (!preview) console.log('小队配置已就绪。将两个机器人加入目标飞书群，确认 daemon 已启动，在与管家的私聊发送 /secretary on 绑定主人。个人终端运行 botmux personal watch 可主动巡检。');
 }

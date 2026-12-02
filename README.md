@@ -1,19 +1,45 @@
 # super-botmux
 
-super-botmux 内置一支两人小队。你在飞书里把任务交给接单人，管家负责快查和回传证据，两位成员在 Herdr 中运行 Codex。每个新话题都有自己的终端会话，你可以回到电脑继续跟进。
+super-botmux 内置一支两人小队。你在飞书里把任务交给接单人，管家负责快查和回传证据，两位成员各自在 Herdr 中运行所选 CLI。每个新话题都有自己的终端会话，你可以回到电脑继续跟进。
 
 ## 接入你的第一支小队
 
-在本机安装并登录 Codex，准备好 Herdr 和一个能添加机器人的飞书群。从本仓库安装依赖后，运行下方命令。把邮箱、群 ID 和目录替换为自己的值。
+在本机安装并登录两位成员使用的 CLI（新建默认接单人用 Antigravity、管家用 Doubao），准备好 Herdr 和一个能添加机器人的飞书群。从本仓库安装依赖后，运行下方命令。把邮箱、群 ID 和目录替换为自己的值。
 
 ```bash
-bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project --plan
-bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project
+bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project --lead-cli codex --steward-cli doubao --plan
+bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project --lead-cli codex --steward-cli doubao
 ```
 
 第一条预览分工。第二条通过 botmux 的飞书应用创建流程配置两位成员，按提示完成授权。两者共用项目目录，各自绑定群角色和 Herdr 后端。重跑会复用匹配的本地绑定，并保留已编辑的群角色。
 
 将两个机器人加入目标群。如 daemon 尚未运行，执行 `bun src/cli.ts start`。先发“@小队接单人 请说明这个项目的入口”，再在该话题里追问。默认每个新话题在名为 `botmux` 的 Herdr 会话中新建工作区。[Herdr 放置方式](docs-site/docs/zh/tmux.md)
+
+## 让管家主动发现遗漏
+
+在和小队管家的私聊里发送 `/secretary on` 绑定主人。运行下方个人巡检后，管家会检查小队已绑定的群。顶层任务五分钟无人认领才进入“疑似漏单”；话题中有明确认领或完成回复会排除该项。相同原消息只触发一次漏单提醒。主人私聊绑定和个人身份授权相互独立。[秘书总账](docs/secretary.md)
+
+本地重放模拟飞书群：
+
+```bash
+bun run test test/personal-agenda.test.ts -t 模拟飞书群
+```
+
+已有小队重跑时，省略角色 CLI 参数会沿用现有绑定；显式指定的 CLI 通过原生 setup edit 更新。
+
+## 个人飞书管家
+
+在个人终端运行，可查看已授权账号的日历、分配给自己的待办、待审批、标记、近 48 小时的私聊和跨群 @ 消息。摘要按时间排列，未给时间的单列在末尾。消息里的请求会标成“待核对”，保留原消息链接；“明天 10:00 前”等带明确日期和时刻的截止时间按消息发送日期计算。
+
+```bash
+bun src/cli.ts personal brief          # 查看一次个人时间线
+bun src/cli.ts personal watch          # 前台每 5 分钟检查，提醒写到本地终端
+bun src/cli.ts personal watch --notify-self  # 同样的巡检，提醒私发给当前授权用户
+```
+
+默认使用 `luyunfeng-llm-wiki`；可用 `--profile` 选择自己的飞书身份。本人私聊投递需要该应用能向本人发消息。按北京时间 09:00 和 18:00 起分别生成早晚报，会议提前 15 分钟、任务截止提前 24 小时及 1 小时进入提醒窗口。首次启动在窗口内会补发当前档。12:00–14:00 和 22:00–08:00 静默。前台进程需保持运行，Ctrl-C 停止。已提醒记录按用户、来源和截止时间保存在本地；改期重新计算，快照中已完成的任务跳过。
+
+摘要会标明授权或分页造成的覆盖缺口。个人监控和群秘书分别开启，个人摘要只在个人终端或本人的飞书私聊交付。
 
 ## 给你的群配一个 Super Agent
 
@@ -27,7 +53,7 @@ bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project
 
 例如，同一个群里有一位接单人和一位管家。你问“上次评审决定了什么”，管家查到原文后直接回复你。你问“根据上次评审更新方案”，管家把原文交回接单人，由接单人修改并交付。配置时把搭档、可查询的数据源和交付位置写进各自的角色草稿。
 
-本版编辑的是群角色指令。实际协作还需要配置能接收消息的机器人和相应的工具权限；主动巡检还需要单独配置定时任务。角色如何进入会话见[角色说明](docs-site/docs/zh/roles.md)。
+本版编辑的是群角色指令。实际协作还需要配置能接收消息的机器人和相应的工具权限；主动发现群消息需运行个人巡检；定点早晚报需另配定时任务。角色如何进入会话见[角色说明](docs-site/docs/zh/roles.md)。
 
 ## 从源码开始
 

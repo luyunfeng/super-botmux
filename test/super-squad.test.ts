@@ -14,7 +14,7 @@ it('previews without provisioning and resumes a partially created squad without 
     });
   });
   const services = {
-    list: () => bots, add,
+    list: () => bots, configure: add,
     hasRole: (id: string, chat: string) => roles.has(id + chat),
     saveRole: (id: string, chat: string, role: string) => { roles.set(id + chat, role); },
   };
@@ -30,4 +30,18 @@ it('previews without provisioning and resumes a partially created squad without 
   expect(roles.get('cli_0oc_test')).toBe('custom');
   expect(add).toHaveBeenCalledTimes(3);
   await expect(setupSuperSquad([args[0], 'oc_other'], services)).rejects.toThrow('已有其他绑定');
+});
+
+it('validates both CLI choices before creating bots and migrates only the requested existing role', async () => {
+  const args = ['owner@example.com', 'oc_test'];
+  const list = () => ['super-lead','super-steward'].map(name => ({
+    name, larkAppId: name, cliId: 'codex', defaultWorkingDir: process.cwd(), backendType: 'herdr',
+    allowedUsers: [args[0]], allowedChatGroups: [args[1]],
+  }));
+  const services = { list, configure: vi.fn(), hasRole: () => true, saveRole: vi.fn() };
+  await expect(setupSuperSquad([...args,'--steward-cli','bogus'], services)).rejects.toThrow('未知 CLI');
+  expect(services.configure).not.toHaveBeenCalled();
+  await setupSuperSquad([...args,'--steward-cli','doubao'], services);
+  expect(services.configure.mock.calls).toEqual([[['edit','super-steward','--cli','doubao']]]);
+  expect(services.saveRole).not.toHaveBeenCalled();
 });
