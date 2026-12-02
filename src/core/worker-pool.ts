@@ -33922,6 +33922,13 @@ function setupWorkerHandlers(
         }
         if (managedAuxUiSuppressed(msg.turnId)) break;
         if (!msg.userText.trim() && !msg.assistantText.trim()) break;
+        if (ds.adoptBoardHandoff) {
+          const brief = (value: string, limit: number) => Array.from(value.trim().replace(/\s+/g, ' ')).slice(0,limit).join('');
+          const lines = ['接管摘要', msg.userText.trim() && '上一轮任务：' + brief(msg.userText,160),
+            msg.assistantText.trim() && '最近回复摘录：' + brief(msg.assistantText,360)];
+          await scopedReply(lines.filter(Boolean).join('\n'), 'text', msg.turnId);
+          break;
+        }
         const assistantText = await prepareLocalReplyImages(ds, msg.assistantText, { omitImages: false }, ownsLifecycleMutation);
         if (!ownsLifecycleMutation()) break;
         const recipientOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId);

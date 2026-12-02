@@ -86,6 +86,8 @@ export type TurnTerminalCarrier = {
  *  in the ImAdapter implementation (e.g. Map<string, ImRenderState>
  *  inside LarkImAdapter), NOT on this type. */
 export interface DaemonSession {
+  /** Present for the initial handoff from a manually refreshed group board. */
+  adoptBoardHandoff?: boolean;
   session: Session;
   worker: ChildProcess | null;   // fork'd worker process
   /** User-visible final replies that the daemon accepted from a worker but has

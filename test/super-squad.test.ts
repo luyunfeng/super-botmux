@@ -45,3 +45,14 @@ it('validates both CLI choices before creating bots and migrates only the reques
   expect(services.configure.mock.calls).toEqual([[['edit','super-steward','--cli','doubao']]]);
   expect(services.saveRole).not.toHaveBeenCalled();
 });
+
+it('clears only the lead default directory when enabling roaming for an existing squad', async () => {
+  const args = ['owner@example.com','oc_test'];
+  const bots = ['super-lead','super-steward'].map(name => ({
+    name, larkAppId:name, cliId:'codex', defaultWorkingDir:process.cwd(), backendType:'herdr',
+    allowedUsers:[args[0]], allowedChatGroups:[args[1]],
+  }));
+  const services = { list:()=>bots, configure:vi.fn(), hasRole:()=>true, saveRole:vi.fn() };
+  await setupSuperSquad([...args,'--roaming-lead'],services);
+  expect(services.configure.mock.calls).toEqual([[['edit','super-lead','--default-working-dir','-']]]);
+});

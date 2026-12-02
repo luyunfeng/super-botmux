@@ -5958,6 +5958,19 @@ export async function handleCommand(
 
       case '/adopt': {
         const adoptArgs = message.content.replace(/^\/adopt\s*/i, '').trim();
+        if (adoptArgs === 'board') {
+          if (!ds || ds.chatType !== 'group' || !message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
+            await replyHere('请由群内有操作权限的成员安装接管卡。');
+            break;
+          }
+          if (adoptSandboxBlocked(getBot(ds.larkAppId).config, ds.session)) {
+            await replyHere(t('cmd.adopt.sandbox_blocked', undefined, loc));
+            break;
+          }
+          const { installAdoptBoard } = await import('../im/lark/adopt-board.js');
+          await installAdoptBoard(ds.larkAppId, ds.chatId);
+          break;
+        }
         if (ds && isSessionTransferring(ds)) {
           await replyTransferInProgress(replyHere, loc);
           break;
@@ -8347,17 +8360,18 @@ export async function startAdoptSession(
   ds: DaemonSession,
   deps: CommandHandlerDeps,
   larkAppId?: string,
-): Promise<void> {
+  handoff?: string,
+): Promise<boolean> {
   if (ds.session.cliInstanceBinding) throw new Error('A bound Codex instance session cannot adopt an external process; use a new session');
   const sessionReply = (rid: string, content: string, msgType?: string) =>
     deps.sessionReply(rid, content, msgType, larkAppId);
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   if (isSessionTransferring(ds)) {
     await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);
-    return;
+    return false;
   }
 
-  if (await blockRiffTakeover(ds, sessionReply)) return;
+  if (await blockRiffTakeover(ds, sessionReply)) return false;
 
   const orca = isOrcaAdoptTarget(target);
   const zellij = !orca && isZellijAdoptTarget(target);
@@ -8372,7 +8386,7 @@ export async function startAdoptSession(
     });
     if (occupied) {
       await sessionReply(sessionAnchorId(ds), t('cmd.adopt.target_exited', undefined, loc));
-      return;
+      return false;
     }
   }
 
@@ -8390,12 +8404,12 @@ export async function startAdoptSession(
     : adoptBotCfg.cliRuntime?.executable;
   if (adoptSandboxBlocked(adoptBotCfg, ds.session)) {
     await sessionReply(sessionAnchorId(ds), t('cmd.adopt.sandbox_blocked', undefined, loc));
-    return;
+    return false;
   }
 
   // A session still on the repo-select gate can't be adopted in place — refuse
   // and offer a one-tap close so the user retires it and re-adopts cleanly.
-  if (await blockTakeoverWhilePendingRepo(ds, sessionReply)) return;
+  if (await blockTakeoverWhilePendingRepo(ds, sessionReply)) return false;
 
   const valid = orca
     ? validateOrcaAdoptTarget(target) === 'alive'
@@ -8409,7 +8423,7 @@ export async function startAdoptSession(
     : validateAdoptTarget(target, adoptRuntimeExecutable);
   if (!valid) {
     await sessionReply(sessionAnchorId(ds), t('cmd.adopt.target_exited', undefined, loc));
-    return;
+    return false;
   }
 
   const project = target.cwd.split('/').pop() || target.cwd;
@@ -8447,22 +8461,23 @@ export async function startAdoptSession(
   });
   if (adopted.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
-    return;
+    return false;
   }
   if (adopted.status === 'rejected') {
     await sessionReply(adopted.anchor, '外部会话未成功接入，请检查接入限制后重试。');
-    return;
+    return false;
   }
   if (adopted.status === 'pending') {
     await sessionReply(
       adopted.anchor,
       '当前 Codex App 仍有未结算消息，不能切换到外部会话；请等待本轮完成或先关闭会话。',
     );
-    return;
+    return false;
   }
 
   const cliName = sessionCliDisplayName(ds);
-  await sessionReply(sessionAnchorId(ds), t('cmd.adopt.success', { cliName, project, pane }, loc));
+  await sessionReply(sessionAnchorId(ds), handoff ?? t('cmd.adopt.success', { cliName, project, pane }, loc));
+  return true;
 }
 
 /** Cap on resume candidates surfaced by the /adopt picker. Kept at the legacy

@@ -14,7 +14,7 @@ const members = [
   },
 ];
 
-export const squadUsage = 'botmux setup squad <管理员邮箱> <群 oc_ID> [项目目录] [--lead-cli <key>] [--steward-cli <key>] [--plan]';
+export const squadUsage = 'botmux setup squad <管理员邮箱> <群 oc_ID> [项目目录] [--lead-cli <key>] [--steward-cli <key>] [--roaming-lead] [--plan]';
 
 interface SquadBot {
   name?: string;
@@ -41,7 +41,7 @@ export async function setupSuperSquad(argv: string[], services: SquadServices): 
     return;
   }
   const { positionals: args, values } = parseArgs({ args: argv, allowPositionals: true, options: {
-    'lead-cli': { type: 'string' }, 'steward-cli': { type: 'string' }, plan: { type: 'boolean' },
+    'roaming-lead': { type: 'boolean' }, 'lead-cli': { type: 'string' }, 'steward-cli': { type: 'string' }, plan: { type: 'boolean' },
   } });
   for (const key of [values['lead-cli'], values['steward-cli']]) {
     if (key !== undefined) resolveCliSelection(key);
@@ -55,24 +55,25 @@ export async function setupSuperSquad(argv: string[], services: SquadServices): 
   const preview = values.plan;
   for (const member of members) {
     const steward = member.name === 'super-steward';
+    const roaming = !steward && values['roaming-lead'];
     const requested = steward ? values['steward-cli'] : values['lead-cli'];
     const existing = services.list().find(entry => entry.name === member.name);
     const cli = requested ?? existing?.cliId ?? (steward ? 'doubao' : 'antigravity');
-    console.log(`${member.title} (${member.name}) · ${cli} · Herdr · ${project}\n${member.role}`);
+    console.log(`${member.title} (${member.name}) · ${cli} · Herdr · ${roaming ? '接管时跟随现场目录' : project}\n${member.role}`);
     if (preview) continue;
     let bot = existing;
-    if (bot && (bot.defaultWorkingDir !== project || bot.backendType !== 'herdr' ||
+    if (bot && ((!roaming && bot.defaultWorkingDir !== project && (steward || bot.defaultWorkingDir !== undefined)) || bot.backendType !== 'herdr' ||
       !bot.allowedUsers?.includes(owner) || !bot.allowedChatGroups?.includes(chat))) {
       throw new Error(`${member.name} 已有其他绑定，请在 Dashboard 核对。`);
     }
     if (!bot) {
       await services.configure(['add', '--create-app', '--name', member.name, '--app-name', member.title,
-        '--cli', cli, '--backend', 'herdr', '--default-working-dir', project,
+        '--cli', cli, '--backend', 'herdr', ...(roaming ? [] : ['--default-working-dir', project]),
         '--allowed-users', owner, '--allowed-chat-groups', chat]);
       bot = services.list().find(entry => entry.name === member.name);
       if (!bot) throw new Error(`未找到刚创建的 ${member.name}`);
     } else {
-      const changes: string[] = [];
+      const changes: string[] = roaming && bot.defaultWorkingDir ? ['--default-working-dir', '-'] : [];
       if (requested) {
         const selected = resolveCliSelection(requested);
         if (bot.cliId !== selected.cliId || bot.wrapperCli !== selected.wrapperCli || bot.cliLaunchMode !== selected.cliLaunchMode) {

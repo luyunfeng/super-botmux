@@ -187,6 +187,7 @@ import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 // ─── Types ────────────────────────────────────────────────────────────────
 
 export interface CardHandlerDeps {
+  adoptBoard?: (data: CardActionData, app: string) => Promise<unknown>;
   activeSessions: Map<string, DaemonSession>;
   sessionReply: (rootId: string, content: string, msgType?: string, larkAppId?: string, turnId?: string, opts?: WorkerSessionReplyOptions) => Promise<string>;
   lastRepoScan: Map<string, ProjectInfo[]>;
@@ -1760,6 +1761,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
+  if (value?.action === 'adopt_board' && larkAppId) return deps.adoptBoard?.(data, larkAppId);
   if (value?.action === 'preview_card_action') {
     const ds = getSessionByActionValue(activeSessions, undefined, larkAppId, value.session_id, value.action);
     if (!ds || !larkAppId || !operatorOpenId || !cardMessageId || typeof value.card_key !== 'string'

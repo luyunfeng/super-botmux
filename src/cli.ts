@@ -24417,6 +24417,13 @@ switch (command) {
     break;
   }
   case 'clone': await cmdClone(process.argv.slice(3)); break;
+  case '__adopt-board-scan': {
+    const { discoverHerdrAdoptableSessions } = await import('./core/session-discovery.js');
+    const cli = process.argv[3] as import('./adapters/cli/types.js').CliId;
+    if (!cli) throw new Error('missing board CLI');
+    process.stdout.write(JSON.stringify(discoverHerdrAdoptableSessions(cli,process.argv[4],true)));
+    break;
+  }
   case 'personal': {
     try { await (await import('./cli/personal-agenda.js')).personalAgenda(process.argv.slice(3), () => loadBotsJson().filter(bot => bot.name === 'super-steward').flatMap(bot => bot.allowedChatGroups ?? [])); }
     catch (err) { console.error(err instanceof Error ? err.message.split('\n')[0] : String(err)); process.exitCode = 1; }
