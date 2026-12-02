@@ -1,5 +1,9 @@
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
-import { readPersonalAgenda, agendaBrief, agendaNotices } from '../src/cli/personal-agenda.js';
+import { readPersonalAgenda, agendaBrief, agendaNotices, deliverAgendaNotices } from '../src/cli/personal-agenda.js';
 
 it('summarizes the private timeline across conversations and renews reminders only when the deadline changes', async () => {
   const now = Date.parse('2026-12-02T09:30:00+08:00');
@@ -38,7 +42,23 @@ it('模拟飞书群：漏单发现、重放去重、认领和完结静默', asyn
   const notices = await scan();
   expect(notices).toHaveLength(1);
   expect(notices[0].text).toContain(root.content);
-  expect(await scan()).toEqual(notices);
+  const dir = mkdtempSync(join(tmpdir(), 'simulated-lark-'));
+  const sent: string[] = [];
+  const poll = async () => {
+    const db = openDatabaseSyncOrThrow(join(dir, 'receipts.db'));
+    try { await deliverAgendaNotices(db, ['oc_demo'], await scan(), now, async text => { sent.push(text); }); }
+    finally { db.close(); }
+  };
+  try {
+    await poll();
+    await poll(); // Restart with the same receipt database and replay the event.
+    expect(sent).toHaveLength(1);
+    response = '我来负责。';
+    await poll();
+    response = '已完成。';
+    await poll();
+    expect(sent).toHaveLength(1);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
   response = '我来负责。';
   expect(await scan()).toEqual([]);
   response = '已完成。';

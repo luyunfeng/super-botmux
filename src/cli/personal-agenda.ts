@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs, promisify } from 'node:util';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
-import { openDatabaseSyncOrThrow } from '../services/sqlite-compat.js';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../services/sqlite-compat.js';
 
 const run = promisify(execFile);
 const hour = 3_600_000;
@@ -180,13 +180,25 @@ ${kind}（${group.length} 项，未提供时间）`);
   return lines.join('\n') || '当前没有待汇总事项';
 }
 
+export async function deliverAgendaNotices(db: DatabaseSyncLike, receiver: string[], notices: ReturnType<typeof agendaNotices>,
+  now: number, send: (text: string, id: string) => Promise<void>) {
+  db.exec('CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, sent INTEGER NOT NULL)');
+  for (const notice of notices) {
+    const id = createHash('sha256').update(JSON.stringify([...receiver, notice.key])).digest('hex').slice(0, 40);
+    if (db.prepare('SELECT 1 FROM receipts WHERE id=?').get(id)) continue;
+    await send(notice.text, id);
+    db.prepare('INSERT OR IGNORE INTO receipts VALUES (?,?)').run(id, now);
+  }
+  db.prepare('DELETE FROM receipts WHERE sent < ?').run(now - 7 * 24 * hour);
+}
+
 export async function personalAgenda(argv: string[], squadGroups: () => string[]) {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
-    profile: { type: 'string', default: 'luyunfeng-llm-wiki' }, 'notify-self': { type: 'boolean' }, help: { type: 'boolean' },
+    profile: { type: 'string', default: 'luyunfeng-llm-wiki' }, 'notify-self': { type: 'boolean' }, once: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   const [mode = 'brief'] = positionals;
-  if (values.help) { console.log('botmux personal brief|watch [--profile NAME] [--notify-self]'); return; }
-  if (!['brief','watch'].includes(mode) || positionals.length > 1 || (values['notify-self'] && mode !== 'watch')) throw new Error('请使用 personal --help 查看参数');
+  if (values.help) { console.log('botmux personal brief|watch [--profile NAME] [--notify-self] [--once]'); return; }
+  if (!['brief','watch'].includes(mode) || positionals.length > 1 || ((values['notify-self'] || values.once) && mode !== 'watch')) throw new Error('请使用 personal --help 查看参数');
   if (process.env.BOTMUX_CHAT_ID || process.env.BOTMUX_SESSION_ID) throw new Error('请在个人终端运行');
   const profile = values.profile!;
   async function lark(args: string[]) {
@@ -211,22 +223,23 @@ export async function personalAgenda(argv: string[], squadGroups: () => string[]
   const dir = join(resolveBotmuxDataDir(), 'personal-agenda');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const db = openDatabaseSyncOrThrow(join(dir, 'receipts.db'));
-  db.exec('CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, sent INTEGER NOT NULL)');
   try {
     for (;;) {
       if (await identity() !== owner) throw new Error('飞书身份已变更，请重新启动个人巡检');
-      const now = Date.now();
-      const snapshot = await readPersonalAgenda(read, owner, now, groups);
+      const snapshot = await readPersonalAgenda(read, owner, Date.now(), groups);
       if (snapshot.errors.length) console.error(snapshot.errors.join('，'));
-      for (const notice of agendaNotices(snapshot, now)) {
-        const id = createHash('sha256').update(JSON.stringify([profile,owner,values['notify-self'] || false,notice.key])).digest('hex').slice(0,40);
-        if (db.prepare('SELECT 1 FROM receipts WHERE id=?').get(id)) continue;
-        if (values['notify-self']) {
-          try { await lark(['im','+messages-send','--as','bot','--user-id',owner,'--text',notice.text.slice(0,9000),'--idempotency-key',id]); } catch { console.error('本人私聊投递失败，下轮重试'); continue; }
-        } else console.log(notice.text);
-        db.prepare('INSERT OR IGNORE INTO receipts VALUES (?,?)').run(id, now);
+      const now = Date.now();
+      const notify = values['notify-self'] === true;
+      try {
+        await deliverAgendaNotices(db, [profile,owner,notify ? 'dm' : 'terminal'], agendaNotices(snapshot, now), now, async (text, id) => {
+          if (notify) await lark(['im','+messages-send','--as','bot','--user-id',owner,'--text',text.slice(0,9000),'--idempotency-key',id]);
+          else console.log(text);
+        });
+      } catch {
+        if (values.once) throw new Error('个人提醒投递失败');
+        console.error('个人提醒投递失败，下轮重试');
       }
-      db.prepare('DELETE FROM receipts WHERE sent < ?').run(now - 7 * 24 * hour);
+      if (values.once) return;
       await sleep(5 * 60_000);
     }
   } finally { db.close(); }
