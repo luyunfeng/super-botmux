@@ -2,7 +2,7 @@
 
 super-botmux 内置一支两人小队。你在飞书里把任务交给接单人，管家负责快查和回传证据，两位成员各自在 Herdr 中运行所选 CLI。每个新话题都有自己的终端会话，你可以回到电脑继续跟进。
 
-本仓库的新功能以 botmux 插件交付，不改 botmux 核心，可直接装进官方 botmux 使用。
+本仓库的新功能以 botmux 插件交付，不改 botmux 核心，可直接装进官方 botmux 使用。完整使用教程与上游同步指南见 [super-botmux 新功能使用教程](docs/super-botmux-user-guide.md)。
 
 ## 指挥台：记住 AI 干过的每件事
 
