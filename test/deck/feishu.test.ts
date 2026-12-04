@@ -1,0 +1,266 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createFeishuHandlers } from '../../plugins/deck/src/feishu/index.js';
+import type {
+  AgentView, Card, DeckConfig, DeckEvent, DeckSnapshot, FeishuDeps, HerdrClient, PluginCardActionRequest,
+} from '../../plugins/deck/src/types.js';
+
+const NOW = Date.parse('2026-12-03T10:00:00+08:00');
+
+function mkCard(over: Partial<Card> = {}): Card {
+  return {
+    id: 'T-0001', title: '修登录', status: 'doing', kind: 'fix', agents: [], links: [], tags: [],
+    created: '2026-12-03T09:00:00+08:00', updated: '2026-12-03T09:00:00+08:00', body: '', ...over,
+  };
+}
+
+const herdrAgent: AgentView = {
+  key: 'herdr:w1:p1', source: 'herdr', cli: 'claude', title: '修登录', status: 'blocked', statusSince: NOW - 720_000,
+  paneId: 'w1:p1', workspace: 'hub', tab: 'dev',
+};
+const botmuxAgent: AgentView = {
+  key: 'botmux:s1', source: 'botmux', cli: 'codex', title: '话题', status: 'working', feishuUrl: 'https://feishu.cn/t/1',
+};
+
+function setup(opts: { agents?: AgentView[] } = {}) {
+  let seq = 1;
+  const cards = new Map<string, Card>([['T-0001', mkCard()]]);
+  const events: DeckEvent[] = [];
+  const store = {
+    home: '/x',
+    listCards: () => [...cards.values()],
+    getCard: (id: string) => cards.get(id),
+    createCard: vi.fn((input: any) => {
+      const c = mkCard({ id: `T-${String(++seq).padStart(4, '0')}`, ...input, agents: input.agents ?? [] });
+      cards.set(c.id, c);
+      return c;
+    }),
+    updateCard: vi.fn((id: string, patch: any) => {
+      const c = cards.get(id);
+      if (!c) throw new Error('no card');
+      const next = { ...c, ...patch };
+      cards.set(id, next);
+      return next;
+    }),
+    appendEvent: vi.fn((e: any) => { events.push(e); return e; }),
+    queryEvents: () => [],
+    cardsVersion: () => 0,
+  };
+  const snapshot: DeckSnapshot = {
+    at: NOW, cards: [...cards.values()], agents: opts.agents ?? [herdrAgent, botmuxAgent], branches: [], repos: [],
+    attention: [{ id: 'a1', kind: 'agent-blocked', severity: 'high', title: 'claude 卡住了', agent: herdrAgent.key }],
+    counts: { inbox: 0, todo: 0, doing: 1, review: 0, done: 0, dropped: 0 }, quip: '加油', health: { herdr: 'ok', botmux: 'ok', git: 'ok', errors: [] },
+  };
+  const herdr = {
+    readScreen: vi.fn(async () => 'line1\nline2'),
+    prompt: vi.fn(async () => {}),
+    sendKeys: vi.fn(async () => {}),
+  };
+  const deps: FeishuDeps = {
+    store: store as any,
+    engine: { current: () => snapshot, tick: async () => ({ snapshot, newEvents: [], changed: false }) },
+    herdr: herdr as unknown as HerdrClient,
+    config: () => ({ timezone: 'Asia/Shanghai', tone: 'snark' }) as DeckConfig,
+    webUrl: () => 'http://x/?t=1',
+    now: () => NOW,
+  };
+  const h = createFeishuHandlers(deps);
+  const act = (actionName: string, value: Record<string, unknown> = {}, formValue: Record<string, unknown> = {}, canOperate = true) =>
+    h.handleCardAction({
+      schemaVersion: 1, eventId: null, larkAppId: 'cli', operator: {}, context: {}, actionName,
+      action: { name: null, value: { action: actionName, ...value }, option: null, formValue },
+      privileges: { canOperate },
+    } as PluginCardActionRequest);
+  const cmd = (args: string, canOperate = true) =>
+    h.handleCommand({ schemaVersion: 1, larkAppId: 'cli', command: '/deck', args, privileges: { canOperate } });
+  return { h, act, cmd, herdr, store, events, cards, snapshot, deps };
+}
+
+function actionsIn(node: unknown, out: string[] = []): string[] {
+  if (Array.isArray(node)) node.forEach(n => actionsIn(n, out));
+  else if (node && typeof node === 'object') {
+    const o = node as Record<string, unknown>;
+    if (o.type === 'callback') out.push(String((o.value as any)?.action));
+    Object.values(o).forEach(v => actionsIn(v, out));
+  }
+  return out;
+}
+
+describe('feishu handlers', () => {
+  it('fails closed without canOperate', async () => {
+    const { cmd, act } = setup();
+    expect(await cmd('', false)).toEqual({ schemaVersion: 1, reply: { text: '只有这个机器人的管理员可以使用指挥台。' } });
+    const r = await act('deck.view', { view: 'board' }, {}, false);
+    expect(r.ack?.toast).toEqual({ type: 'error', content: '只有这个机器人的管理员可以使用指挥台。' });
+    expect(r.ack?.card).toBeUndefined();
+  });
+
+  it('/deck replies with a board card whose callbacks are all deck.*', async () => {
+    const { cmd } = setup();
+    const r = await cmd('');
+    const card = (r.reply as any).card;
+    expect(card.schema).toBe('2.0');
+    const actions = actionsIn(card);
+    expect(actions.length).toBeGreaterThan(3);
+    expect(actions.every(a => a.startsWith('deck.'))).toBe(true);
+  });
+
+  it('every view and screen card only carries deck.* callbacks', async () => {
+    const { cmd, act } = setup();
+    const cards = [
+      (await cmd('agents')).reply, (await cmd('branches')).reply,
+      (await act('deck.peek', { agent: herdrAgent.key })).ack?.card,
+      (await act('deck.adopt', { agent: herdrAgent.key })).ack?.card,
+    ];
+    for (const c of cards) {
+      const acts = actionsIn(c);
+      expect(acts.length).toBeGreaterThan(0);
+      expect(acts.every(a => a.startsWith('deck.'))).toBe(true);
+    }
+  });
+
+  it('add and done reply with the card id', async () => {
+    const { cmd, cards } = setup();
+    expect((await cmd('add 写周报')).reply).toEqual({ text: '已记下 T-0002：写周报' });
+    const done = await cmd('done 1 已上线');
+    expect((done.reply as any).text).toContain('T-0001');
+    expect(cards.get('T-0001')).toMatchObject({ status: 'done', outcome: '已上线' });
+    expect(((await cmd('done 99')).reply as any).text).toContain('找不到');
+  });
+
+  it('unknown subcommand returns help', async () => {
+    const { cmd } = setup();
+    expect(((await cmd('wat')).reply as any).text).toContain('/deck add');
+  });
+
+  it('peek returns a screen card read with 60 lines', async () => {
+    const { act, herdr } = setup();
+    const r = await act('deck.peek', { agent: herdrAgent.key });
+    expect(herdr.readScreen).toHaveBeenCalledWith('w1:p1', 60);
+    expect(JSON.stringify(r.ack?.card)).toContain('line2');
+  });
+
+  it('prompt sends text and journals remote.prompt', async () => {
+    const { act, herdr, events } = setup();
+    const r = await act('deck.prompt', { agent: herdrAgent.key }, { text: '继续' });
+    expect(herdr.prompt).toHaveBeenCalledWith('w1:p1', '继续');
+    expect(events[0]).toMatchObject({ kind: 'remote.prompt', source: 'feishu', agent: herdrAgent.key, text: '飞书回复：继续' });
+    expect(r.ack?.toast?.type).toBe('success');
+    const empty = await act('deck.prompt', { agent: herdrAgent.key }, { text: '  ' });
+    expect(empty.ack?.toast?.type).toBe('warning');
+    expect(herdr.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('keys outside the allowlist are rejected', async () => {
+    const { act, herdr, events } = setup();
+    expect((await act('deck.keys', { agent: herdrAgent.key, keys: 'rm' })).ack?.toast?.type).toBe('error');
+    expect(herdr.sendKeys).not.toHaveBeenCalled();
+    expect((await act('deck.keys', { agent: herdrAgent.key, keys: 'Enter' })).ack?.toast?.type).toBe('success');
+    expect(herdr.sendKeys).toHaveBeenCalledWith('w1:p1', ['Enter']);
+    expect(events[0].kind).toBe('remote.keys');
+  });
+
+  describe('slow or failing herdr', () => {
+    for (const [action, method, extra] of [['deck.prompt', 'prompt', {}], ['deck.keys', 'sendKeys', { keys: 'Enter' }]] as const) {
+      it(`${action}: a late ack after the guard still journals and the user is told it was submitted`, async () => {
+        vi.useFakeTimers();
+        try {
+          const { act, herdr, events } = setup();
+          let done!: () => void;
+          (herdr as any)[method] = vi.fn(() => new Promise<void>(r => { done = r; }));
+          const pending = act(action, { agent: herdrAgent.key, ...extra }, { text: 'please rebase' });
+          await vi.advanceTimersByTimeAsync(2100);
+          const r = await pending;
+          expect(r.ack?.toast?.type).toBe('info');
+          expect(r.ack?.toast?.content).toContain('刷新屏幕');
+          expect(events).toHaveLength(0);
+          done();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(events.map(e => e.kind)).toEqual([action === 'deck.prompt' ? 'remote.prompt' : 'remote.keys']);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it(`${action}: a rejected herdr call reports failure and journals nothing`, async () => {
+        const { act, herdr, events } = setup();
+        (herdr as any)[method] = vi.fn(async () => { throw new Error('boom'); });
+        const r = await act(action, { agent: herdrAgent.key, ...extra }, { text: 'x' });
+        expect(r.ack?.toast?.type).toBe('error');
+        expect(events).toHaveLength(0);
+      });
+    }
+  });
+
+  describe('stale key buttons', () => {
+    it('the screen card carries the agent statusSince in every key button', async () => {
+      const { act } = setup();
+      const card = JSON.stringify((await act('deck.peek', { agent: herdrAgent.key })).ack?.card);
+      expect(card.match(new RegExp(`"since":${herdrAgent.statusSince}`, 'g'))?.length).toBeGreaterThanOrEqual(5);
+    });
+
+    it('refuses keys drawn for an older status and sends nothing', async () => {
+      const { act, herdr, events } = setup();
+      const r = await act('deck.keys', { agent: herdrAgent.key, keys: '1', since: herdrAgent.statusSince! - 5000 });
+      expect(r.ack?.toast).toMatchObject({ type: 'warning', content: 'Agent 状态已变化，请先刷新屏幕' });
+      expect(herdr.sendKeys).not.toHaveBeenCalled();
+      expect(events).toHaveLength(0);
+      const ok = await act('deck.keys', { agent: herdrAgent.key, keys: '1', since: herdrAgent.statusSince });
+      expect(ok.ack?.toast?.type).toBe('success');
+    });
+
+    it('an agent without statusSince matches the "unknown" marker only', async () => {
+      const bare = { ...herdrAgent, statusSince: undefined };
+      const { act, herdr } = setup({ agents: [bare] });
+      expect((await act('deck.keys', { agent: bare.key, keys: 'Enter', since: 12345 })).ack?.toast?.type).toBe('warning');
+      expect((await act('deck.keys', { agent: bare.key, keys: 'Enter', since: 'unknown' })).ack?.toast?.type).toBe('success');
+      expect(herdr.sendKeys).toHaveBeenCalledTimes(1);
+    });
+
+    it('prompt is still allowed whatever the status', async () => {
+      const { act } = setup({ agents: [{ ...herdrAgent, status: 'working', statusSince: NOW }] });
+      expect((await act('deck.prompt', { agent: herdrAgent.key }, { text: 'go' })).ack?.toast?.type).toBe('success');
+    });
+  });
+
+  it('move updates the card and refreshes the board', async () => {
+    const { act, cards } = setup();
+    const r = await act('deck.move', { card: 'T-0001', status: 'review' });
+    expect(cards.get('T-0001')?.status).toBe('review');
+    expect(r.ack?.toast?.type).toBe('success');
+    expect(JSON.stringify(r.ack?.card)).toContain('等我验收 1');
+  });
+
+  it('mkcard creates a linked card from the agent', async () => {
+    const { act, store } = setup();
+    const r = await act('deck.mkcard', { agent: herdrAgent.key });
+    expect(store.createCard).toHaveBeenCalledWith(expect.objectContaining({ agents: [herdrAgent.key], status: 'todo' }), { source: 'feishu' });
+    expect(r.ack?.toast?.type).toBe('success');
+  });
+
+  it('botmux agent peek points to the topic', async () => {
+    const { act, herdr } = setup();
+    const r = await act('deck.peek', { agent: botmuxAgent.key });
+    expect(r.ack?.toast).toEqual({ type: 'info', content: '请在飞书话题里直接回复' });
+    expect(JSON.stringify(r.ack?.card)).toContain('https://feishu.cn/t/1');
+    expect(herdr.readScreen).not.toHaveBeenCalled();
+  });
+
+  it('missing agent and unknown action give warnings', async () => {
+    const { act } = setup();
+    expect((await act('deck.peek', { agent: 'herdr:gone' })).ack?.toast).toEqual({ type: 'warning', content: '这个 Agent 已经不在了，请刷新' });
+    expect((await act('deck.nope')).ack?.toast?.type).toBe('warning');
+  });
+
+  it('replies within the budget when the engine never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps } = setup();
+      const h = createFeishuHandlers({ ...deps, engine: { current: () => undefined, tick: () => new Promise(() => {}) } });
+      const p = h.handleCommand({ schemaVersion: 1, larkAppId: 'c', command: '/deck', args: '', privileges: { canOperate: true } });
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(await p).toEqual({ schemaVersion: 1, reply: { text: '指挥台还在启动，稍后再试。' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

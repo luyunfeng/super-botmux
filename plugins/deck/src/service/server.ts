@@ -1,0 +1,709 @@
+// HTTP server of the deck plugin: web page, JSON API, SSE, Feishu callbacks, scan loop.
+// Everything arrives through options so tests can inject fakes.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type {
+  AgentView, BoardInput, Card, CardPatch, DeckConfig, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
+  FeishuHandlers, HerdrClient, NewCard, Notifier, Recap, RecapInput, RecapRange, RecapRangeName, Store, TickResult,
+} from '../types.js';
+import { CARD_KINDS, CARD_STATUSES } from '../types.js';
+import { normalizeCardId } from '../core/ids.js';
+import { oneLine, truncate } from '../core/text.js';
+import { webTokenPath, writeFileAtomic } from '../core/paths.js';
+import { dispatchCard } from './dispatch.js';
+
+const VERSION = '0.1.0';
+const BODY_LIMIT = 256 * 1024;
+const DISPATCH_KINDS = ['claude', 'codex', 'agy', 'gemini', 'opencode'];
+const KEY_ALLOWLIST = new Set([
+  'Enter', 'Escape', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Space', 'BSpace', 'y', 'n',
+  '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C-c',
+]);
+
+export interface DeckServerOptions {
+  port: number;
+  host: string;
+  deckHome: string;
+  pluginHome: string;
+  callbackToken?: string;
+  store: Store;
+  engine: Engine;
+  herdr?: HerdrClient;
+  feishu?: FeishuHandlers;
+  notifier?: Notifier;
+  exec: Exec;
+  loadConfig: () => DeckConfig;
+  saveConfig: (cfg: DeckConfig) => void;
+  recap: {
+    recapRange: (name: RecapRangeName, now: number, tz: string) => RecapRange;
+    buildRecap: (input: RecapInput) => Recap;
+  };
+  writeBoard?: (input: BoardInput) => void;
+  dispatch?: typeof dispatchCard;
+  now?: () => number;
+  tickMs?: number;
+  disableLoop?: boolean;
+  webHtmlPath?: string;
+  /** Feishu handler budget before the fallback reply. Default 2500. */
+  feishuTimeoutMs?: number;
+}
+
+export interface DeckServer {
+  port: number;
+  close(): Promise<void>;
+  webToken: string;
+}
+
+class HttpError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isStrArr = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
+
+function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(a).digest();
+  const hb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(ha, hb);
+}
+
+function loadWebToken(pluginHome: string): string {
+  const path = webTokenPath(pluginHome);
+  try {
+    const t = readFileSync(path, 'utf8').trim();
+    if (t.length >= 32) return t;
+  } catch { /* create below */ }
+  const token = randomBytes(32).toString('base64url');
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileAtomic(path, token + '\n', 0o600);
+  return token;
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (header ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function bearerOf(req: IncomingMessage): string | undefined {
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
+  return m?.[1];
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(text);
+}
+
+function sendText(res: ServerResponse, status: number, text: string, type = 'text/plain'): void {
+  res.writeHead(status, {
+    'content-type': `${type}; charset=utf-8`,
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(text);
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    if (size > BODY_LIMIT) throw new HttpError(413, 'too_large', '请求内容太大');
+    chunks.push(buf);
+  }
+  if (size === 0) return {};
+  try {
+    const v: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!isObj(v)) throw new Error('not object');
+    return v;
+  } catch {
+    throw new HttpError(400, 'bad_json', '请求内容不是合法的 JSON 对象');
+  }
+}
+
+function humanizeBranch(branch: string): string {
+  const stripped = branch.replace(/^[a-z]+\//i, '').replace(/[-_]+/g, ' ').trim();
+  return stripped || branch;
+}
+
+function validateNewCard(body: Record<string, unknown>): NewCard {
+  const out: NewCard = { title: '' };
+  if (!isStr(body.title) || !oneLine(body.title)) throw new HttpError(400, 'bad_title', '标题不能为空');
+  out.title = truncate(oneLine(body.title), 200);
+  if (body.status !== undefined) {
+    if (!CARD_STATUSES.includes(body.status as never)) throw new HttpError(400, 'bad_status', '状态不合法');
+    out.status = body.status as NewCard['status'];
+  }
+  if (body.kind !== undefined) {
+    if (!CARD_KINDS.includes(body.kind as never)) throw new HttpError(400, 'bad_kind', '类型不合法');
+    out.kind = body.kind as NewCard['kind'];
+  }
+  for (const k of ['repo', 'branch', 'worktree', 'due', 'body', 'outcome'] as const) {
+    if (body[k] === undefined) continue;
+    if (!isStr(body[k])) throw new HttpError(400, `bad_${k}`, `${k} 必须是字符串`);
+    out[k] = body[k] as string;
+  }
+  for (const k of ['tags', 'links', 'agents'] as const) {
+    if (body[k] === undefined) continue;
+    if (!isStrArr(body[k])) throw new HttpError(400, `bad_${k}`, `${k} 必须是字符串数组`);
+    out[k] = body[k] as string[];
+  }
+  return out;
+}
+
+function validatePatch(body: Record<string, unknown>): CardPatch {
+  const patch: CardPatch = {};
+  if (body.title !== undefined) {
+    if (!isStr(body.title) || !oneLine(body.title)) throw new HttpError(400, 'bad_title', '标题不能为空');
+    patch.title = truncate(oneLine(body.title), 200);
+  }
+  if (body.status !== undefined) {
+    if (!CARD_STATUSES.includes(body.status as never)) throw new HttpError(400, 'bad_status', '状态不合法');
+    patch.status = body.status as CardPatch['status'];
+  }
+  if (body.kind !== undefined) {
+    if (!CARD_KINDS.includes(body.kind as never)) throw new HttpError(400, 'bad_kind', '类型不合法');
+    patch.kind = body.kind as CardPatch['kind'];
+  }
+  for (const k of ['repo', 'branch', 'worktree', 'due', 'outcome'] as const) {
+    if (body[k] === undefined) continue;
+    if (body[k] !== null && !isStr(body[k])) throw new HttpError(400, `bad_${k}`, `${k} 必须是字符串或 null`);
+    patch[k] = body[k] as string | null;
+  }
+  if (body.body !== undefined) {
+    if (!isStr(body.body)) throw new HttpError(400, 'bad_body', 'body 必须是字符串');
+    patch.body = body.body;
+  }
+  for (const k of ['tags', 'links', 'agents'] as const) {
+    if (body[k] === undefined) continue;
+    if (!isStrArr(body[k])) throw new HttpError(400, `bad_${k}`, `${k} 必须是字符串数组`);
+    patch[k] = body[k] as string[];
+  }
+  return patch;
+}
+
+/** Apply the whitelisted config fields; throws HttpError on bad input. */
+function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckConfig {
+  const next = structuredClone(cfg);
+  const bad = (m: string): never => { throw new HttpError(400, 'bad_config', m); };
+  const absPaths = (v: unknown, name: string): string[] => {
+    if (!isStrArr(v) || v.length > 200 || v.some(p => !p.startsWith('/'))) bad(`${name} 必须是绝对路径数组`);
+    return v as string[];
+  };
+  for (const [key, value] of Object.entries(body)) {
+    if (key === 'tone') {
+      if (value !== 'snark' && value !== 'plain') bad('tone 只能是 snark 或 plain');
+      next.tone = value as DeckConfig['tone'];
+    } else if (key === 'staleDays') {
+      if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 365) bad('staleDays 要在 1 到 365 之间');
+      next.staleDays = value as number;
+    } else if (key === 'repos') {
+      next.repos = absPaths(value, 'repos');
+    } else if (key === 'ignoreRepos') {
+      next.ignoreRepos = absPaths(value, 'ignoreRepos');
+    } else if (key === 'notify') {
+      if (!isObj(value)) bad('notify 必须是对象');
+      for (const [nk, nv] of Object.entries(value as Record<string, unknown>)) {
+        if (nk === 'enabled' || nk === 'onBlocked' || nk === 'onTurnDone') {
+          if (typeof nv !== 'boolean') bad(`notify.${nk} 必须是布尔值`);
+          next.notify[nk] = nv as boolean;
+        } else if (nk === 'blockedAfterSec') {
+          if (!Number.isInteger(nv) || (nv as number) < 10 || (nv as number) > 3600) bad('blockedAfterSec 要在 10 到 3600 之间');
+          next.notify.blockedAfterSec = nv as number;
+        } else if (nk === 'dailyRecapAt') {
+          if (nv === null || nv === '') delete next.notify.dailyRecapAt;
+          else if (isStr(nv) && /^([01]\d|2[0-3]):[0-5]\d$/.test(nv)) next.notify.dailyRecapAt = nv;
+          else bad('dailyRecapAt 格式应为 HH:MM');
+        } else {
+          bad(`不允许修改 notify.${nk}`);
+        }
+      }
+    } else {
+      bad(`不允许修改 ${key}`);
+    }
+  }
+  return next;
+}
+
+function publicConfig(cfg: DeckConfig): unknown {
+  const copy = structuredClone(cfg);
+  delete copy.notify.ownerOpenId;
+  return copy;
+}
+
+const PAGE_HEADERS = {
+  'cache-control': 'no-store',
+  'content-security-policy':
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+  'x-content-type-options': 'nosniff',
+};
+
+export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServer> {
+  const now = opts.now ?? Date.now;
+  const webToken = loadWebToken(opts.pluginHome);
+  const dispatch = opts.dispatch ?? dispatchCard;
+  const feishuTimeout = opts.feishuTimeoutMs ?? 2500;
+  const sseClients = new Set<ServerResponse>();
+  const timers = new Set<NodeJS.Timeout>();
+  let closed = false;
+
+  // ── Engine ticks: serialized, shared by the loop and /api/refresh ─────────
+  let inflight: Promise<TickResult> | undefined;
+  let pendingSnapshot: DeckSnapshot | undefined;
+  let snapshotTimer: NodeJS.Timeout | undefined;
+  let lastBoardError = 0;
+
+  const sseSend = (event: string, data: unknown): void => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const c of sseClients) c.write(frame);
+  };
+
+  const scheduleSnapshot = (snap: DeckSnapshot): void => {
+    pendingSnapshot = snap;
+    if (snapshotTimer) return;
+    snapshotTimer = setTimeout(() => {
+      snapshotTimer = undefined;
+      if (pendingSnapshot) sseSend('snapshot', pendingSnapshot);
+      pendingSnapshot = undefined;
+    }, 500);
+    snapshotTimer.unref();
+  };
+
+  // The notifier shells out to lark-cli (up to 20 s per send): never make a tick wait for it.
+  // At most one run is in flight; a newer tick result replaces a pending one.
+  let notifyRunning = false;
+  let notifyPending: TickResult | undefined;
+  const notifyInBackground = (result: TickResult): void => {
+    if (!opts.notifier) return;
+    notifyPending = result;
+    if (notifyRunning) return;
+    notifyRunning = true;
+    void (async () => {
+      try {
+        while (notifyPending && !closed) {
+          const next = notifyPending;
+          notifyPending = undefined;
+          try { await opts.notifier!.onTick(next); } catch (err) { console.error('[deck] notifier failed:', (err as Error).message); }
+        }
+      } finally {
+        notifyRunning = false;
+      }
+    })();
+  };
+
+  const afterTick = async (result: TickResult): Promise<void> => {
+    if (result.changed) scheduleSnapshot(result.snapshot);
+    if (result.newEvents.length > 0) sseSend('events', { events: result.newEvents });
+    notifyInBackground(result);
+    if (result.changed && opts.writeBoard) {
+      const s = result.snapshot;
+      try {
+        opts.writeBoard({ at: s.at, cards: s.cards, attention: s.attention, agents: s.agents, branches: s.branches, quip: s.quip, tz: opts.loadConfig().timezone });
+      } catch (err) {
+        if (now() - lastBoardError > 60_000) {
+          lastBoardError = now();
+          console.error('[deck] write board failed:', (err as Error).message);
+        }
+      }
+    }
+  };
+
+  const runTick = (tickOpts?: { git?: boolean }): Promise<TickResult> => {
+    const run = async (): Promise<TickResult> => {
+      const result = await opts.engine.tick(tickOpts);
+      await afterTick(result);
+      return result;
+    };
+    if (inflight) {
+      // A forced git scan must not be satisfied by an older plain tick.
+      if (!tickOpts?.git) return inflight;
+      const next = inflight.catch(() => undefined).then(run);
+      inflight = next;
+      next.finally(() => { if (inflight === next) inflight = undefined; }).catch(() => undefined);
+      return next;
+    }
+    const p = run();
+    inflight = p;
+    p.finally(() => { if (inflight === p) inflight = undefined; }).catch(() => undefined);
+    return p;
+  };
+
+  const snapshot = async (): Promise<DeckSnapshot> => opts.engine.current() ?? (await runTick()).snapshot;
+
+  // ── Helpers ───────────────────────────────────────────────────────────────
+  const findAgent = async (key: string): Promise<AgentView> => {
+    const agent = (await snapshot()).agents.find(a => a.key === key);
+    if (!agent) throw new HttpError(404, 'agent_not_found', '找不到这个 Agent，可能已退出');
+    return agent;
+  };
+
+  const herdrAgent = async (key: string): Promise<{ agent: AgentView; herdr: HerdrClient; pane: string }> => {
+    const agent = await findAgent(key);
+    if (agent.source !== 'herdr') throw new HttpError(400, 'not_herdr', '这是飞书话题会话，请在飞书里回复');
+    if (!opts.herdr) throw new HttpError(503, 'herdr_unavailable', '没有连上 Herdr');
+    return { agent, herdr: opts.herdr, pane: agent.paneId ?? key.replace(/^herdr:/, '') };
+  };
+
+  const agentLabel = (a: AgentView): string => `${a.cli} · ${a.title}`;
+
+  const race = async <T>(work: Promise<T>, fallback: T): Promise<T> => {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<T>(resolve => { timer = setTimeout(() => resolve(fallback), feishuTimeout); });
+    try { return await Promise.race([work, timeout]); } finally { clearTimeout(timer); }
+  };
+
+  const cardOr404 = (raw: string): Card => {
+    const id = normalizeCardId(raw) ?? raw;
+    const card = opts.store.getCard(id);
+    if (!card) throw new HttpError(404, 'card_not_found', `找不到卡片 ${raw}`);
+    return card;
+  };
+
+  // ── Routes ────────────────────────────────────────────────────────────────
+  async function api(req: IncomingMessage, res: ServerResponse, method: string, path: string, url: URL): Promise<void> {
+    const q = url.searchParams;
+    const actor = { source: 'user' as const };
+    let m: RegExpExecArray | null;
+
+    if (method === 'GET' && path === '/api/snapshot') return sendJson(res, 200, await snapshot());
+    if (method === 'POST' && path === '/api/refresh') return sendJson(res, 200, (await runTick({ git: true })).snapshot);
+
+    if (method === 'GET' && path === '/api/events') {
+      const query: EventQuery = { limit: Math.min(1000, Math.max(1, Number(q.get('limit')) || 200)) };
+      const since = Number(q.get('since'));
+      if (q.get('since') && Number.isFinite(since)) query.since = since;
+      const until = Number(q.get('until'));
+      if (q.get('until') && Number.isFinite(until)) query.until = until;
+      const card = q.get('card');
+      if (card) query.card = normalizeCardId(card) ?? card;
+      const kinds = q.get('kind');
+      if (kinds) query.kinds = kinds.split(',').filter(Boolean) as EventKind[];
+      if (q.get('agent')) query.agent = q.get('agent')!;
+      if (q.get('repo')) query.repo = q.get('repo')!;
+      if (q.get('q')) query.q = q.get('q')!;
+      return sendJson(res, 200, { events: opts.store.queryEvents(query) });
+    }
+
+    if (method === 'GET' && path === '/api/recap') {
+      const name = (q.get('range') ?? 'today') as RecapRangeName;
+      if (!['today', 'yesterday', '7d'].includes(name)) throw new HttpError(400, 'bad_range', 'range 只能是 today、yesterday、7d');
+      const cfg = opts.loadConfig();
+      const range = opts.recap.recapRange(name, now(), cfg.timezone);
+      const snap = await snapshot();
+      const recap = opts.recap.buildRecap({
+        events: opts.store.queryEvents({ since: range.from, until: range.to, limit: 5000 }),
+        cards: opts.store.listCards(),
+        branches: snap.branches,
+        range,
+        tz: cfg.timezone,
+        tone: cfg.tone,
+      });
+      return sendJson(res, 200, recap);
+    }
+
+    if (method === 'POST' && path === '/api/cards') {
+      const body = await readJson(req);
+      let input: NewCard;
+      if (isStr(body.fromAgent)) {
+        const agent = await findAgent(body.fromAgent);
+        input = {
+          title: agent.title || agent.name || agent.key,
+          repo: agent.repo,
+          branch: agent.branch,
+          agents: [agent.key],
+          status: agent.status === 'working' ? 'doing' : 'todo',
+        };
+      } else if (isObj(body.fromBranch)) {
+        const { repo, branch } = body.fromBranch;
+        if (!isStr(repo) || !isStr(branch) || !repo || !branch) throw new HttpError(400, 'bad_branch', 'fromBranch 需要 repo 和 branch');
+        const known = (await snapshot()).branches.find(b => b.repo === repo && b.name === branch);
+        const title = humanizeBranch(branch) + (known?.subject ? ` · ${known.subject}` : '');
+        input = {
+          title: truncate(title, 200),
+          repo,
+          branch,
+          kind: branch.startsWith('fix/') ? 'fix' : branch.startsWith('feat/') ? 'feat' : 'other',
+        };
+      } else {
+        input = validateNewCard(body);
+      }
+      return sendJson(res, 200, { card: opts.store.createCard(input, actor) });
+    }
+
+    if ((m = /^\/api\/cards\/([^/]+)$/.exec(path))) {
+      const card = cardOr404(decodeURIComponent(m[1]));
+      if (method === 'GET') return sendJson(res, 200, { card, events: opts.store.queryEvents({ card: card.id, limit: 100 }) });
+      if (method === 'PATCH') {
+        const body = await readJson(req);
+        const patch = validatePatch(body);
+        const note = isStr(body.note) && body.note.trim() ? body.note.trim() : undefined;
+        return sendJson(res, 200, { card: opts.store.updateCard(card.id, patch, actor, note) });
+      }
+    }
+
+    if (method === 'POST' && (m = /^\/api\/cards\/([^/]+)\/note$/.exec(path))) {
+      const card = cardOr404(decodeURIComponent(m[1]));
+      const body = await readJson(req);
+      if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_text', '笔记不能为空');
+      const text = body.text.trim().slice(0, 4000);
+      const event = opts.store.appendEvent({
+        kind: 'note', source: 'user', card: card.id, repo: card.repo, branch: card.branch,
+        text: truncate(oneLine(text), 500), ...(text.length > 500 || text.includes('\n') ? { detail: text } : {}),
+      });
+      return sendJson(res, 200, { event });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/cards\/([^/]+)\/dispatch$/.exec(path))) {
+      const card = cardOr404(decodeURIComponent(m[1]));
+      const body = await readJson(req);
+      if (!isStr(body.kind) || !DISPATCH_KINDS.includes(body.kind)) {
+        throw new HttpError(400, 'bad_kind', `kind 只能是 ${DISPATCH_KINDS.join('、')}`);
+      }
+      if (body.extraPrompt !== undefined && (!isStr(body.extraPrompt) || body.extraPrompt.length > 4000)) {
+        throw new HttpError(400, 'bad_prompt', '补充要求要少于 4000 字');
+      }
+      if (!opts.herdr) throw new HttpError(503, 'herdr_unavailable', '没有连上 Herdr');
+      const kind = body.kind;
+      void dispatch({
+        store: opts.store, herdr: opts.herdr, exec: opts.exec, cardId: card.id, kind,
+        worktree: body.worktree === true, extraPrompt: body.extraPrompt as string | undefined, now,
+      }).then(r => r, err => ({ ok: false, message: String(err instanceof Error ? err.message : err) }))
+        .then(r => {
+          if (r.ok) return;
+          try {
+            opts.store.appendEvent({
+              kind: 'dispatch', source: 'deck', card: card.id, repo: card.repo,
+              text: truncate(`派活失败：${r.message}`, 500), tags: ['error'],
+            });
+          } catch { /* journal is best effort here */ }
+        });
+      return sendJson(res, 202, { ok: true, message: '已开始派活' });
+    }
+
+    if ((m = /^\/api\/agents\/([^/]+)\/(screen|prompt|keys|focus)$/.exec(path))) {
+      const key = decodeURIComponent(m[1]);
+      const action = m[2];
+      if ((action === 'screen') !== (method === 'GET')) throw new HttpError(405, 'method_not_allowed', '请求方法不对');
+      const { agent, herdr, pane } = await herdrAgent(key);
+      const journal = (kind: 'remote.prompt' | 'remote.keys', text: string, detail?: string): void => {
+        // The keys are already sent: a journal failure must not turn into a 502.
+        try {
+          opts.store.appendEvent({
+            kind, source: 'user', agent: agent.key, agentLabel: agentLabel(agent), card: agent.card,
+            repo: agent.repo, branch: agent.branch, text, ...(detail ? { detail } : {}),
+          });
+        } catch (err) { console.error('[deck] journal failed:', (err as Error).message); }
+      };
+      try {
+        if (action === 'screen') {
+          const lines = Math.min(200, Math.max(5, Number(q.get('lines')) || 60));
+          return sendJson(res, 200, { text: await herdr.readScreen(pane, lines), status: agent.status, at: now() });
+        }
+        if (action === 'focus') {
+          await herdr.focus(pane);
+          return sendJson(res, 200, { ok: true });
+        }
+        const body = await readJson(req);
+        if (action === 'prompt') {
+          if (!isStr(body.text) || body.text.length < 1 || body.text.length > 4000) {
+            throw new HttpError(400, 'bad_text', '内容要在 1 到 4000 字之间');
+          }
+          await herdr.prompt(pane, body.text);
+          journal('remote.prompt', `网页回复：${truncate(oneLine(body.text), 120)}`, body.text.length > 120 ? body.text : undefined);
+          return sendJson(res, 200, { ok: true });
+        }
+        const keys = body.keys;
+        if (!isStrArr(keys) || keys.length < 1 || keys.length > 20 || keys.some(k => !KEY_ALLOWLIST.has(k))) {
+          throw new HttpError(400, 'bad_keys', `按键只能是 ${[...KEY_ALLOWLIST].join(' ')}`);
+        }
+        await herdr.sendKeys(pane, keys);
+        journal('remote.keys', `网页按键：${keys.join(' ')}`);
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(502, 'herdr_failed', `Herdr 操作失败：${truncate((err as Error).message, 200)}`);
+      }
+    }
+
+    if (method === 'GET' && path === '/api/stream') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+        'x-content-type-options': 'nosniff',
+      });
+      const snap = await snapshot();
+      res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+      sseClients.add(res);
+      res.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    if (path === '/api/config') {
+      if (method === 'GET') return sendJson(res, 200, publicConfig(opts.loadConfig()));
+      if (method === 'PATCH') {
+        const next = applyConfigPatch(opts.loadConfig(), await readJson(req));
+        opts.saveConfig(next);
+        return sendJson(res, 200, publicConfig(next));
+      }
+    }
+
+    throw new HttpError(404, 'not_found', '没有这个接口');
+  }
+
+  async function feishuRoute(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!opts.feishu) throw new HttpError(503, 'feishu_unavailable', '飞书处理器未启用');
+    const body = await readJson(req);
+    try {
+      if (path === '/botmux/commands/v1') {
+        const out = await race(opts.feishu.handleCommand(body as never), {
+          schemaVersion: 1 as const, reply: { text: '处理中，稍后用 /deck 查看' },
+        });
+        return sendJson(res, 200, out);
+      }
+      const out = await race(opts.feishu.handleCardAction(body as never), {
+        schemaVersion: 1 as const, ack: { toast: { type: 'info' as const, content: '处理中，请稍后刷新' } },
+      });
+      return sendJson(res, 200, out);
+    } catch (err) {
+      console.error('[deck] feishu handler failed:', (err as Error).message);
+      if (path === '/botmux/commands/v1') return sendJson(res, 200, { schemaVersion: 1, reply: { text: '处理失败，请稍后重试' } });
+      return sendJson(res, 200, { schemaVersion: 1, ack: { toast: { type: 'error', content: '处理失败，请稍后重试' } } });
+    }
+  }
+
+  function servePage(res: ServerResponse): void {
+    const file = opts.webHtmlPath ?? fileURLToPath(new URL('../web/index.html', import.meta.url));
+    if (!existsSync(file)) return sendText(res, 503, '页面文件缺失，请重新构建插件');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', ...PAGE_HEADERS });
+    res.end(readFileSync(file));
+  }
+
+  const callbackOk = (req: IncomingMessage): boolean => {
+    const t = bearerOf(req);
+    return !!t && !!opts.callbackToken && safeEqual(t, opts.callbackToken);
+  };
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? 'GET';
+    const url = new URL(req.url ?? '/', 'http://deck.local');
+    const path = url.pathname;
+
+    if (path === '/health') return sendJson(res, 200, { ok: true, version: VERSION });
+
+    if (path.startsWith('/botmux/') || path === '/api/link') {
+      if (!opts.callbackToken) throw new HttpError(503, 'no_callback_token', '服务没有配置回调令牌');
+      if (!callbackOk(req)) throw new HttpError(401, 'unauthorized', '回调令牌不对');
+      if (path === '/api/link') {
+        if (method !== 'GET') throw new HttpError(405, 'method_not_allowed', '请求方法不对');
+        const base = opts.loadConfig().web.publicUrl ?? `http://127.0.0.1:${actualPort}`;
+        return sendJson(res, 200, { ok: true, url: `${base.replace(/\/+$/, '')}/?t=${webToken}` });
+      }
+      if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', '请求方法不对');
+      if (path === '/botmux/commands/v1' || path === '/botmux/card-actions/v1') return feishuRoute(req, res, path);
+      throw new HttpError(404, 'not_found', '没有这个接口');
+    }
+
+    const t = url.searchParams.get('t');
+    if (method === 'GET' && path === '/' && t && safeEqual(t, webToken)) {
+      res.writeHead(302, {
+        'set-cookie': `deck_token=${webToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
+        location: '/',
+        'cache-control': 'no-store',
+      });
+      return void res.end();
+    }
+
+    const cookie = parseCookies(req.headers.cookie).deck_token;
+    const bearer = bearerOf(req);
+    const authed = (!!cookie && safeEqual(cookie, webToken)) || (!!bearer && safeEqual(bearer, webToken));
+    if (!authed) {
+      if (path.startsWith('/api/')) throw new HttpError(401, 'unauthorized', '请先登录：在终端运行 deck open');
+      return sendText(res, 401, '<!doctype html><meta charset="utf-8"><title>指挥台</title><p>未登录。请在终端运行 <code>deck open</code>，用打印出的链接打开。</p>', 'text/html');
+    }
+
+    if (path.startsWith('/api/')) {
+      if (method !== 'GET' && method !== 'HEAD' && req.headers['x-deck-csrf'] !== '1') {
+        throw new HttpError(403, 'csrf', '缺少 x-deck-csrf 请求头');
+      }
+      return api(req, res, method, path, url);
+    }
+    if (method === 'GET' && path === '/') return servePage(res);
+    throw new HttpError(404, 'not_found', '没有这个页面');
+  }
+
+  let actualPort = opts.port;
+  const server: Server = createServer((req, res) => {
+    handle(req, res).catch(err => {
+      if (res.headersSent) { res.end(); return; }
+      if (err instanceof HttpError) return sendJson(res, err.status, { ok: false, error: err.code, message: err.message });
+      console.error('[deck] request failed:', (err as Error).message);
+      sendJson(res, 500, { ok: false, error: 'internal', message: '服务内部错误' });
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(opts.port, opts.host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const addr = server.address();
+  if (addr && typeof addr === 'object') actualPort = addr.port;
+
+  // ── Loop ──────────────────────────────────────────────────────────────────
+  if (!opts.disableLoop) {
+    const tickMs = opts.tickMs ?? 10_000;
+    const loop = (): void => {
+      if (closed) return;
+      const next = (): void => {
+        if (closed) return;
+        const t = setTimeout(() => {
+          timers.delete(t);
+          loop();
+        }, tickMs);
+        timers.add(t);
+      };
+      if (inflight) return next();
+      runTick().catch(err => console.error('[deck] tick failed:', (err as Error).message)).finally(next);
+    };
+    loop();
+  }
+  const ka = setInterval(() => { for (const c of sseClients) c.write(': keepalive\n\n'); }, 20_000);
+  ka.unref();
+  timers.add(ka);
+
+  return {
+    port: actualPort,
+    webToken,
+    async close() {
+      closed = true;
+      for (const t of timers) { clearTimeout(t); clearInterval(t); }
+      if (snapshotTimer) clearTimeout(snapshotTimer);
+      for (const c of sseClients) c.end();
+      sseClients.clear();
+      await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    },
+  };
+}

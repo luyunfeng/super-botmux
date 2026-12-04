@@ -2,6 +2,18 @@
 
 super-botmux 内置一支两人小队。你在飞书里把任务交给接单人，管家负责快查和回传证据，两位成员各自在 Herdr 中运行所选 CLI。每个新话题都有自己的终端会话，你可以回到电脑继续跟进。
 
+本仓库的新功能以 botmux 插件交付，不改 botmux 核心，可直接装进官方 botmux 使用。
+
+## 指挥台：记住 AI 干过的每件事
+
+同时指挥多个 AI 时，容易忘记 AI 修了什么、哪个分支是干嘛的、谁停下来在等你。指挥台插件（`plugins/deck`）自动扫描 Herdr、git 和 botmux，把每轮 AI 干活和每次提交记进 `~/deck` 文件夹，并按看板（收集箱、待办、进行中、等我验收、已完成）管理。
+
+- 电脑上用网页：看板、现场 Agent、分支体检、战报、流水。
+- 离开电脑用飞书：`/deck` 看全局；在卡片上看 Agent 屏幕、回复、按键批准；Agent 卡住时私聊提醒。
+- AI 也能读写账本：`deck` 命令、MCP 工具和 Skill。
+
+安装和用法见 [plugins/deck/README.md](plugins/deck/README.md)，设计见 [plugins/deck/DESIGN.md](plugins/deck/DESIGN.md)。
+
 ## 接入你的第一支小队
 
 在本机安装并登录两位成员使用的 CLI（新建默认接单人用 Antigravity、管家用 Doubao），准备好 Herdr 和一个能添加机器人的飞书群。从本仓库安装依赖后，运行下方命令。把邮箱、群 ID 和目录替换为自己的值。
@@ -15,13 +27,11 @@ bun src/cli.ts setup squad me@example.com oc_your_group /path/to/project --lead-
 
 将两个机器人加入目标群。如 daemon 尚未运行，执行 `bun src/cli.ts start`。先发“@小队接单人 请说明这个项目的入口”，再在该话题里追问。默认每个新话题在名为 `botmux` 的 Herdr 会话中新建工作区。[Herdr 放置方式](docs-site/docs/zh/tmux.md)
 
-## 从群置顶接管正在工作的 Agent
+## 在飞书接管电脑上的 Agent
 
 建队时加 `--roaming-lead`，接单人就不绑定固定目录。对已有小队使用此参数会清除接单人的默认目录。
 
-在群里发 `@机器人 /adopt board`，将「现场 Agent」设为群置顶（会替换当前群置顶通知）。卡片刚安装时不扫描。点「刷新现场」后，同类 CLI 的 Herdr 会话按状态排列，工作中的排在前面，每行显示任务名、状态和目录。
-
-点某行「接管」，机器人核对原进程，单独开一个工作话题并切到它的目录。这个动作只绑定该话题，适用于没有固定工作目录的机器人。在支持历史回放的 CLI 上，话题会收到上一轮任务和最近回复的简短摘录。可以在这个话题追问，也可以回到置顶卡接另一个 Agent。发送 `/detach` 可结束该话题的桥接。
+在飞书发 `/deck agents`，列出电脑上所有 Herdr Agent。点「看屏幕」可以直接回复或按键，任何 CLI 都能用。需要话题与窗格双向同步时，点「接管说明」，按提示 `@对应 CLI 的机器人 /adopt <窗格>`。这是 botmux 官方能力，`/detach` 可断开。
 
 ## 让管家主动发现遗漏
 

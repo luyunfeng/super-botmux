@@ -1,0 +1,22 @@
+{
+  "name": "@super-botmux/plugin-deck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Botmux plugin: 指挥台。个人 AI 工作账本、看板、现场 Agent、分支体检与飞书遥控。",
+  "type": "module",
+  "keywords": ["botmux-plugin"],
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "deck",
+    "displayName": "指挥台",
+    "service": {
+      "mode": "auto"
+    }
+  },
+  "files": ["dist/"],
+  "license": "MIT"
+}

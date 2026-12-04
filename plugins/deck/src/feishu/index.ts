@@ -1,0 +1,292 @@
+// Feishu entry points: the /deck command and `deck.*` card callbacks.
+import type {
+  AgentView, Card, CardStatus, DeckSnapshot, FeishuDeps, FeishuHandlers, PluginCardActionRequest,
+  PluginCardActionResponse, PluginCommandRequest, NewDeckEvent, PluginCommandResponse, Recap, RecapInput, RecapRange,
+  RecapRangeName,
+} from '../types.js';
+import { CARD_STATUSES, STATUS_LABEL } from '../types.js';
+import { normalizeCardId } from '../core/ids.js';
+import { oneLine, truncate } from '../core/text.js';
+import {
+  adoptCard, agentScreenCard, agentsCard, boardCard, branchesCard, recapCard,
+} from './cards.js';
+
+export { createNotifier } from './notify.js';
+
+export interface RecapFns {
+  recapRange(name: RecapRangeName, now: number, tz: string): RecapRange;
+  buildRecap(input: RecapInput): Recap;
+}
+
+export type FeishuHandlerDeps = FeishuDeps & { recap?: RecapFns };
+
+const DENIED = '只有这个机器人的管理员可以使用指挥台。';
+const STARTING = '指挥台还在启动，稍后再试。';
+const AGENT_GONE = '这个 Agent 已经不在了，请刷新';
+const IN_TOPIC = '请在飞书话题里直接回复';
+const PENDING = '已提交，稍后点「刷新屏幕」确认';
+const STALE = 'Agent 状态已变化，请先刷新屏幕';
+const SNAPSHOT_WAIT_MS = 2000;
+const SCREEN_WAIT_MS = 2000;
+const TOTAL_WAIT_MS = 2400;
+
+export const KEY_ALLOWLIST: ReadonlySet<string> = new Set([
+  'Enter', 'Escape', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Space', 'BSpace', 'y', 'n',
+  '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C-c',
+]);
+
+const HELP = [
+  '指挥台用法：',
+  '/deck  看板',
+  '/deck agents  现场 Agent',
+  '/deck add <标题>  记一张卡',
+  '/deck done <卡片号> [结果]  完成卡片',
+  '/deck recap [today|yesterday|7d]  战报',
+  '/deck branches  分支体检',
+].join('\n');
+
+const TIMEOUT = Symbol('timeout');
+
+async function within<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<typeof TIMEOUT>(r => { timer = setTimeout(() => r(TIMEOUT), ms); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+type Toast = NonNullable<NonNullable<PluginCardActionResponse['ack']>['toast']>;
+const toast = (type: Toast['type'], content: string, card?: Record<string, unknown>): PluginCardActionResponse =>
+  ({ schemaVersion: 1, ack: { toast: { type, content }, ...(card ? { card } : {}) } });
+const text = (t: string): PluginCommandResponse => ({ schemaVersion: 1, reply: { text: t } });
+const cardReply = (c: Record<string, unknown>): PluginCardActionResponse => ({ schemaVersion: 1, ack: { card: c } });
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
+  const now = () => (deps.now ?? Date.now)();
+  const tz = () => deps.config().timezone;
+
+  async function snapshot(): Promise<DeckSnapshot | undefined> {
+    const cur = deps.engine.current();
+    if (cur) return cur;
+    const r = await within(deps.engine.tick().catch(() => undefined), SNAPSHOT_WAIT_MS);
+    return r === TIMEOUT ? undefined : r?.snapshot;
+  }
+
+  /** Overlay the live ledger so card moves and new cards show at once. */
+  function fresh(snap: DeckSnapshot): DeckSnapshot {
+    const cards = deps.store.listCards();
+    const counts = { ...snap.counts };
+    for (const s of CARD_STATUSES) counts[s] = cards.filter(c => c.status === s).length;
+    const agents = snap.agents.map(a =>
+      a.card ? a : { ...a, card: cards.find(c => c.agents.includes(a.key))?.id });
+    return { ...snap, cards, counts, agents };
+  }
+
+  const board = (snap: DeckSnapshot) =>
+    boardCard(snap, { now: now(), tz: tz(), webUrl: deps.webUrl?.() });
+
+  async function loadRecap(snap: DeckSnapshot, name: RecapRangeName): Promise<Record<string, unknown>> {
+    const fns = deps.recap ?? (await import('../engine/recap.js') as RecapFns);
+    const range = fns.recapRange(name, now(), tz());
+    const events = deps.store.queryEvents({ since: range.from, until: range.to, limit: 2000 });
+    const recap = fns.buildRecap({
+      events, cards: deps.store.listCards(), branches: snap.branches, range, tz: tz(), tone: deps.config().tone,
+    });
+    return recapCard(recap);
+  }
+
+  async function view(snap: DeckSnapshot, value: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    switch (str(value.view)) {
+      case 'board': return board(snap);
+      case 'agents': return agentsCard(snap, Number(value.page) || 0, now());
+      case 'recap': {
+        const r = str(value.range);
+        return loadRecap(snap, r === 'yesterday' || r === '7d' ? r : 'today');
+      }
+      case 'branches': return branchesCard(snap.branches, now());
+      default: return undefined;
+    }
+  }
+
+  // ─── /deck ────────────────────────────────────────────────────────────────
+
+  async function command(req: PluginCommandRequest): Promise<PluginCommandResponse> {
+    if (req.privileges?.canOperate !== true) return text(DENIED);
+    if (req.command.replace(/^\//, '') !== 'deck') return text(HELP);
+    const args = req.args.trim();
+    const [sub = '', ...rest] = args.split(/\s+/);
+    const tail = args.slice(sub.length).trim();
+    const actor = { source: 'feishu' as const };
+
+    if (sub === 'add') {
+      const title = oneLine(tail);
+      if (!title) return text('用法：/deck add <标题>');
+      const c = deps.store.createCard({ title: truncate(title, 200), status: 'inbox' }, actor);
+      return text(`已记下 ${c.id}：${c.title}`);
+    }
+    if (sub === 'done') {
+      const id = normalizeCardId(rest[0] ?? '');
+      if (!id) return text('用法：/deck done <卡片号> [结果]');
+      if (!deps.store.getCard(id)) return text(`找不到卡片 ${id}。`);
+      const outcome = oneLine(rest.slice(1).join(' '));
+      const c = deps.store.updateCard(id, { status: 'done', ...(outcome ? { outcome } : {}) }, actor);
+      return text(`已完成 ${c.id}：${c.title}`);
+    }
+
+    const known = ['', 'agents', 'recap', 'branches'];
+    if (!known.includes(sub)) return text(HELP);
+    const snap = await snapshot();
+    if (!snap) return text(STARTING);
+    const live = fresh(snap);
+    if (sub === '') return { schemaVersion: 1, reply: { card: board(live) } };
+    if (sub === 'agents') return { schemaVersion: 1, reply: { card: agentsCard(live, 0, now()) } };
+    if (sub === 'branches') return { schemaVersion: 1, reply: { card: branchesCard(live.branches, now()) } };
+    const arg = rest[0] ?? 'today';
+    if (arg !== 'today' && arg !== 'yesterday' && arg !== '7d') return text('用法：/deck recap [today|yesterday|7d]');
+    return { schemaVersion: 1, reply: { card: await loadRecap(live, arg) } };
+  }
+
+  // ─── card callbacks ───────────────────────────────────────────────────────
+
+  function botmuxRedirect(agent: AgentView): PluginCardActionResponse {
+    if (!agent.feishuUrl) return toast('info', IN_TOPIC);
+    const c = {
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'fill' },
+      header: { title: { tag: 'plain_text', content: '这是 botmux 话题会话' }, template: 'grey' },
+      body: {
+        elements: [
+          { tag: 'markdown', content: IN_TOPIC },
+          {
+            tag: 'column_set', flex_mode: 'flow',
+            columns: [
+              { tag: 'column', width: 'auto', elements: [{ tag: 'button', text: { tag: 'plain_text', content: '打开话题' }, type: 'primary', behaviors: [{ type: 'open_url', default_url: agent.feishuUrl }] }] },
+              { tag: 'column', width: 'auto', elements: [{ tag: 'button', text: { tag: 'plain_text', content: '返回现场' }, type: 'default', behaviors: [{ type: 'callback', value: { action: 'deck.view', view: 'agents', page: 0 } }] }] },
+            ],
+          },
+        ],
+      },
+    };
+    return { schemaVersion: 1, ack: { toast: { type: 'info', content: IN_TOPIC }, card: c } };
+  }
+
+  function journal(e: NewDeckEvent): void {
+    try { deps.store.appendEvent(e); } catch (err) { console.error('[deck] journal failed:', (err as Error).message); }
+  }
+
+  function label(a: AgentView): string {
+    return a.name ?? a.cli;
+  }
+
+  async function action(req: PluginCardActionRequest): Promise<PluginCardActionResponse> {
+    if (req.privileges?.canOperate !== true) return toast('error', DENIED);
+    const value = req.action.value ?? {};
+    const name = req.actionName || str(value.action);
+    const actor = { source: 'feishu' as const };
+    if (!name.startsWith('deck.')) return toast('warning', '未知操作');
+
+    const snap0 = await snapshot();
+    if (!snap0) return toast('warning', STARTING);
+    const snap = fresh(snap0);
+    const agent = snap.agents.find(a => a.key === str(value.agent));
+
+    switch (name) {
+      case 'deck.view': {
+        const c = await view(snap, value);
+        return c ? cardReply(c) : toast('warning', '未知视图');
+      }
+      case 'deck.peek': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.source === 'botmux') return botmuxRedirect(agent);
+        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
+        const screen = await within(deps.herdr.readScreen(agent.paneId, 60).catch(() => undefined), SCREEN_WAIT_MS);
+        if (screen === TIMEOUT || screen === undefined) return toast('error', '读取屏幕超时，稍后再试');
+        return cardReply(agentScreenCard(agent, screen, now()));
+      }
+      case 'deck.prompt': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.source === 'botmux') return botmuxRedirect(agent);
+        const input = str(req.action.formValue?.text).trim();
+        if (!input) return toast('warning', '请先写点内容');
+        if (input.length > 2000) return toast('warning', '内容太长，最多 2000 字');
+        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
+        // Journal when herdr actually answers, even after the guard expired: a late ack is still a delivery.
+        const sent = await within(deps.herdr.prompt(agent.paneId, input).then(() => {
+          journal({
+            kind: 'remote.prompt', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
+            text: '飞书回复：' + truncate(oneLine(input), 400),
+          });
+          return true;
+        }, () => false), SCREEN_WAIT_MS);
+        if (sent === TIMEOUT) return toast('info', PENDING);
+        if (!sent) return toast('error', '发送失败，请看屏幕确认');
+        return toast('success', `已发给 ${label(agent)}`);
+      }
+      case 'deck.keys': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.source === 'botmux') return botmuxRedirect(agent);
+        const raw = value.keys;
+        const keys = Array.isArray(raw) ? raw.map(str) : [str(raw)];
+        if (!keys.length || !keys.every(k => KEY_ALLOWLIST.has(k))) return toast('error', '这个按键不在允许范围内');
+        // Buttons carry the status the card was drawn with; a changed status means the key may hit another prompt.
+        if (value.since !== undefined && String(value.since) !== String(agent.statusSince ?? 'unknown')) {
+          return toast('warning', STALE);
+        }
+        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
+        const sent = await within(deps.herdr.sendKeys(agent.paneId, keys).then(() => {
+          journal({
+            kind: 'remote.keys', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
+            text: `飞书按键：${keys.join(' ')}`,
+          });
+          return true;
+        }, () => false), SCREEN_WAIT_MS);
+        if (sent === TIMEOUT) return toast('info', PENDING);
+        if (!sent) return toast('error', '发送失败，请看屏幕确认');
+        return toast('success', `已发送 ${keys.join(' ')}`);
+      }
+      case 'deck.move': {
+        const id = normalizeCardId(str(value.card));
+        const status = str(value.status) as CardStatus;
+        if (!id || !CARD_STATUSES.includes(status)) return toast('warning', '参数不对');
+        try {
+          deps.store.updateCard(id, { status }, actor);
+        } catch {
+          return toast('warning', `找不到卡片 ${id}`);
+        }
+        return toast('success', `${id} 已移到${STATUS_LABEL[status]}`, board(fresh(snap0)));
+      }
+      case 'deck.mkcard': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.card) return toast('info', `已关联卡片 ${agent.card}`);
+        const c: Card = deps.store.createCard({
+          title: truncate(oneLine(agent.title) || `${label(agent)} 的任务`, 200),
+          repo: agent.repo, branch: agent.branch, agents: [agent.key],
+          status: agent.status === 'working' ? 'doing' : 'todo',
+        }, actor);
+        return toast('success', `已建卡 ${c.id}`, agentsCard(fresh(snap0), 0, now()));
+      }
+      case 'deck.adopt':
+        return agent ? cardReply(adoptCard(agent)) : toast('warning', AGENT_GONE);
+      default:
+        return toast('warning', '未知操作');
+    }
+  }
+
+  function guarded<A, R>(fn: (a: A) => Promise<R>, onTimeout: R, onError: (e: unknown) => R): (a: A) => Promise<R> {
+    return async a => {
+      const r = await within(fn(a).catch(onError), TOTAL_WAIT_MS);
+      return r === TIMEOUT ? onTimeout : r;
+    };
+  }
+
+  const failText = (e: unknown) => text(`出错了：${e instanceof Error ? truncate(e.message, 80) : '未知错误'}`);
+  const failToast = (e: unknown) => toast('error', `出错了：${e instanceof Error ? truncate(e.message, 80) : '未知错误'}`);
+
+  return {
+    handleCommand: guarded(command, text('指挥台响应超时，稍后再试。'), failText),
+    handleCardAction: guarded(action, toast('warning', '处理中，稍后点刷新'), failToast),
+  };
+}
