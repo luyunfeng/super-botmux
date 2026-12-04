@@ -9189,61 +9189,6 @@ const cardDeps: CardHandlerDeps = {
   activeSessions,
   sessionReply,
   lastRepoScan,
-  adoptBoard: async (data, app) => {
-    const chat = data.context?.open_chat_id;
-    const card = data.context?.open_message_id;
-    const who = data.operator?.open_id;
-    const union = data.operator?.union_id;
-    const v = data.action?.value;
-    if (!chat || chat !== v?.chat || !card || !who) return { toast: { type: 'warning', content: '请从群内原卡片操作' } };
-    const { adoptSandboxBlocked } = await import('./core/worker-pool.js');
-    const authorized = () => !adoptSandboxBlocked(getBot(app).config, {chatId:chat})
-      && !cardClickOperatorIsBotOrApp(config.session.dataDir, app, who, union)
-      && !grantRestrictedSlashCommandText(app,chat,who,'/adopt')
-      && canOperate(app,chat,who,union)
-      && canRunDaemonCommand(app,chat,who,undefined,'/adopt',union,'group',false,false,undefined);
-    const { handleAdoptBoard } = await import('./im/lark/adopt-board.js');
-    return handleAdoptBoard({ app,chat,card,op:v.op,key:v.key,page:v.page,sessions:activeSessions,authorized,
-      attach: async target => {
-        const assistant = resolveAssistantSpawn(app, chat, 'group', who);
-        if (assistant.kind === 'unclaimed' || !authorized()) return false;
-        const title = target.title || target.herdrAgentName || target.cliId;
-        const root = await sendMessage(app, chat, `接管 · ${title}
-${target.cwd}`, 'text');
-        if (!authorized()) return false;
-        const session = sessionStore.createSession(chat,root,title,'group','thread',{source:'external'});
-        session.larkAppId = app;
-        session.ownerOpenId = who;
-        session.ownerUnionId = union;
-        if (assistant.kind === 'owner') session.assistantOwnerOpenId = assistant.openId;
-        session.lastCallerOpenId = who;
-        sessionStore.updateSession(session);
-        const now = Date.now();
-        const ds: DaemonSession = { session, worker:null, workerPort:null, workerToken:null, larkAppId:app,
-          chatId:chat, chatType:'group', scope:'thread', spawnedAt:now, lastMessageAt:now, cliVersion:'unknown',
-          ownerOpenId:who, hasHistory:false, adoptBoardHandoff:true };
-        if (!(await claimNewDaemonSession(activeSessions,ds)).accepted) return false;
-        try {
-          const { startAdoptSession } = await import('./core/command-handler.js');
-          const attached = await startAdoptSession(target,ds,commandDeps,app,
-            `已接管 ${target.cliId} · ${target.cwd}
-现场任务：${target.herdrNativeTitle || target.title || '未提供标题'}
-在本话题继续追问；发送 /detach 可断开。`);
-          if (!attached) return false;
-          const {getMessageThreadId} = await import('./im/lark/client.js');
-          const nativeId = await getMessageThreadId(app,root);
-          if (!nativeId) return {};
-          const { threadAppLink } = await import('./im/lark/lark-hosts.js');
-          return { topicUrl:threadAppLink(chat,nativeId,getBot(app).config.brand) };
-        } finally {
-          if (!ds.worker && activeSessions.get(activeSessionKey(ds)) === ds) {
-            sessionStore.closeSession(session.sessionId);
-            activeSessions.delete(activeSessionKey(ds));
-          }
-        }
-      },
-    });
-  },
   vcMeetingCardAction: (data, appId) => handleVcMeetingCardAction(data, appId),
   codexNotifierCardAction: (data, appId) => handleCodexNotifierCardAction(data, appId),
   scheduleIdentityClaimCardAction: (data, appId) => scheduleIdentityClaims.handleCardAction(data, appId),

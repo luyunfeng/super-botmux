@@ -60,7 +60,6 @@ export interface AdoptableSession {
   herdrTabId?: string;
   /** Herdr: the manual pane label alone, cleaned like `title`. */
   herdrPaneLabel?: string;
-  herdrStatus?: string;
   /** Herdr: the CLI's own title alone — the filtered Claude terminal title (it
    *  already carries a `/rename` name or Claude's auto title) or the TraeX
    *  thread title — cleaned like `title`. `title` = herdrPaneLabel ?? this. */
@@ -1185,9 +1184,8 @@ function herdrIdField(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined;
 }
 
-export function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: string, strict = false): AdoptableSession[] {
+function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: string): AdoptableSession[] {
   const rawSessions = herdrJson(['session', 'list', '--json']);
-  if (strict && !rawSessions) throw new Error('Herdr session list unavailable');
   const sessions = extractHerdrSessions(rawSessions).filter((s: any) => {
     const name = typeof s?.name === 'string' ? s.name : '';
     return name && s?.running === true && !name.startsWith('bmx-');
@@ -1250,7 +1248,6 @@ export function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecut
         herdrTarget: paneId,
         herdrPaneId: paneId,
         herdrAgentName: agentName,
-        ...(typeof agent.agent_status === 'string' ? { herdrStatus: agent.agent_status } : {}),
         herdrTerminalId: terminalId,
         cliPid,
         cliId,
@@ -1295,7 +1292,6 @@ export function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecut
         herdrTarget: paneId,
         herdrPaneId: paneId,
         herdrAgentName: process.cliId,
-        ...(typeof pane.agent_status === 'string' ? { herdrStatus: pane.agent_status } : {}),
         herdrTerminalId: typeof pane?.terminal_id === 'string' ? pane.terminal_id : undefined,
         cliPid: process.pid,
         cliId: process.cliId,
