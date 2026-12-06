@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
+import { resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
 import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig } from '../core/config.js';
 import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
+import { buildPersonalTriagePrompt, parsePersonalTriageOutput } from '../core/personal-actions.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
@@ -131,6 +132,21 @@ async function main(): Promise<void> {
     return out ? out.trim().slice(0, 600) : undefined;
   };
 
+  const triagePersonal = async (snap: PersonalFeishuSnapshot) => {
+    const cfg = config();
+    const spec = resolveFeishuDigestSpec(cfg);
+    if (!spec) return undefined;
+    const hasData = snap.meetings.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length;
+    const engine = `${spec.cli}${spec.model ? ` · ${spec.model}` : ''}`;
+    if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], engine };
+    const prompt = buildPersonalTriagePrompt(snap);
+    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 65_000 });
+    if (!out) return undefined;
+    const parsed = parsePersonalTriageOutput(out, snap);
+    if (!parsed) return undefined;
+    return { ...parsed, engine };
+  };
+
   const restartService = async (target: 'deck' | 'botmux' | 'herdr-reload'): Promise<{ message: string }> => {
     if (target === 'herdr-reload') {
       const r = await exec('herdr', ['server', 'reload-config'], { timeoutMs: 8_000 });
@@ -179,6 +195,7 @@ async function main(): Promise<void> {
     summarizeAgent,
     fetchPersonal,
     digestPersonal,
+    triagePersonal,
     restartService,
     exec,
     loadConfig: config,

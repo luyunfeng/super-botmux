@@ -27,15 +27,29 @@ export interface PersonalMessageItem {
   url?: string;
 }
 
+export interface PersonalMeetingItem {
+  id: string;
+  topic: string;
+  startAt?: number;
+  endAt?: number;
+  noteId?: string;
+  minuteToken?: string;
+  url?: string;
+  excerpt?: string;
+  todos?: string[];
+}
+
 export interface PersonalFeishuSnapshot {
   at: number;
   profile: string;
+  ownerName?: string;
   timeline: PersonalTimelineItem[];
   atMe: PersonalMessageItem[];
   dms: PersonalMessageItem[];
   flags: PersonalMessageItem[];
   tasks: PersonalTimelineItem[];
   approvals: PersonalTimelineItem[];
+  meetings: PersonalMeetingItem[];
   gaps: Array<{ area: string; reason: string; missingScope?: string }>;
   digest?: { text: string; updatedAt: number };
 }
@@ -139,6 +153,7 @@ export async function fetchPersonalFeishu(
   const flags: PersonalMessageItem[] = [];
   const tasks: PersonalTimelineItem[] = [];
   const approvals: PersonalTimelineItem[] = [];
+  const meetings: PersonalMeetingItem[] = [];
 
   const env = {
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
@@ -161,11 +176,13 @@ export async function fetchPersonalFeishu(
   }
 
   let ownerOpenId = '';
+  let ownerName = '';
   try {
     const authRes = await exec('lark-cli', ['--profile', profile, 'auth', 'status', '--json'], { timeoutMs: 8_000, env });
     if (authRes.code === 0) {
       const auth = JSON.parse(authRes.stdout) as Row;
       ownerOpenId = String(auth?.identities?.user?.openId ?? '');
+      ownerName = String(auth?.identities?.user?.name ?? auth?.identities?.user?.userName ?? '');
     }
   } catch { /* best effort */ }
 
@@ -173,6 +190,8 @@ export async function fetchPersonalFeishu(
   const calStart = bjIsoNoMs(dayStart);
   const calEnd = bjIsoNoMs(dayStart + 48 * HOUR);
   const msgSince = bjIsoNoMs(now - 48 * HOUR);
+  const vcSince = bjIsoNoMs(now - 7 * 24 * HOUR);
+  const vcEnd = bjIsoNoMs(now);
 
   await Promise.all([
     // 1. Calendar (today + tomorrow)
@@ -320,12 +339,102 @@ export async function fetchPersonalFeishu(
         });
       }
     })(),
+
+    // 7. Recent video meetings & AI notes / minutes action items (last 7 days, capped to latest 6)
+    (async () => {
+      const searchReply = await callLark('近期会议', ['vc', '+search', '--start', vcSince, '--end', vcEnd, '--page-size', '10']);
+      if (!searchReply) return;
+      const rawMeetings = rowsOf(searchReply, ['meetings', 'meeting_list', 'items']).slice(0, 6);
+      if (!rawMeetings.length) return;
+      const byId = new Map<string, PersonalMeetingItem>();
+      const ids: string[] = [];
+      for (const r of rawMeetings) {
+        const id = String(r.meeting_id ?? r.id ?? '').trim();
+        if (!id || byId.has(id)) continue;
+        ids.push(id);
+        byId.set(id, {
+          id,
+          topic: truncate(oneLine(String(r.topic ?? r.meeting_topic ?? r.title ?? '视频会议')), 80),
+          startAt: parseTs(r.start_time ?? r.create_time),
+          endAt: parseTs(r.end_time),
+          url: typeof r.url === 'string' ? r.url : undefined,
+        });
+      }
+      if (!ids.length) return;
+      const detailReply = await callLark('会议详情', ['vc', '+detail', '--meeting-ids', ids.join(',')]);
+      if (detailReply) {
+        for (const r of rowsOf(detailReply, ['meetings', 'meeting_details', 'items'])) {
+          const id = String(r.meeting_id ?? r.id ?? '').trim();
+          const item = byId.get(id);
+          if (!item) continue;
+          const noteId = String(r.note_id ?? r.note?.note_id ?? '').trim();
+          const minTok = String(r.minute_token ?? r.recording?.minute_token ?? r.minute?.token ?? '').trim();
+          if (noteId) item.noteId = noteId;
+          if (minTok) item.minuteToken = minTok;
+          const link = r.note_url ?? r.minute_url ?? r.recording?.url ?? r.url;
+          if (typeof link === 'string' && link) item.url = link;
+        }
+      }
+      // Fetch AI meeting notes (preferred, auto-shared with participants) for up to 5 recent meetings
+      const withNotes = [...byId.values()].filter(m => m.noteId).slice(0, 5);
+      for (const m of withNotes) {
+        const noteReply = await callLark('会议纪要', ['note', '+detail', '--note-id', m.noteId!]);
+        if (!noteReply) break; // stop immediately if missing vc:note:read scope
+        const data = (noteReply.data ?? noteReply) as Row;
+        const docToken = String(data.note_doc_token ?? data.note?.note_doc_token ?? '').trim();
+        const docUrl = data.note_doc_url ?? data.url;
+        if (typeof docUrl === 'string' && docUrl) m.url = docUrl;
+        else if (docToken && !m.url) m.url = `https://feishu.cn/docx/${encodeURIComponent(docToken)}`;
+        if (docToken) {
+          const docReply = await callLark('纪要正文', ['docs', '+fetch', '--doc', docToken, '--doc-format', 'markdown'], 20_000);
+          const md = String(docReply?.data?.markdown ?? docReply?.data?.content ?? docReply?.markdown ?? '').trim();
+          if (md) {
+            m.excerpt = md.slice(0, 2200);
+            const todos = md
+              .split(/\r?\n/)
+              .map(l => l.trim())
+              .filter(l => !l.startsWith('#') && /^(?:[-*•]\s*\[[ x]?\]|[-*•]\s*(?:待办|行动项|TODO|Action)|.*(?:待办|跟进|负责|确认|输出|提交|排查|修复))/.test(l))
+              .map(l => truncate(oneLine(l.replace(/^[-*•]\s*(\[[ x]?\])?\s*/, '')), 140))
+              .slice(0, 8);
+            if (todos.length) m.todos = todos;
+          }
+        }
+      }
+      // Fallback: batch fetch minutes AI todos/summary for meetings without note_doc_token
+      const needMin = [...byId.values()].filter(m => !m.excerpt && m.minuteToken).slice(0, 4);
+      if (needMin.length) {
+        const minReply = await callLark('会议妙记', [
+          'minutes', '+detail',
+          '--minute-tokens', needMin.map(m => m.minuteToken!).join(','),
+          '--todo', '--summary',
+        ]);
+        if (minReply) {
+          for (const r of rowsOf(minReply, ['minutes', 'items'])) {
+            const tok = String(r.minute_token ?? r.token ?? '').trim();
+            const item = needMin.find(m => m.minuteToken === tok);
+            if (!item) continue;
+            if (typeof r.url === 'string' && r.url) item.url = r.url;
+            const summary = typeof r.summary === 'string' ? r.summary : (typeof r.ai_summary === 'string' ? r.ai_summary : '');
+            if (summary) item.excerpt = summary.slice(0, 1800);
+            const rawTodos = Array.isArray(r.todos) ? r.todos : (Array.isArray(r.ai_todos) ? r.ai_todos : []);
+            const todos = rawTodos
+              .map((t: unknown) => (typeof t === 'string' ? t : oneLine(String((t as Row)?.content ?? (t as Row)?.title ?? (t as Row)?.text ?? ''))))
+              .filter(Boolean)
+              .map(s => truncate(s, 140))
+              .slice(0, 8);
+            if (todos.length) item.todos = todos;
+          }
+        }
+      }
+      for (const m of byId.values()) meetings.push(m);
+    })(),
   ]);
 
   timeline.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   atMe.sort((a, b) => b.ts - a.ts);
   dms.sort((a, b) => b.ts - a.ts);
   flags.sort((a, b) => b.ts - a.ts);
+  meetings.sort((a, b) => (b.startAt ?? 0) - (a.startAt ?? 0));
 
-  return { at: now, profile, timeline, atMe, dms, flags, tasks, approvals, gaps };
+  return { at: now, profile, ...(ownerName ? { ownerName } : {}), timeline, atMe, dms, flags, tasks, approvals, meetings, gaps };
 }

@@ -1,4 +1,16 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  buildFallbackPersonalActions,
+  dismissPersonalAction,
+  loadPersonalActionsState,
+  parsePersonalTriageOutput,
+  restorePersonalAction,
+  saveTriagedPersonalActions,
+  visiblePersonalActions,
+} from '../../plugins/deck/src/core/personal-actions.js';
 import { fetchPersonalFeishu } from '../../plugins/deck/src/scan/feishu-personal.js';
 import type { Exec } from '../../plugins/deck/src/types.js';
 
@@ -141,6 +153,52 @@ describe('fetchPersonalFeishu', () => {
           stderr: '',
         };
       }
+      if (args.includes('vc') && args.includes('+search')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              meetings: [
+                { meeting_id: 'mtg_1', topic: '编辑锁评审会', start_time: String(now - 3600_000) },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (args.includes('vc') && args.includes('+detail')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              meetings: [{ meeting_id: 'mtg_1', note_id: 'note_1' }],
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (args.includes('note') && args.includes('+detail')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { note_doc_token: 'doc_note_1', note_doc_url: 'https://feishu.cn/docx/doc_note_1' },
+          }),
+          stderr: '',
+        };
+      }
+      if (args.includes('docs') && args.includes('+fetch')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { markdown: '## 待办\n- 确认任务级编辑锁边界并同步前端' },
+          }),
+          stderr: '',
+        };
+      }
       return { code: 0, stdout: '{}', stderr: '' };
     };
 
@@ -172,8 +230,45 @@ describe('fetchPersonalFeishu', () => {
     expect(snap.flags[0].text).toBe('上线检查清单');
     expect(snap.approvals).toHaveLength(1);
     expect(snap.approvals[0].title).toBe('发布变更审批');
+    expect(snap.meetings).toHaveLength(1);
+    expect(snap.meetings[0].topic).toBe('编辑锁评审会');
+    expect(snap.meetings[0].todos).toEqual(['确认任务级编辑锁边界并同步前端']);
     expect(snap.gaps).toEqual([
       { area: '个人待办', reason: 'missing scope', missingScope: 'task:task:read' },
     ]);
+
+    // Triage parsing, persistent dismiss across future scans, and restore
+    const tmp = mkdtempSync(join(tmpdir(), 'deck-pa-'));
+    try {
+      const parsed = parsePersonalTriageOutput(
+        JSON.stringify({
+          digest: '- 会议遗留：确认编辑锁边界',
+          items: [
+            { id: 'meeting:mtg_1:0', source: 'meeting', title: '确认任务级编辑锁边界', who: '编辑锁评审会', priority: 'high' },
+            { id: 'at:m_at1', source: 'at', title: '回复发版时间确认', who: 'Alice', priority: 'medium' },
+          ],
+        }),
+        snap,
+        now,
+      );
+      expect(parsed?.items).toHaveLength(2);
+      expect(parsed?.items[0].url).toBe('https://feishu.cn/docx/doc_note_1');
+      expect(parsed?.items[1].url).toContain('m_at1');
+
+      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now);
+      dismissPersonalAction(tmp, 'at:m_at1', now + 1000);
+      // Re-scanning later must keep dismissed item hidden
+      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now + 2000);
+      let vis = visiblePersonalActions(loadPersonalActionsState(tmp));
+      expect(vis.active.map(x => x.id)).toEqual(['meeting:mtg_1:0']);
+      expect(vis.dismissed.map(x => x.id)).toEqual(['at:m_at1']);
+
+      restorePersonalAction(tmp, 'at:m_at1');
+      vis = visiblePersonalActions(loadPersonalActionsState(tmp));
+      expect(vis.active.map(x => x.id)).toEqual(['meeting:mtg_1:0', 'at:m_at1']);
+      expect(buildFallbackPersonalActions(snap, now).length).toBeGreaterThanOrEqual(3);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

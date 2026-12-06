@@ -16,6 +16,15 @@ import { oneLine, truncate } from '../core/text.js';
 import { webTokenPath, writeFileAtomic } from '../core/paths.js';
 import { loadAgentSummaries, upsertAgentSummary } from '../core/agent-summaries.js';
 import { buildBotRoster, renderBotRosterMarkdown, saveBotRole, type BotRoleTier } from '../core/bot-roster.js';
+import {
+  buildFallbackPersonalActions,
+  dismissPersonalAction,
+  loadPersonalActionsState,
+  restorePersonalAction,
+  saveTriagedPersonalActions,
+  visiblePersonalActions,
+  type PersonalActionItem,
+} from '../core/personal-actions.js';
 import { configPath } from '../core/config.js';
 import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
 import { dispatchCard } from './dispatch.js';
@@ -52,6 +61,7 @@ export interface DeckServerOptions {
   summarizeAgent?: (input: { agent: AgentView; screen?: string; events: DeckEvent[] }) => Promise<AgentSummary | undefined>;
   fetchPersonal?: () => Promise<PersonalFeishuSnapshot>;
   digestPersonal?: (snap: PersonalFeishuSnapshot) => Promise<string | undefined>;
+  triagePersonal?: (snap: PersonalFeishuSnapshot) => Promise<{ digest?: string; items: PersonalActionItem[]; engine?: string } | undefined>;
   restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   now?: () => number;
   tickMs?: number;
@@ -301,10 +311,24 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   const timers = new Set<NodeJS.Timeout>();
   let closed = false;
 
-  // ── Personal Feishu cache (5 min TTL, non-blocking background refresh) ────
+  // ── Personal Feishu cache & proactive doubao triage (5 min fetch / 30 min patrol) ──
   const PERSONAL_TTL_MS = 5 * 60_000;
+  const TRIAGE_PATROL_MS = 30 * 60_000;
   let personalCache: PersonalFeishuSnapshot | undefined;
   let personalInflight: Promise<PersonalFeishuSnapshot | undefined> | undefined;
+  let triageInflight: Promise<void> | undefined;
+
+  const actionsPayload = () => {
+    const st = loadPersonalActionsState(opts.deckHome);
+    const { active, dismissed } = visiblePersonalActions(st);
+    return {
+      active,
+      dismissed,
+      updatedAt: st.updatedAt,
+      engine: st.engine,
+      running: Boolean(triageInflight),
+    };
+  };
 
   const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
     if (!opts.fetchPersonal) return Promise.resolve(undefined);
@@ -316,6 +340,11 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
         .then(snap => {
           if (prevDigest && !snap.digest) snap.digest = prevDigest;
           personalCache = snap;
+          // Seed fallback actions on very first fetch if no persisted triage exists yet
+          const st = loadPersonalActionsState(opts.deckHome);
+          if (st.updatedAt === 0 && st.items.length === 0) {
+            saveTriagedPersonalActions(opts.deckHome, buildFallbackPersonalActions(snap, now()), '快速初筛', now());
+          }
           return snap;
         })
         .catch(err => {
@@ -326,6 +355,30 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     }
     if (!force && personalCache) return Promise.resolve(personalCache);
     return personalInflight;
+  };
+
+  const runPersonalTriage = async (forceFetch = false): Promise<void> => {
+    if (!opts.fetchPersonal) return;
+    if (triageInflight) return triageInflight;
+    triageInflight = (async () => {
+      const snap = await loadPersonal(forceFetch);
+      if (!snap) return;
+      let triaged: { digest?: string; items: PersonalActionItem[]; engine?: string } | undefined;
+      if (opts.triagePersonal) {
+        try { triaged = await opts.triagePersonal(snap); } catch (err) {
+          console.error('[deck] personal triage failed:', (err as Error).message);
+        }
+      }
+      const items = triaged && triaged.items.length > 0
+        ? triaged.items
+        : buildFallbackPersonalActions(snap, now());
+      const engine = triaged?.engine ?? '规则兜底';
+      saveTriagedPersonalActions(opts.deckHome, items, engine, now());
+      if (triaged?.digest && personalCache) {
+        personalCache.digest = { text: triaged.digest, updatedAt: now() };
+      }
+    })().finally(() => { triageInflight = undefined; });
+    return triageInflight;
   };
 
   // ── Engine ticks: serialized, shared by the loop and /api/refresh ─────────
@@ -608,32 +661,48 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     }
 
     if (method === 'GET' && path === '/api/personal') {
-      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null });
+      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null, actions: actionsPayload() });
       const force = q.get('refresh') === '1' || q.get('refresh') === 'true';
       const personal = await loadPersonal(force);
-      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ?? null });
+      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ?? null, actions: actionsPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/triage') {
+      if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
+      await runPersonalTriage(true);
+      return sendJson(res, 200, { ok: true, personal: personalCache ?? null, actions: actionsPayload() });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/personal\/actions\/([^/]+)\/(dismiss|restore)$/.exec(path))) {
+      const id = decodeURIComponent(m[1]);
+      if (m[2] === 'dismiss') dismissPersonalAction(opts.deckHome, id, now());
+      else restorePersonalAction(opts.deckHome, id);
+      return sendJson(res, 200, { ok: true, actions: actionsPayload() });
     }
 
     if (method === 'POST' && path === '/api/personal/digest') {
       if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
-      const personal = await loadPersonal(false);
+      await runPersonalTriage(false);
+      const personal = personalCache;
       if (!personal) throw new HttpError(503, 'personal_empty', '暂未拉取到个人飞书消息');
-      let text: string | undefined;
-      if (opts.digestPersonal) {
-        try { text = await opts.digestPersonal(personal); } catch { text = undefined; }
+      if (!personal.digest) {
+        let text: string | undefined;
+        if (opts.digestPersonal) {
+          try { text = await opts.digestPersonal(personal); } catch { text = undefined; }
+        }
+        if (!text) {
+          const parts = [
+            personal.meetings.length ? `近 7 天会议 ${personal.meetings.length} 场` : '',
+            personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
+            personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
+            personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
+            personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
+          ].filter(Boolean);
+          text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
+        }
+        personal.digest = { text, updatedAt: now() };
       }
-      if (!text) {
-        const parts = [
-          personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
-          personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
-          personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
-          personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
-        ].filter(Boolean);
-        text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
-      }
-      personal.digest = { text, updatedAt: now() };
-      personalCache = personal;
-      return sendJson(res, 200, { ok: true, digest: personal.digest, personal });
+      return sendJson(res, 200, { ok: true, digest: personal.digest, personal, actions: actionsPayload() });
     }
 
     if (method === 'POST' && path === '/api/service/restart') {
@@ -1015,10 +1084,19 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     if (opts.fetchPersonal) {
       const warmup = setTimeout(() => {
         timers.delete(warmup);
-        if (!closed) void loadPersonal(false);
-      }, 1_500);
+        if (closed) return;
+        const st = loadPersonalActionsState(opts.deckHome);
+        if (now() - st.updatedAt > 20 * 60_000) void runPersonalTriage(false);
+        else void loadPersonal(false);
+      }, 2_000);
       warmup.unref();
       timers.add(warmup);
+
+      const patrol = setInterval(() => {
+        if (!closed) void runPersonalTriage(true);
+      }, TRIAGE_PATROL_MS);
+      patrol.unref();
+      timers.add(patrol);
     }
   }
   const ka = setInterval(() => { for (const c of sseClients) c.write(': keepalive\n\n'); }, 20_000);

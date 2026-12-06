@@ -493,7 +493,8 @@ const S = {
   recap7d: null,
   links: null,
   roster: null, editBotId: '', showCfgJson: false,
-  personal: null, personalBusy: false, digestBusy: false,
+  personal: null, personalActions: { active: [], dismissed: [], updatedAt: 0, engine: '', running: false },
+  personalBusy: false, digestBusy: false, triageBusy: false, showDismissed: false, inboxTab: 'all',
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
   openDetails: new Set(), draftDirty: false, screenBusy: false, opener: null,
@@ -773,28 +774,49 @@ function viewOverview() {
     return '<li>' + (act ? '<button class="linkish" ' + act + '>' + txt + '</button>' : txt) + '</li>';
   }).join('');
   const P = S.personal;
-  const pAtNeed = P ? (P.atMe || []).filter(x => x.needsReply).length : 0;
-  const pAppCnt = P ? (P.approvals || []).length : 0;
-  const feishuNote = P && (pAtNeed || pAppCnt)
-    ? '，飞书有 ' + [pAppCnt ? pAppCnt + ' 项待审批' : '', pAtNeed ? pAtNeed + ' 条 @你待回复' : ''].filter(Boolean).join('、')
+  const PA = S.personalActions || { active: [], dismissed: [], updatedAt: 0, engine: '', running: false };
+  const pActive = (PA.active || []).filter(x => matchQ(q, x.title, x.who, x.detail, x.due));
+  const pDismissed = PA.dismissed || [];
+  const totalNeed = attn.length + pActive.length;
+  const meetingNeed = pActive.filter(x => x.source === 'meeting').length;
+  const msgNeed = pActive.length - meetingNeed;
+  const feishuNote = pActive.length
+    ? '，另有 ' + [meetingNeed ? meetingNeed + ' 条会议遗留' : '', msgNeed ? msgNeed + ' 条飞书找你/待办' : ''].filter(Boolean).join('、')
     : '';
-  const leadText = attn.length
-    ? greeting() + '。现在有 <em>' + attn.length + ' 件事</em>等你处理' + (blocked.length ? '，' + blocked.length + ' 个 Agent 等你回复' : working.length ? '，<strong>' + working.length + ' 个 Agent</strong> 正在干活' : '') + feishuNote + '。'
-    : greeting() + '。现在没有阻塞项，<strong>' + working.length + ' 个 Agent</strong> 正在推进，共在线 ' + s.agents.length + ' 个会话' + feishuNote + '。';
+  const leadText = totalNeed
+    ? greeting() + '。现在有 <em>' + totalNeed + ' 件事</em>等你处理' + (blocked.length ? '，' + blocked.length + ' 个 Agent 等你回复' : working.length ? '，<strong>' + working.length + ' 个 Agent</strong> 正在干活' : '') + feishuNote + '。'
+    : greeting() + '。现在没有阻塞或待处理项，<strong>' + working.length + ' 个 Agent</strong> 正在推进，共在线 ' + s.agents.length + ' 个会话。';
   const briefHTML = '<section class="brief" aria-label="今日简报"><div>' +
     '<div class="lead">' + leadText + '</div>' +
     (topLines ? '<ol>' + topLines + '</ol>' : (s.quip ? '<div class="sub-quip">' + esc(s.quip) + '</div>' : '')) +
     '</div><div class="stats">' +
-    '<div class="stat need"><b>' + attn.length + '</b><span>需要你</span></div>' +
+    '<div class="stat need"><b>' + totalNeed + '</b><span>待我处理</span></div>' +
     '<div class="stat work"><b>' + working.length + '</b><span>Agent 工作中</span></div>' +
     '<div class="stat ok"><b>' + commits7d + '</b><span>近 7 天提交</span></div>' +
-    '<div class="stat"><b>' + (P ? ((P.atMe || []).length + (P.approvals || []).length) : activeCards.length) + '</b><span>' + (P ? '飞书 @我/审批' : '推进/待验收') + '</span></div>' +
+    '<div class="stat"><b>' + pActive.length + '</b><span>会议 &amp; 飞书待办</span></div>' +
     '</div></section>';
 
-  // 2. Left: "需要你" inbox + Right: "今日动态" timeline
+  // 2. Left: "需要你" unified inbox (Agent/Code + Feishu/Meeting triaged by doubao with dismiss/restore)
+  const PA_SRC_LABEL = { meeting: '会议遗留', at: '群里 @我', dm: '私聊找我', task: '飞书待办', approval: '待审批' };
+  const PA_SRC_PILL = { meeting: 'p-bad', approval: 'p-bad', at: 'p-need', dm: 'p-need', task: 'p-work' };
+  const paRows = pActive.map(item => {
+    const stripe = item.priority === 'high' ? 's-danger' : item.priority === 'medium' ? 's-need' : 's-info';
+    const pillCls = PA_SRC_PILL[item.source] || 'p-need';
+    const pillTxt = PA_SRC_LABEL[item.source] || '飞书待办';
+    const whyParts = [item.who, item.due ? '截止 ' + item.due : '', item.createdAt ? ago(item.createdAt) : ''].filter(Boolean);
+    const acts = [];
+    if (item.url) acts.push('<a class="btn sm primary" href="' + esc(item.url) + '" target="_blank" rel="noopener">去飞书 ↗</a>');
+    acts.push('<button class="btn sm" data-act="pa-mkcard" data-id="' + esc(item.id) + '" title="转为看板任务卡，可派给 Agent 执行">转任务卡</button>');
+    acts.push('<button class="btn sm" data-act="pa-dismiss" data-id="' + esc(item.id) + '" title="标记已处理/不再关注，之后巡检不会再出现">取消关注</button>');
+    return '<div class="item"><span class="stripe ' + stripe + '"></span><div>' +
+      '<div class="t"><span class="pill ' + pillCls + '">' + pillTxt + '</span><span>' + esc(item.title) + '</span></div>' +
+      (item.detail ? '<div class="d">' + esc(item.detail) + '</div>' : '') +
+      (whyParts.length ? '<div class="why">' + esc(whyParts.join(' · ')) + '</div>' : '') +
+      '</div><div class="acts">' + acts.join('') + '</div></div>';
+  });
+
   const attnFiltered = attn.filter(a => matchQ(q, a.title, a.detail, a.branch, a.repo, a.card));
-  const attnLim = S.attnAll ? 99 : 6;
-  const attnRows = attnFiltered.slice(0, attnLim).map(a => {
+  const agentRows = attnFiltered.map(a => {
     const stripe = a.severity === 'high' ? 's-danger' : a.severity === 'medium' ? 's-need' : 's-info';
     const pillCls = a.severity === 'high' ? 'p-bad' : a.severity === 'medium' ? 'p-need' : 'p-idle';
     const pillTxt = a.kind === 'agent-blocked' ? '等你回复' : a.kind === 'agent-done' ? '刚完成' : a.kind === 'card-review' ? '等你验收' : a.kind === 'card-due' ? '已到期' : a.kind === 'branch-done-unmerged' ? '完成未合' : '待关注';
@@ -811,12 +833,32 @@ function viewOverview() {
       (a.detail ? '<div class="d">' + esc(a.detail) + '</div>' : '') +
       (whyParts.length ? '<div class="why">' + esc(whyParts.join(' · ')) + '</div>' : '') +
       '</div><div class="acts">' + acts.join('') + '</div></div>';
-  }).join('');
-  const attnMore = attnFiltered.length > 6 ? '<div style="padding-top:8px"><button class="btn sm" data-act="attn-more">' + (S.attnAll ? '收起' : '展开全部 ' + attnFiltered.length + ' 条') + '</button></div>' : '';
+  });
+
+  const combinedRows = S.inboxTab === 'personal' ? paRows : S.inboxTab === 'agent' ? agentRows : paRows.concat(agentRows);
+  const attnLim = S.attnAll ? 99 : 8;
+  const visibleRows = combinedRows.slice(0, attnLim).join('');
+  const attnMore = combinedRows.length > 8 ? '<div style="padding-top:8px"><button class="btn sm" data-act="attn-more">' + (S.attnAll ? '收起' : '展开全部 ' + combinedRows.length + ' 条') + '</button></div>' : '';
+  const dismissedBox = pDismissed.length
+    ? '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">' +
+      '<button class="btn sm" data-act="pa-dismissed-toggle">' + (S.showDismissed ? '收起已取消关注' : '已取消关注 (' + pDismissed.length + ')') + '</button>' +
+      (S.showDismissed ? '<div style="margin-top:6px;display:grid;gap:5px">' + pDismissed.slice(0, 15).map(d =>
+        '<div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)"><span class="chip">' + esc(PA_SRC_LABEL[d.source] || '飞书') + '</span><span class="ell" style="flex:1">' + esc(d.title) + (d.who ? ' · ' + esc(d.who) : '') + '</span><button class="btn sm" data-act="pa-restore" data-id="' + esc(d.id) + '">恢复关注</button></div>'
+      ).join('') + '</div>' : '') + '</div>'
+    : '';
+  const triageMeta = PA.updatedAt
+    ? '主动提炼 · ' + (PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)
+    : '每 30 分钟由豆包引擎自动提炼会议与飞书待办';
   const inboxPanel = '<section class="panel" aria-label="需要你">' +
-    '<div class="ph"><h2>需要你</h2><span class="src">Agent 阻塞 · 刚完成 · 验收 · 分支提醒</span>' +
-    '<div class="right"><span class="pill ' + (attn.length ? 'p-need' : 'p-ok') + '">' + attn.length + ' 项</span></div></div>' +
-    '<div class="pb">' + (attnRows ? attnRows + attnMore : '<div class="empty">现在没有要你拍板或处理的事，很安静。</div>') + '</div></section>';
+    '<div class="ph"><h2>需要你</h2><span class="src">' + esc(triageMeta) + '</span>' +
+    '<div class="right">' +
+    '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在扫描提炼…' : '立即扫描消息 &amp; 会议') + '</button>' +
+    '<div class="seg" role="tablist">' +
+    '<button role="tab" data-act="inbox-tab" data-t="all" aria-selected="' + (S.inboxTab === 'all') + '">全部 ' + (paRows.length + agentRows.length) + '</button>' +
+    '<button role="tab" data-act="inbox-tab" data-t="personal" aria-selected="' + (S.inboxTab === 'personal') + '">会议 &amp; 找我 ' + paRows.length + '</button>' +
+    '<button role="tab" data-act="inbox-tab" data-t="agent" aria-selected="' + (S.inboxTab === 'agent') + '">Agent ' + agentRows.length + '</button>' +
+    '</div></div></div>' +
+    '<div class="pb">' + (visibleRows ? visibleRows + attnMore : '<div class="empty">' + (S.inboxTab === 'personal' ? '当前没有待处理的会议遗留或飞书找你事项（可点右上角「立即扫描消息 & 会议」刷新）。' : '现在没有要你拍板或处理的事，很安静。') + '</div>') + dismissedBox + '</div></section>';
 
   const tlEvents = S.events.list.filter(e => matchQ(q, e.text, e.agentLabel, e.branch, e.card)).slice(0, 8);
   const evTlItems = tlEvents.map((e, idx) => {
@@ -967,7 +1009,18 @@ function viewOverview() {
     : '';
 
   let digestBody = '';
-  if (S.digestTab === 'at') {
+  const meetList = ((P && P.meetings) || []).filter(m => matchQ(q, m.topic, m.excerpt, (m.todos || []).join(' ')));
+  if (S.digestTab === 'meeting') {
+    digestBody = meetList.length
+      ? meetList.slice(0, 6).map(m =>
+          '<div class="dg"><div class="h"><span class="pill p-work">会议</span><b>' + esc(m.topic) + '</b>' +
+          '<span class="cnt">' + esc(m.startAt ? clock(m.startAt) : '') + '</span></div>' +
+          (m.todos && m.todos.length
+            ? m.todos.slice(0, 3).map(t => '<p>• ' + esc(t) + '</p>').join('')
+            : (m.excerpt ? '<p>' + esc(m.excerpt.slice(0, 140)) + '</p>' : '<p class="faint">暂无纪要正文（点打开查看）</p>')) +
+          '<div class="foot">' + (m.url ? '<a class="btn sm" href="' + esc(m.url) + '" target="_blank" rel="noopener">打开纪要/妙记 ↗</a>' : '') + '</div></div>').join('')
+      : '<div class="empty">' + (P ? '近 7 天暂无会议纪要或需先开通会议/妙记读取权限。' : '正在拉取近期会议纪要…') + '</div>';
+  } else if (S.digestTab === 'at') {
     digestBody = atList.length
       ? atList.slice(0, 8).map(m =>
           '<div class="dg"><div class="h"><b>' + esc(m.sender || '群成员') + '</b>' +
@@ -1017,9 +1070,10 @@ function viewOverview() {
     '<button class="btn sm" data-act="personal-digest"' + (S.digestBusy ? ' disabled' : '') + '>' + (S.digestBusy ? '归纳中…' : 'AI 归纳') + '</button>' +
     '<button class="btn sm" data-act="personal-refresh"' + (S.personalBusy ? ' disabled' : '') + '>' + (S.personalBusy ? '刷新中…' : '刷新') + '</button>' +
     '<div class="seg" role="tablist">' +
+    '<button role="tab" data-act="dg-tab" data-d="meeting" aria-selected="' + (S.digestTab === 'meeting') + '">会议 ' + meetList.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="at" aria-selected="' + (S.digestTab === 'at') + '">@我 ' + atList.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="dm" aria-selected="' + (S.digestTab === 'dm') + '">私聊 ' + dmList.length + '</button>' +
-    '<button role="tab" data-act="dg-tab" data-d="todo" aria-selected="' + (S.digestTab === 'todo') + '">待办/审批 ' + todoItems.length + '</button>' +
+    '<button role="tab" data-act="dg-tab" data-d="todo" aria-selected="' + (S.digestTab === 'todo') + '">待办 ' + todoItems.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="feishu" aria-selected="' + (S.digestTab === 'feishu') + '">话题 ' + feishuAgs.length + '</button>' +
     '</div></div></div><div class="pb">' + aiDigestBox + digestBody + gapNotice + '</div></section>';
 
@@ -1724,6 +1778,7 @@ const ACT = {
   },
   seg(el) { S.seg = el.dataset.st; renderView(); },
   'ag-filter'(el) { S.agentFilter = el.dataset.f; renderView(); },
+  'inbox-tab'(el) { S.inboxTab = el.dataset.t; renderView(); },
   'tl-tab'(el) { S.tlTab = el.dataset.t; renderView(); },
   'dg-tab'(el) { S.digestTab = el.dataset.d; renderView(); },
   async 'personal-refresh'() {
@@ -1731,15 +1786,58 @@ const ACT = {
     S.personalBusy = true; renderView();
     const r = await api('GET', '/api/personal?refresh=1');
     S.personalBusy = false;
-    if (r && r.personal) { S.personal = r.personal; toast('已刷新飞书日历与消息'); }
+    if (r) {
+      if (r.personal) S.personal = r.personal;
+      if (r.actions) S.personalActions = r.actions;
+      toast('已刷新飞书日历、会议与消息');
+    }
     renderView();
+  },
+  async 'personal-triage'() {
+    if (S.triageBusy) return;
+    S.triageBusy = true; renderView();
+    const r = await api('POST', '/api/personal/triage', {});
+    S.triageBusy = false;
+    if (r) {
+      if (r.personal) S.personal = r.personal;
+      if (r.actions) S.personalActions = r.actions;
+      toast('已完成飞书消息与会议待办提炼（' + ((r.actions && r.actions.active) || []).length + ' 项待处理）');
+    }
+    renderView();
+  },
+  async 'pa-dismiss'(el) {
+    const id = el.dataset.id;
+    const r = await api('POST', '/api/personal/actions/' + enc(id) + '/dismiss', {});
+    if (r && r.actions) { S.personalActions = r.actions; renderView(); toast('已取消关注，后续巡检不再重复提醒'); }
+  },
+  async 'pa-restore'(el) {
+    const id = el.dataset.id;
+    const r = await api('POST', '/api/personal/actions/' + enc(id) + '/restore', {});
+    if (r && r.actions) { S.personalActions = r.actions; renderView(); toast('已恢复关注'); }
+  },
+  'pa-dismissed-toggle'() { S.showDismissed = !S.showDismissed; renderView(); },
+  async 'pa-mkcard'(el) {
+    const id = el.dataset.id;
+    const item = ((S.personalActions && S.personalActions.active) || []).find(x => x.id === id);
+    if (!item) return;
+    const body = [item.who ? '来源：' + item.who : '', item.detail || '', item.url ? '原链接：' + item.url : ''].filter(Boolean).join('\n');
+    await createCard({
+      title: item.title,
+      status: 'todo',
+      body,
+      ...(item.url ? { links: [item.url] } : {}),
+    }, true);
   },
   async 'personal-digest'() {
     if (S.digestBusy) return;
     S.digestBusy = true; renderView();
     const r = await api('POST', '/api/personal/digest', {});
     S.digestBusy = false;
-    if (r && r.personal) { S.personal = r.personal; toast('已生成飞书要点归纳'); }
+    if (r) {
+      if (r.personal) S.personal = r.personal;
+      if (r.actions) S.personalActions = r.actions;
+      toast('已生成飞书要点归纳并更新待处理清单');
+    }
     renderView();
   },
   async 'bots-refresh'() {
@@ -2221,7 +2319,10 @@ async function boot() {
     S.personalBusy = true;
     api('GET', '/api/personal', null, { quiet: true }).then(r => {
       S.personalBusy = false;
-      if (r && r.personal) S.personal = r.personal;
+      if (r) {
+        if (r.personal) S.personal = r.personal;
+        if (r.actions) S.personalActions = r.actions;
+      }
       if (S.tab === 'overview') renderView();
     });
   }
