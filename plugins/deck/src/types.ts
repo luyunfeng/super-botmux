@@ -183,6 +183,8 @@ export type Tone = 'snark' | 'plain';
 
 export type AssistantCli = 'agy' | 'doubao' | 'claude' | 'codex' | 'off';
 export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'doubao', 'claude', 'codex', 'off'];
+export type AssistantEffort = 'low' | 'medium' | 'high';
+export const ASSISTANT_EFFORTS: readonly AssistantEffort[] = ['low', 'medium', 'high'];
 
 export type BotRoleTier = 'hub' | 'project' | 'free' | 'ops' | 'legacy';
 
@@ -210,13 +212,16 @@ export interface DeckConfig {
   /** Default assistant used for one-click context summary, alert digests, and card dispatch default. */
   assistant?: {
     cli: AssistantCli;
-    /** Optional model override (e.g. `gemini-4-hydrogen-low` for agy). Empty/absent uses CLI default. */
+    /** Optional model override (e.g. `5` for Doubao 2.1 Pro). Empty/absent uses CLI default. */
     model?: string;
+    /** Reasoning effort for CLI engines that support it (e.g. doubao: low | medium | high). */
+    effort?: AssistantEffort;
   };
-  /** Dedicated assistant for Feishu personal message AI digest (defaults to doubao / model 5). */
+  /** Dedicated assistant for Feishu personal message AI digest & work storyline (defaults to doubao / model 5 / high). */
   feishuDigest?: {
     cli: AssistantCli;
     model?: string;
+    effort?: AssistantEffort;
   };
   /** Feishu sidebar feed-group tag names watched proactively by the personal triage engine (e.g. `['on track']`). */
   feishuWatchTags?: string[];

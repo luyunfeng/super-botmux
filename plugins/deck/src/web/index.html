@@ -244,6 +244,16 @@ button.chip:hover { border-color: var(--border-strong); color: var(--fg); }
 .story-card ul { margin: 2px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; display: grid; gap: 2px; }
 .story-card .sn { font-size: 12px; color: var(--st-need); background: var(--st-need-soft); border-radius: 6px; padding: 4px 8px; }
 .story-card .sf { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+.mem-box { margin: 6px 0 12px; padding: 11px 13px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); display: grid; gap: 9px; }
+.mem-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: space-between; }
+.mem-bar { height: 5px; border-radius: 99px; background: var(--border); overflow: hidden; width: 120px; }
+.mem-bar > i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
+.mem-bar.warn > i { background: var(--warning); }
+.mem-bar.full > i { background: var(--danger); }
+.mem-sug { background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
+.mem-row { display: flex; gap: 8px; align-items: flex-start; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-muted); font-size: 12.5px; line-height: 1.5; }
+.mem-row .mt { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.mem-row .ma { display: flex; gap: 4px; flex-shrink: 0; flex-wrap: wrap; }
 @media (max-width: 960px) { .hub-flow { grid-template-columns: minmax(0, 1fr); } .hub-arrow { transform: rotate(90deg); } }
 
 /* agent cards grid ("现场 Agent") */
@@ -501,7 +511,9 @@ const S = {
   recap7d: null,
   links: null,
   roster: null, editBotId: '', showCfgJson: false,
-  personal: null, personalActions: { active: [], dismissed: [], storyline: [], updatedAt: 0, engine: '', running: false },
+  personal: null, personalActions: { active: [], dismissed: [], storyline: [], memorySuggestions: [], updatedAt: 0, engine: '', running: false },
+  memory: { limit: 4000, used: 0, entries: [], archives: [], suggestions: [] },
+  showMemory: false, memTab: 'hot', memEditIdx: -1, memArchiveWeek: '', memArchiveQuery: '', memArchiveResults: [], memArchiveBusy: false,
   personalBusy: false, digestBusy: false, triageBusy: false, showDismissed: false, inboxTab: 'all',
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
@@ -566,23 +578,29 @@ function toast(msg, kind) {
 function showFatal() { S.fatal = true; $('#fatal').hidden = false; }
 const kindChip = k => '<span class="chip kind">' + esc(KIND_LABEL[k] || k || '其他') + '</span>';
 function kindOptions(sel) { return KINDS.map(k => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + KIND_LABEL[k] + '</option>').join(''); }
-const ASSISTANT_DEFAULT_MODEL = { agy: 'gemini-4-hydrogen-low', doubao: '5', claude: '', codex: '', off: '' };
+const ASSISTANT_DEFAULT_MODEL = { doubao: '5', agy: 'gemini-4-hydrogen-low', claude: '', codex: '', off: '' };
+const EFFORT_LABEL = { high: '深度思考', medium: '均衡', low: '快速' };
 function assistantConfig() {
   const a = (S.config && S.config.assistant) || {};
-  const cli = a.cli || 'agy';
+  const cli = a.cli || 'doubao';
   const model = a.model !== undefined ? a.model : (cli === 'agy' ? ((S.config && S.config.notify && S.config.notify.summaryModel) || 'gemini-4-hydrogen-low') : (ASSISTANT_DEFAULT_MODEL[cli] || ''));
-  return { cli, model: model || '' };
+  const effort = a.effort || (cli === 'doubao' ? 'high' : '');
+  return { cli, model: model || '', effort };
 }
 function feishuDigestConfig() {
   const f = (S.config && S.config.feishuDigest) || {};
   const cli = f.cli || 'doubao';
   const model = f.model !== undefined ? f.model : (ASSISTANT_DEFAULT_MODEL[cli] || '');
-  return { cli, model: model || '' };
+  const effort = f.effort || (cli === 'doubao' ? 'high' : '');
+  return { cli, model: model || '', effort };
+}
+function formatEngineLabel(cfg) {
+  if (!cfg || cfg.cli === 'off') return '已关闭（仅本地兜底）';
+  const baseText = cfg.model ? cfg.cli + ' · ' + cfg.model : cfg.cli;
+  return cfg.cli === 'doubao' && cfg.effort ? baseText + ' · ' + (EFFORT_LABEL[cfg.effort] || cfg.effort) : baseText;
 }
 function assistantLabel() {
-  const a = assistantConfig();
-  if (a.cli === 'off') return '已关闭（仅本地兜底）';
-  return a.model ? a.cli + ' · ' + a.model : a.cli;
+  return formatEngineLabel(assistantConfig());
 }
 function defaultDispatchCli() {
   const cli = assistantConfig().cli;
@@ -1100,12 +1118,67 @@ function viewOverview() {
   const ST_LABEL = { active: '推进中', waiting: '待确认', done: '已对齐' };
   const ST_PILL = { active: 'p-work', waiting: 'p-need', done: 'p-ok' };
   const watchTagsText = (((S.config && S.config.feishuWatchTags) || (P && P.watchTags) || ['on track'])).join(' / ');
+  const M = S.memory || { limit: 4000, used: 0, entries: [], archives: [], suggestions: [] };
+  const memPct = Math.min(100, Math.round(((M.used || 0) / (M.limit || 4000)) * 100));
+  const memBarCls = memPct >= 95 ? 'mem-bar full' : memPct >= 80 ? 'mem-bar warn' : 'mem-bar';
+  const memSugs = M.suggestions || [];
+  let memBoxHTML = '';
+  if (S.showMemory) {
+    const sugHTML = memSugs.length
+      ? '<div class="mem-sug"><div style="font-size:12px;font-weight:600;color:var(--accent)">💡 豆姐建议记住（提炼自近期会议与讨论，点一下收入热记忆）</div>' +
+        memSugs.map((txt, i) =>
+          '<div style="display:flex;gap:8px;align-items:center;font-size:12.5px"><span style="flex:1">' + esc(txt) + '</span>' +
+          '<button class="btn sm primary" data-act="mem-sug-add" data-i="' + i + '">记住</button>' +
+          '<button class="btn sm" data-act="mem-sug-drop" data-i="' + i + '">忽略</button></div>'
+        ).join('') + '</div>'
+      : '';
+    const hotBody = sugHTML +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap"><input id="mem-new" style="flex:1;min-width:220px" placeholder="新增一条长期记忆（如：项目核心对接人、敲定的长期口径、忌讳与偏好…）"><button class="btn sm primary" data-act="mem-add">记住</button></div>' +
+      ((M.entries && M.entries.length)
+        ? '<div style="display:grid;gap:6px">' + M.entries.map((entry, idx) =>
+            S.memEditIdx === idx
+              ? '<div class="mem-row"><textarea id="mem-edit-val" rows="2" style="flex:1">' + esc(entry) + '</textarea><div class="ma"><button class="btn sm primary" data-act="mem-edit-save" data-i="' + idx + '">保存</button><button class="btn sm" data-act="mem-edit-cancel">取消</button></div></div>'
+              : '<div class="mem-row"><div class="mt">' + esc(entry) + '</div><div class="ma">' +
+                '<button class="btn sm" data-act="mem-edit" data-i="' + idx + '">编辑</button>' +
+                '<button class="btn sm" data-act="mem-archive" data-i="' + idx + '" title="移入本周冷归档，释放热记忆空间且不丢失">归档到本周</button>' +
+                '<button class="btn sm danger" data-act="mem-del" data-i="' + idx + '">删除</button></div></div>'
+          ).join('') + '</div>'
+        : '<div class="empty" style="padding:10px">热记忆还是空的。写几条长期项目背景/对接人/既有口径，豆姐每次串故事线都会自动带着这些上下文思考。</div>');
+    const archWeeks = M.archives || [];
+    const archBody =
+      '<div style="display:flex;gap:6px;flex-wrap:wrap"><input id="mem-arch-q" style="flex:1;min-width:220px" value="' + esc(S.memArchiveQuery) + '" placeholder="深度回忆：输入关键词跨周检索历史归档（支持空格多关键词）"><button class="btn sm primary" data-act="mem-arch-search"' + (S.memArchiveBusy ? ' disabled' : '') + '>' + (S.memArchiveBusy ? '检索中…' : '深度查找') + '</button></div>' +
+      (archWeeks.length
+        ? '<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="faint" style="font-size:12px">按周归档：</span>' +
+          archWeeks.map(w => '<button class="chip' + (S.memArchiveWeek === w.week && !S.memArchiveQuery ? ' kind' : '') + '" data-act="mem-arch-week" data-w="' + esc(w.week) + '">' + esc(w.week) + ' (' + w.count + ')</button>').join('') + '</div>'
+        : '') +
+      (S.memArchiveResults && S.memArchiveResults.length
+        ? '<div style="display:grid;gap:5px">' + S.memArchiveResults.map(r =>
+            '<div class="mem-row"><span class="chip mono" style="flex-shrink:0">' + esc(r.week) + (r.date ? ' · ' + esc(r.date.slice(5)) : '') + '</span><div class="mt">' + esc(r.text) + '</div></div>'
+          ).join('') + '</div>'
+        : '<div class="empty" style="padding:10px">' + (S.memArchiveQuery ? '没有在按周归档里找到匹配「' + esc(S.memArchiveQuery) + '」的记录。' : archWeeks.length ? '点击上方周次或输入关键词查看历史归档。' : '还没有按周归档的历史记忆；把热记忆里已结束的条目点「归档到本周」就会按周沉淀在这里。') + '</div>');
+    memBoxHTML = '<div class="mem-box">' +
+      '<div class="mem-head">' +
+        '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
+          '<b style="font-size:13px">两层长期记忆</b>' +
+          '<span class="faint num" style="font-size:12px">热记忆 ' + (M.used || 0) + ' / ' + (M.limit || 4000) + ' 字（' + (M.entries || []).length + ' 条）</span>' +
+          '<span class="' + memBarCls + '"><i style="width:' + memPct + '%"></i></span>' +
+          '<span class="faint" style="font-size:12px">冷归档 ' + archWeeks.length + ' 周</span>' +
+        '</div>' +
+        '<div class="seg" role="tablist">' +
+          '<button role="tab" data-act="mem-tab" data-t="hot" aria-selected="' + (S.memTab === 'hot') + '">热记忆（常驻）</button>' +
+          '<button role="tab" data-act="mem-tab" data-t="archive" aria-selected="' + (S.memTab === 'archive') + '">按周归档（深度找回）</button>' +
+        '</div>' +
+      '</div>' +
+      (S.memTab === 'hot' ? hotBody : archBody) +
+    '</div>';
+  }
   const storyPanel = '<section class="panel" aria-label="上班故事线">' +
     '<div class="ph"><h2>上班故事线</h2><span class="src">把标签群（' + esc(watchTagsText) + '）、会议纪要、私聊、@我与本地代码按事件串成脉络</span>' +
     '<div class="right">' +
     (PA.updatedAt ? '<span class="faint" style="font-size:12px">' + esc((PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)) + '</span>' : '') +
-    '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在串故事线…' : '刷新故事线') + '</button></div></div>' +
-    '<div class="pb">' + (stories.length
+    '<button class="btn sm' + (S.showMemory ? ' primary' : '') + '" data-act="mem-toggle">长期记忆 ' + (M.used || 0) + '/' + (M.limit || 4000) + (memSugs.length ? ' · +' + memSugs.length + '建议' : '') + '</button>' +
+    '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在深度串故事线…' : '刷新故事线') + '</button></div></div>' +
+    '<div class="pb">' + memBoxHTML + (stories.length
       ? '<div class="story-grid">' + stories.map(st =>
           '<article class="story-card">' +
           '<div class="sh"><span class="st" title="' + esc(st.topic) + '">' + esc(st.topic) + '</span><span class="pill ' + (ST_PILL[st.status] || 'p-work') + '">' + esc(ST_LABEL[st.status] || '推进中') + '</span></div>' +
@@ -1116,7 +1189,7 @@ function viewOverview() {
           (st.url ? '<a class="btn sm" style="margin-left:auto" href="' + esc(st.url) + '" target="_blank" rel="noopener">去飞书 ↗</a>' : '') +
           '</div></article>'
         ).join('') + '</div>'
-      : '<div class="empty">' + (S.triageBusy || PA.running ? '正在串起你的标签群、会议纪要、私聊与本地研发故事线…' : '点右上角「刷新故事线」即可让豆包引擎把你最近的会议、标签群和开发进展串成脉络。') + '</div>') +
+      : '<div class="empty">' + (S.triageBusy || PA.running ? '豆包 Pro 正在深度串联你的长期记忆、标签群、会议纪要、私聊与本地研发故事线…' : '点右上角「刷新故事线」即可让豆包 Pro（深度思考）把你最近的会议、标签群和开发进展串成脉络。') + '</div>') +
     '</div></section>';
 
   const primaryBots = ((S.roster && S.roster.bots) || []).filter(b => b.tier !== 'legacy');
@@ -1166,20 +1239,26 @@ function viewBots() {
   const dutyRows = [
     {
       task: 'Agent 卡片「总结 / 批量总结」',
-      who: asst.cli === 'off' ? '已关闭（仅本地兜底）' : '指挥台默认总结助手（不经过飞书机器人）',
-      engine: asst.cli === 'off' ? 'off' : (asst.cli + (asst.model ? ' · ' + asst.model : ' · 默认模型')),
+      who: asst.cli === 'off' ? '已关闭（仅本地兜底）' : (asst.cli === 'doubao' ? '豆包 Pro 合规引擎（指挥台直接调用）' : '指挥台默认总结助手（不经过飞书机器人）'),
+      engine: formatEngineLabel(asst),
       scope: '读取 Herdr 屏幕输出与近期流水，生成 10 字人话标题、前几轮进展并同步改 Herdr 标签名',
       ctl: '<span class="chip kind">跟随上方默认引擎</span>',
     },
     {
-      task: '飞书消息「AI 归纳」',
+      task: '上班故事线 &amp; 飞书消息巡检 / AI 归纳',
       who: fdWho,
-      engine: fd.cli === 'off' ? 'off' : (fd.cli + (fd.model ? ' · ' + fd.model : ' · 默认模型')),
-      scope: '把近期 @我 / 私聊 / 待办 / 审批浓缩成 3~5 条人话要点（独立配置，不占代码总结引擎）',
-      ctl: '<select data-change="fd-cli" style="width:auto;padding:3px 8px;font-size:12px">' +
-        [['doubao', '豆包 (doubao · 5)'], ['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭']]
+      engine: formatEngineLabel(fd),
+      scope: '结合 4000 字长期热记忆，把标签群、会议纪要、@我、私聊与待办串成上班故事线并筛出待处理事项',
+      ctl: '<div style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap"><select data-change="fd-cli" style="width:auto;padding:3px 8px;font-size:12px">' +
+        [['doubao', '豆包 Pro (doubao · 5)'], ['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭']]
           .map(([k, l]) => '<option value="' + k + '"' + (fd.cli === k ? ' selected' : '') + '>' + l + '</option>').join('') +
-        '</select>',
+        '</select>' +
+        (fd.cli === 'doubao'
+          ? '<select data-change="fd-effort" style="width:auto;padding:3px 8px;font-size:12px" title="豆包 Pro 思考深度">' +
+            [['high', '深度思考 (high)'], ['medium', '均衡 (medium)'], ['low', '快速 (low)']]
+              .map(([k, l]) => '<option value="' + k + '"' + ((fd.effort || 'high') === k ? ' selected' : '') + '>' + l + '</option>').join('') +
+            '</select>'
+          : '') + '</div>',
     },
     {
       task: 'Agent 完成 / 卡住私聊提醒',
@@ -1221,13 +1300,19 @@ function viewBots() {
     '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;margin:4px 0 10px;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px">' +
       '<b style="font-size:12.5px">默认总结与派活 CLI：</b>' +
       '<div class="seg" role="group">' +
-        [['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭 AI 总结']].map(([k, l]) =>
+        [['doubao', '豆包 Pro (合规)'], ['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭 AI 总结']].map(([k, l]) =>
           '<button data-act="cfg-asst-cli" data-cli="' + k + '" aria-pressed="' + (asst.cli === k) + '">' + l + '</button>'
         ).join('') +
       '</div>' +
+      (asst.cli === 'doubao'
+        ? '<select data-change="asst-effort" style="width:auto;padding:4px 8px;font-size:12px" title="思考深度">' +
+          [['high', '深度思考 (high)'], ['medium', '均衡 (medium)'], ['low', '快速 (low)']]
+            .map(([k, l]) => '<option value="' + k + '"' + ((asst.effort || 'high') === k ? ' selected' : '') + '>' + l + '</option>').join('') +
+          '</select>'
+        : '') +
       (asst.cli !== 'off'
-        ? '<div style="display:inline-flex;gap:6px;align-items:center;flex:1 1 220px"><span class="muted" style="font-size:12px;white-space:nowrap">模型：</span>' +
-          '<input id="bots-asst-model" class="mono" style="padding:4px 8px;font-size:12px" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该 CLI 默认模型') + '">' +
+        ? '<div style="display:inline-flex;gap:6px;align-items:center;flex:1 1 200px"><span class="muted" style="font-size:12px;white-space:nowrap">模型：</span>' +
+          '<input id="bots-asst-model" class="mono" style="padding:4px 8px;font-size:12px" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'doubao' ? '5 (Doubao 2.1 Pro)' : asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该 CLI 默认模型') + '">' +
           '<button class="btn sm primary" data-act="bots-asst-model-save">保存模型</button></div>'
         : '') +
     '</div>' +
@@ -1734,10 +1819,16 @@ function renderSettings() {
     (S.config ? '<div class="line"><span>简报语气</span><div class="seg" role="group"><button data-act="cfg-tone" data-tone="snark" aria-pressed="' + (c.tone !== 'plain') + '">毒舌</button><button data-act="cfg-tone" data-tone="plain" aria-pressed="' + (c.tone === 'plain') + '">平实</button></div></div>' +
     '<h3 class="sec-title">默认助手</h3><div class="faint" style="font-size:11.5px;margin:-2px 0 6px">用于「一键总结上下文」、飞书摘要及卡片派活的默认选项</div>' +
     '<div class="line" style="padding:2px 0"><div class="seg" role="group" style="width:100%;justify-content:space-between">' +
-      [['agy', 'Antigravity'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭']].map(([k, l]) =>
+      [['doubao', '豆包 Pro'], ['agy', 'AGY'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭']].map(([k, l]) =>
         '<button data-act="cfg-asst-cli" data-cli="' + k + '" aria-pressed="' + (asst.cli === k) + '" style="flex:1">' + l + '</button>'
       ).join('') + '</div></div>' +
-    (asst.cli !== 'off' ? '<div class="inline-confirm" style="margin-top:6px"><input id="cfg-asst-model" class="mono" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该助手默认模型') + '"><button class="btn sm" data-act="cfg-asst-model-save">保存</button></div>' : '') +
+    (asst.cli === 'doubao'
+      ? '<label class="line"><span>思考深度</span><select data-change="asst-effort" style="width:auto;padding:3px 8px;font-size:12px">' +
+        [['high', '深度思考 (high)'], ['medium', '均衡 (medium)'], ['low', '快速 (low)']]
+          .map(([k, l]) => '<option value="' + k + '"' + ((asst.effort || 'high') === k ? ' selected' : '') + '>' + l + '</option>').join('') +
+        '</select></label>'
+      : '') +
+    (asst.cli !== 'off' ? '<div class="inline-confirm" style="margin-top:6px"><input id="cfg-asst-model" class="mono" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'doubao' ? '5 (Doubao 2.1 Pro)' : asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该助手默认模型') + '"><button class="btn sm" data-act="cfg-asst-model-save">保存</button></div>' : '') +
     '<h3 class="sec-title">飞书提醒</h3>' + tog('notify.enabled', '开启私聊提醒', n.enabled) + tog('notify.onBlocked', 'Agent 卡住时提醒', n.onBlocked) + tog('notify.onTurnDone', 'Agent 完成一轮时提醒', n.onTurnDone) +
     '<label class="line"><span>每日战报时间</span><input type="time" data-cfg="notify.dailyRecapAt" value="' + esc(n.dailyRecapAt || '') + '"></label>' +
     '<h3 class="sec-title">关注目录 / 仓库</h3><div class="faint" style="font-size:11.5px;margin:-2px 0 6px">支持单个 git 仓库或父目录（自动递归扫描子仓库）</div>' + ((c.repos || []).length ? c.repos.map((r, i) => '<div class="line"><span class="mono ell" style="font-size:12px" title="' + esc(r) + '">' + esc(r) + '</span><button class="btn sm" data-act="cfg-repo-rm" data-i="' + i + '"' + (S.watchBusy ? ' disabled' : '') + '>移除</button></div>').join('') : '<div class="muted" style="font-size:12.5px">还没有手动添加的目录。</div>') +
@@ -1843,7 +1934,87 @@ const ACT = {
     if (r) {
       if (r.personal) S.personal = r.personal;
       if (r.actions) S.personalActions = r.actions;
+      if (r.memory) S.memory = r.memory;
       toast('已完成飞书消息与会议待办提炼（' + ((r.actions && r.actions.active) || []).length + ' 项待处理）');
+    }
+    renderView();
+  },
+  async 'mem-toggle'() {
+    S.showMemory = !S.showMemory;
+    renderView();
+    if (S.showMemory) {
+      const r = await api('GET', '/api/personal/memory', null, { quiet: true });
+      if (r && r.ok) { S.memory = r; renderView(); }
+    }
+  },
+  async 'mem-tab'(el) {
+    S.memTab = el.dataset.t;
+    renderView();
+    if (S.memTab === 'archive' && !S.memArchiveResults.length && S.memory && S.memory.archives && S.memory.archives.length) {
+      const w = S.memArchiveWeek || S.memory.archives[0].week;
+      S.memArchiveWeek = w;
+      const r = await api('GET', '/api/personal/memory/archive?week=' + enc(w), null, { quiet: true });
+      if (r && r.ok) { S.memArchiveResults = r.results || []; renderView(); }
+    }
+  },
+  async 'mem-add'() {
+    const inp = $('#mem-new');
+    const text = inp ? inp.value.trim() : '';
+    if (!text) { toast('先写点要记住的内容', 'err'); return; }
+    const r = await api('POST', '/api/personal/memory', { text });
+    if (r && r.ok) { S.memory = r; if (inp) inp.value = ''; renderView(); toast('已存入热记忆'); }
+  },
+  async 'mem-sug-add'(el) {
+    const idx = Number(el.dataset.i);
+    const text = (S.memory && S.memory.suggestions && S.memory.suggestions[idx]) || '';
+    if (!text) return;
+    const r = await api('POST', '/api/personal/memory', { text });
+    if (r && r.ok) { S.memory = r; renderView(); toast('已收入热记忆'); }
+  },
+  async 'mem-sug-drop'(el) {
+    const idx = Number(el.dataset.i);
+    const text = (S.memory && S.memory.suggestions && S.memory.suggestions[idx]) || '';
+    if (!text) return;
+    const r = await api('POST', '/api/personal/memory/suggestions/dismiss', { text });
+    if (r && r.ok) { S.memory = r; renderView(); toast('已忽略该条建议'); }
+  },
+  'mem-edit'(el) { S.memEditIdx = Number(el.dataset.i); renderView(); const t = $('#mem-edit-val'); if (t) t.focus(); },
+  'mem-edit-cancel'() { S.memEditIdx = -1; renderView(); },
+  async 'mem-edit-save'(el) {
+    const idx = Number(el.dataset.i);
+    const t = $('#mem-edit-val'), text = t ? t.value.trim() : '';
+    if (!text) { toast('记忆内容不能为空', 'err'); return; }
+    const r = await api('PATCH', '/api/personal/memory/' + idx, { text });
+    if (r && r.ok) { S.memory = r; S.memEditIdx = -1; renderView(); toast('已更新热记忆'); }
+  },
+  async 'mem-archive'(el) {
+    const idx = Number(el.dataset.i);
+    const r = await api('POST', '/api/personal/memory/' + idx + '/archive', {});
+    if (r && r.ok) { S.memory = r; S.memEditIdx = -1; renderView(); toast('已归档到 ' + (r.archivedWeek || '本周') + '，随时可跨周检索'); }
+  },
+  async 'mem-del'(el) {
+    const idx = Number(el.dataset.i);
+    const r = await api('DELETE', '/api/personal/memory/' + idx, {});
+    if (r && r.ok) { S.memory = r; S.memEditIdx = -1; renderView(); toast('已删除该条热记忆'); }
+  },
+  async 'mem-arch-week'(el) {
+    const w = el.dataset.w;
+    S.memArchiveWeek = w; S.memArchiveQuery = ''; S.memArchiveBusy = true; renderView();
+    const r = await api('GET', '/api/personal/memory/archive?week=' + enc(w));
+    S.memArchiveBusy = false;
+    if (r && r.ok) S.memArchiveResults = r.results || [];
+    renderView();
+  },
+  async 'mem-arch-search'() {
+    const inp = $('#mem-arch-q');
+    const q = inp ? inp.value.trim() : '';
+    S.memArchiveQuery = q; S.memArchiveBusy = true; renderView();
+    const url = q ? '/api/personal/memory/archive?q=' + enc(q) : '/api/personal/memory/archive';
+    const r = await api('GET', url);
+    S.memArchiveBusy = false;
+    if (r && r.ok) {
+      S.memArchiveResults = r.results || [];
+      if (r.week) S.memArchiveWeek = r.week;
     }
     renderView();
   },
@@ -2081,7 +2252,8 @@ const ACT = {
   async 'cfg-asst-cli'(el) {
     const cli = el.dataset.cli;
     const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
-    await patchConfig({ assistant: { cli, model: defModel } }, { toast: cli === 'off' ? '已关闭默认助手' : '默认助手已切换为 ' + cli });
+    const patch = cli === 'doubao' ? { cli, model: defModel, effort: 'high' } : { cli, model: defModel };
+    await patchConfig({ assistant: patch }, { toast: cli === 'off' ? '已关闭默认助手' : '默认助手已切换为 ' + cli });
     if (S.tab === 'bots' || S.tab === 'overview') renderView();
     if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
   },
@@ -2233,7 +2405,14 @@ document.addEventListener('change', e => {
   else if (ch === 'fd-cli') {
     const cli = t.value;
     const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
-    patchConfig({ feishuDigest: { cli, model: defModel } }, { toast: cli === 'off' ? '已关闭飞书 AI 归纳' : '飞书 AI 归纳已切换为 ' + cli });
+    const patch = cli === 'doubao' ? { cli, model: defModel, effort: 'high' } : { cli, model: defModel };
+    patchConfig({ feishuDigest: patch }, { toast: cli === 'off' ? '已关闭飞书 AI 归纳' : '飞书故事线 & 归纳引擎已切换为 ' + cli });
+  }
+  else if (ch === 'fd-effort') {
+    patchConfig({ feishuDigest: { effort: t.value } }, { toast: '飞书故事线思考深度已设为 ' + (EFFORT_LABEL[t.value] || t.value) });
+  }
+  else if (ch === 'asst-effort') {
+    patchConfig({ assistant: { effort: t.value } }, { toast: '默认引擎思考深度已设为 ' + (EFFORT_LABEL[t.value] || t.value) });
   }
   else if (ch === 'ev-source') { S.events.source = t.value; renderView(); }
   else if (ch === 'ev-group') { S.events.group = t.value; loadEvents(false); }
@@ -2260,6 +2439,8 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.id === 'cfg-repo') { e.preventDefault(); ACT['cfg-repo-add'](); }
   if (e.key === 'Enter' && e.target.id === 'cfg-asst-model') { e.preventDefault(); ACT['cfg-asst-model-save'](); }
   if (e.key === 'Enter' && e.target.id === 'bots-asst-model') { e.preventDefault(); ACT['bots-asst-model-save'](); }
+  if (e.key === 'Enter' && e.target.id === 'mem-new') { e.preventDefault(); ACT['mem-add'](); }
+  if (e.key === 'Enter' && e.target.id === 'mem-arch-q') { e.preventDefault(); ACT['mem-arch-search'](); }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollScreen(); });
 document.addEventListener('dragstart', e => {
@@ -2370,6 +2551,7 @@ async function boot() {
       if (r) {
         if (r.personal) S.personal = r.personal;
         if (r.actions) S.personalActions = r.actions;
+        if (r.memory) S.memory = r.memory;
       }
       if (S.tab === 'overview') renderView();
     });

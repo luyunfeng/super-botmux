@@ -7,10 +7,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
-  AgentSummary, AgentView, AssistantCli, BoardInput, Card, CardPatch, DeckConfig, DeckEvent, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
+  AgentSummary, AgentView, AssistantCli, AssistantEffort, BoardInput, Card, CardPatch, DeckConfig, DeckEvent, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
   FeishuHandlers, HerdrClient, NewCard, Notifier, Recap, RecapInput, RecapRange, RecapRangeName, Store, TickResult,
 } from '../types.js';
-import { ASSISTANT_CLIS, CARD_KINDS, CARD_STATUSES } from '../types.js';
+import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, CARD_KINDS, CARD_STATUSES } from '../types.js';
 import { normalizeCardId } from '../core/ids.js';
 import { oneLine, truncate } from '../core/text.js';
 import { webTokenPath, writeFileAtomic } from '../core/paths.js';
@@ -18,6 +18,7 @@ import { loadAgentSummaries, upsertAgentSummary } from '../core/agent-summaries.
 import { buildBotRoster, renderBotRosterMarkdown, saveBotRole, type BotRoleTier } from '../core/bot-roster.js';
 import {
   buildFallbackPersonalActions,
+  dismissMemorySuggestion,
   dismissPersonalAction,
   loadPersonalActionsState,
   restorePersonalAction,
@@ -27,6 +28,16 @@ import {
   type PersonalActionItem,
   type PersonalStoryEntry,
 } from '../core/personal-actions.js';
+import {
+  addHotMemory,
+  archiveHotMemory,
+  deleteHotMemory,
+  listArchiveWeeks,
+  loadHotMemory,
+  readArchiveWeek,
+  searchArchiveMemory,
+  updateHotMemory,
+} from '../core/personal-memory.js';
 import { configPath } from '../core/config.js';
 import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
 import { dispatchCard } from './dispatch.js';
@@ -66,7 +77,7 @@ export interface DeckServerOptions {
   triagePersonal?: (
     snap: PersonalFeishuSnapshot,
     dev?: DevStoryContext,
-  ) => Promise<{ digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; engine?: string } | undefined>;
+  ) => Promise<{ digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; memorySuggestions?: string[]; engine?: string } | undefined>;
   restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   now?: () => number;
   tickMs?: number;
@@ -256,7 +267,7 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
       next.feishuWatchTags = (value as string[]).map(x => oneLine(x).trim().slice(0, 40)).filter(Boolean);
     } else if (key === 'assistant' || key === 'feishuDigest') {
       if (!isObj(value)) bad(`${key} 必须是对象`);
-      const cur = next[key] ?? { cli: (key === 'feishuDigest' ? 'doubao' : 'agy') as AssistantCli };
+      const cur = next[key] ?? { cli: 'doubao' as AssistantCli };
       const updated = { ...cur };
       for (const [ak, av] of Object.entries(value as Record<string, unknown>)) {
         if (ak === 'cli') {
@@ -268,6 +279,10 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
           if (av === null || av === '') delete updated.model;
           else if (isStr(av) && av.trim().length <= 80 && !/[\s\r\n\0]/.test(av.trim())) updated.model = av.trim();
           else bad(`${key}.model 格式不对（不能包含空白，长度不超过 80）`);
+        } else if (ak === 'effort') {
+          if (av === null || av === '') delete updated.effort;
+          else if (isStr(av) && (ASSISTANT_EFFORTS as readonly string[]).includes(av)) updated.effort = av as AssistantEffort;
+          else bad(`${key}.effort 只能是 ${ASSISTANT_EFFORTS.join('、')}`);
         } else {
           bad(`不允许修改 ${key}.${ak}`);
         }
@@ -333,10 +348,20 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       active,
       dismissed,
       storyline: st.storyline ?? [],
+      memorySuggestions: st.memorySuggestions ?? [],
       updatedAt: st.updatedAt,
       engine: st.engine,
       running: Boolean(triageInflight),
     };
+  };
+
+  const memoryPayload = () => {
+    const hot = loadHotMemory(opts.deckHome);
+    const archives = listArchiveWeeks(opts.deckHome);
+    const st = loadPersonalActionsState(opts.deckHome);
+    const existing = new Set(hot.entries.map(x => x.trim()));
+    const suggestions = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+    return { ...hot, archives, suggestions };
   };
 
   const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
@@ -392,7 +417,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
           };
         }
       } catch { /* best effort dev context */ }
-      let triaged: { digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; engine?: string } | undefined;
+      let triaged: { digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; memorySuggestions?: string[]; engine?: string } | undefined;
       if (opts.triagePersonal) {
         try { triaged = await opts.triagePersonal(snap, devCtx); } catch (err) {
           console.error('[deck] personal triage failed:', (err as Error).message);
@@ -402,7 +427,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
         ? triaged.items
         : buildFallbackPersonalActions(snap, now());
       const engine = triaged?.engine ?? '规则兜底';
-      saveTriagedPersonalActions(opts.deckHome, items, engine, now(), triaged?.storyline);
+      saveTriagedPersonalActions(opts.deckHome, items, engine, now(), triaged?.storyline, triaged?.memorySuggestions);
       if (triaged?.digest && personalCache) {
         personalCache.digest = { text: triaged.digest, updatedAt: now() };
       }
@@ -690,16 +715,91 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     }
 
     if (method === 'GET' && path === '/api/personal') {
-      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null, actions: actionsPayload() });
+      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null, actions: actionsPayload(), memory: memoryPayload() });
       const force = q.get('refresh') === '1' || q.get('refresh') === 'true';
       const personal = await loadPersonal(force);
-      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ?? null, actions: actionsPayload() });
+      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ?? null, actions: actionsPayload(), memory: memoryPayload() });
     }
 
     if (method === 'POST' && path === '/api/personal/triage') {
       if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
       await runPersonalTriage(true);
-      return sendJson(res, 200, { ok: true, personal: personalCache ?? null, actions: actionsPayload() });
+      return sendJson(res, 200, { ok: true, personal: personalCache ?? null, actions: actionsPayload(), memory: memoryPayload() });
+    }
+
+    if (method === 'GET' && path === '/api/personal/memory') {
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/memory') {
+      const body = await readJson(req);
+      if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '记忆内容不能为空');
+      try {
+        addHotMemory(opts.deckHome, body.text);
+        dismissMemorySuggestion(opts.deckHome, body.text);
+      } catch (err) {
+        throw new HttpError(400, 'bad_memory', (err as Error).message);
+      }
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/memory/suggestions/dismiss') {
+      const body = await readJson(req);
+      if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '缺少要忽略的建议');
+      dismissMemorySuggestion(opts.deckHome, body.text);
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'GET' && path === '/api/personal/memory/archive') {
+      const week = (q.get('week') ?? '').trim();
+      const query = (q.get('q') ?? '').trim();
+      try {
+        if (query) {
+          return sendJson(res, 200, { ok: true, query, results: searchArchiveMemory(opts.deckHome, query) });
+        }
+        if (week) {
+          return sendJson(res, 200, { ok: true, week, results: readArchiveWeek(opts.deckHome, week) });
+        }
+        const weeks = listArchiveWeeks(opts.deckHome);
+        const latest = weeks[0]?.week;
+        return sendJson(res, 200, {
+          ok: true,
+          week: latest ?? '',
+          archives: weeks,
+          results: latest ? readArchiveWeek(opts.deckHome, latest) : [],
+        });
+      } catch (err) {
+        throw new HttpError(400, 'bad_archive', (err as Error).message);
+      }
+    }
+
+    if (method === 'POST' && (m = /^\/api\/personal\/memory\/(\d+)\/archive$/.exec(path))) {
+      const idx = Number(m[1]);
+      try {
+        const tz = opts.loadConfig().timezone || 'Asia/Shanghai';
+        const archived = archiveHotMemory(opts.deckHome, idx, now(), tz);
+        return sendJson(res, 200, { ok: true, archivedWeek: archived.archivedWeek, ...memoryPayload() });
+      } catch (err) {
+        throw new HttpError(400, 'bad_memory', (err as Error).message);
+      }
+    }
+
+    if ((m = /^\/api\/personal\/memory\/(\d+)$/.exec(path))) {
+      const idx = Number(m[1]);
+      if (method === 'PATCH') {
+        const body = await readJson(req);
+        if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '记忆内容不能为空');
+        try { updateHotMemory(opts.deckHome, idx, body.text); } catch (err) {
+          throw new HttpError(400, 'bad_memory', (err as Error).message);
+        }
+        return sendJson(res, 200, { ok: true, ...memoryPayload() });
+      }
+      if (method === 'DELETE') {
+        try { deleteHotMemory(opts.deckHome, idx); } catch (err) {
+          throw new HttpError(400, 'bad_memory', (err as Error).message);
+        }
+        return sendJson(res, 200, { ok: true, ...memoryPayload() });
+      }
     }
 
     if (method === 'POST' && (m = /^\/api\/personal\/actions\/([^/]+)\/(dismiss|restore)$/.exec(path))) {

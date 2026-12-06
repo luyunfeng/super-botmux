@@ -94,6 +94,6 @@ describe('bot roster & division-of-labor metadata', () => {
     expect(mdAfter).toContain('## 底部手写说明');
     expect(mdAfter).not.toContain('旧内容');
     expect(mdAfter).toContain('多项目机动研发');
-    expect(mdAfter).toContain('doubao / 5');
+    expect(mdAfter).toContain('doubao · 5 (high)');
   });
 });

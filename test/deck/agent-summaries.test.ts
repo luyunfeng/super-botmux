@@ -97,14 +97,15 @@ describe('agent summaries & feishu adopt ordering', () => {
 });
 
 describe('default assistant config & runner', () => {
-  it('defaults to agy with gemini-4-hydrogen-low and respects off / claude / codex', () => {
-    expect(resolveAssistantSpec(DEFAULT_CONFIG)).toEqual({ cli: 'agy', model: 'gemini-4-hydrogen-low' });
+  it('defaults both engines to Doubao 2.1 Pro (high effort) and respects off / agy / claude / codex', () => {
+    expect(resolveAssistantSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5', effort: 'high' });
+    expect(resolveFeishuDigestSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5', effort: 'high' });
 
     const offCfg: DeckConfig = setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'off');
     expect(resolveAssistantSpec(offCfg)).toBeUndefined();
 
     const claudeCfg = setConfigValue(setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'claude'), 'assistant.model', 'haiku');
-    expect(resolveAssistantSpec(claudeCfg)).toEqual({ cli: 'claude', model: 'haiku' });
+    expect(resolveAssistantSpec(claudeCfg)).toEqual({ cli: 'claude', model: 'haiku', effort: 'high' });
     expect(buildAssistantCommand({ cli: 'claude', model: 'haiku' }, '总结一下', n => `/bin/${n}`)).toEqual({
       bin: '/bin/claude',
       args: ['-p', '总结一下', '--no-session-persistence', '--output-format', 'text', '--model', 'haiku'],
@@ -115,20 +116,23 @@ describe('default assistant config & runner', () => {
       args: ['exec', '--skip-git-repo-check', '-s', 'read-only', '-C', '/tmp', '总结一下'],
     });
 
-    expect(resolveFeishuDigestSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5' });
-    expect(buildAssistantCommand({ cli: 'doubao', model: '5' }, '归纳飞书消息', n => `/bin/${n}`)).toEqual({
+    expect(buildAssistantCommand({ cli: 'doubao', model: '5', effort: 'high' }, '归纳飞书消息', n => `/bin/${n}`)).toEqual({
       bin: '/bin/doubao',
-      args: ['-p', '-', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+      args: ['-p', '-', '--model', '5', '--effort', 'high', '-C', '/tmp'],
       env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
       input: '归纳飞书消息',
     });
     expect(cleanAssistantOutput('doubao', '{"type":"session","session_id":"123"}\n- 要点1\n- 要点2')).toBe('- 要点1\n- 要点2');
 
+    const medCfg = setConfigValue(DEFAULT_CONFIG, 'feishuDigest.effort', 'medium');
+    expect(resolveFeishuDigestSpec(medCfg)).toEqual({ cli: 'doubao', model: '5', effort: 'medium' });
+
     expect(() => setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'vim')).toThrow();
     expect(() => setConfigValue(DEFAULT_CONFIG, 'feishuDigest.cli', 'vim')).toThrow();
+    expect(() => setConfigValue(DEFAULT_CONFIG, 'feishuDigest.effort', 'ultra')).toThrow();
   });
 
-  it('invokes exec with the configured default assistant and returns trimmed stdout', async () => {
+  it('invokes exec with the configured Doubao Pro engine and returns cleaned stdout', async () => {
     const seen: Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined>; input?: string }> = [];
     const exec: Exec = async (cmd, args, opts) => {
       seen.push({ cmd, args, ...(opts?.env ? { env: opts.env } : {}), ...(opts?.input !== undefined ? { input: opts.input } : {}) });
@@ -137,7 +141,8 @@ describe('default assistant config & runner', () => {
       }
       return { code: 0, stdout: '  总结结果  \n', stderr: '' };
     };
-    const out = await runAssistantPrompt(exec, DEFAULT_CONFIG, 'hello', { resolveBin: n => `/opt/${n}` });
+    const agyCfg = setConfigValue(setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'agy'), 'assistant.model', 'gemini-4-hydrogen-low');
+    const out = await runAssistantPrompt(exec, agyCfg, 'hello', { resolveBin: n => `/opt/${n}` });
     expect(out).toBe('总结结果');
     const fdOut = await runFeishuDigestPrompt(exec, DEFAULT_CONFIG, '归纳', { resolveBin: n => `/opt/${n}` });
     expect(fdOut).toBe('- 飞书要点');
@@ -148,7 +153,7 @@ describe('default assistant config & runner', () => {
       },
       {
         cmd: '/opt/doubao',
-        args: ['-p', '-', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+        args: ['-p', '-', '--model', '5', '--effort', 'high', '-C', '/tmp'],
         env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
         input: '归纳',
       },

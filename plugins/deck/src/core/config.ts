@@ -1,7 +1,7 @@
 // ~/deck/config.json: defaults, tolerant loading, validated dotted-key edits.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ASSISTANT_CLIS, type DeckConfig } from '../types.js';
+import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type DeckConfig } from '../types.js';
 import { writeFileAtomic } from './paths.js';
 
 export const DEFAULT_CONFIG: DeckConfig = {
@@ -12,12 +12,14 @@ export const DEFAULT_CONFIG: DeckConfig = {
   timezone: 'Asia/Shanghai',
   tone: 'snark',
   assistant: {
-    cli: 'agy',
-    model: 'gemini-4-hydrogen-low',
+    cli: 'doubao',
+    model: '5',
+    effort: 'high',
   },
   feishuDigest: {
     cli: 'doubao',
     model: '5',
+    effort: 'high',
   },
   feishuWatchTags: ['on track'],
   botRoles: {},
@@ -92,6 +94,9 @@ function validate(key: string, value: unknown): void {
   if ((key === 'assistant.cli' || key === 'feishuDigest.cli') && !(typeof value === 'string' && (ASSISTANT_CLIS as readonly string[]).includes(value))) {
     throw new Error(`${key} 只能是 ${ASSISTANT_CLIS.join('、')}。`);
   }
+  if ((key === 'assistant.effort' || key === 'feishuDigest.effort') && value !== null && !(typeof value === 'string' && (ASSISTANT_EFFORTS as readonly string[]).includes(value))) {
+    throw new Error(`${key} 只能是 ${ASSISTANT_EFFORTS.join('、')}。`);
+  }
 }
 
 /** Returns a new config with `dottedKey` set. Throws a Chinese error on bad key or value. */
@@ -111,7 +116,7 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
   const last = path[path.length - 1];
   const parent = path.length === 1 ? DEFAULT_CONFIG : defNode;
   const known = isObject(parent) && last in parent;
-  const optional = ['assistant.model', 'feishuDigest.model', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'web.publicUrl'].includes(dottedKey);
+  const optional = ['assistant.model', 'assistant.effort', 'feishuDigest.model', 'feishuDigest.effort', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'web.publicUrl'].includes(dottedKey);
   if (!known && !optional) throw new Error(`没有这个配置项：${dottedKey}`);
   const sample = isObject(parent) ? parent[last] : undefined;
   const value = typeof sample === 'string' || (optional && !/^([[{"]|null$)/.test(raw.trim())) ? raw : parseRaw(raw);

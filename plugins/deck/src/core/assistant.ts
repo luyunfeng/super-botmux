@@ -1,24 +1,33 @@
-// One-shot assistant prompt runner (agy / doubao / claude / codex) for context summaries and Feishu digests.
+// One-shot assistant prompt runner (doubao / agy / claude / codex) for context summaries and Feishu digests.
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { AssistantCli, DeckConfig, Exec } from '../types.js';
+import type { AssistantCli, AssistantEffort, DeckConfig, Exec } from '../types.js';
 
 export interface ResolvedAssistant {
   cli: Exclude<AssistantCli, 'off'>;
   model?: string;
+  effort?: AssistantEffort;
 }
 
 export const DEFAULT_ASSISTANT_MODEL: Record<Exclude<AssistantCli, 'off'>, string | undefined> = {
-  agy: 'gemini-4-hydrogen-low',
   doubao: '5',
+  agy: 'gemini-4-hydrogen-low',
   claude: undefined,
   codex: undefined,
 };
 
-/** Resolve active default assistant CLI and optional model from DeckConfig. Returns undefined when disabled. */
+export const DEFAULT_ASSISTANT_EFFORT: AssistantEffort = 'high';
+
+export function formatAssistantLabel(spec: ResolvedAssistant | undefined): string {
+  if (!spec) return '关闭';
+  const base = spec.model ? `${spec.cli} · ${spec.model}` : spec.cli;
+  return spec.cli === 'doubao' && spec.effort ? `${base} (${spec.effort})` : base;
+}
+
+/** Resolve active default assistant CLI, model, and effort from DeckConfig. Defaults to Doubao 2.1 Pro (high). */
 export function resolveAssistantSpec(cfg: DeckConfig): ResolvedAssistant | undefined {
-  const cli: AssistantCli = cfg.assistant?.cli ?? 'agy';
+  const cli: AssistantCli = cfg.assistant?.cli ?? 'doubao';
   if (cli === 'off') return undefined;
   const legacyModel = cfg.notify?.summaryModel?.trim();
   if (!cfg.assistant && legacyModel === 'off') return undefined;
@@ -26,10 +35,17 @@ export function resolveAssistantSpec(cfg: DeckConfig): ResolvedAssistant | undef
     ? cfg.assistant.model.trim()
     : (cli === 'agy' ? (legacyModel || DEFAULT_ASSISTANT_MODEL.agy) : DEFAULT_ASSISTANT_MODEL[cli]);
   if (rawModel === 'off') return undefined;
-  return { cli, ...(rawModel ? { model: rawModel } : {}) };
+  const effort: AssistantEffort | undefined = cli === 'doubao'
+    ? (cfg.assistant?.effort ?? DEFAULT_ASSISTANT_EFFORT)
+    : cfg.assistant?.effort;
+  return {
+    cli,
+    ...(rawModel ? { model: rawModel } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
-/** Resolve dedicated assistant for Feishu personal message AI digest (defaults to doubao / model 5). */
+/** Resolve dedicated assistant for Feishu personal digest & storyline (defaults to Doubao 2.1 Pro / high). */
 export function resolveFeishuDigestSpec(cfg: DeckConfig): ResolvedAssistant | undefined {
   const cli: AssistantCli = cfg.feishuDigest?.cli ?? 'doubao';
   if (cli === 'off') return undefined;
@@ -37,7 +53,14 @@ export function resolveFeishuDigestSpec(cfg: DeckConfig): ResolvedAssistant | un
     ? cfg.feishuDigest.model.trim()
     : DEFAULT_ASSISTANT_MODEL[cli];
   if (rawModel === 'off') return undefined;
-  return { cli, ...(rawModel ? { model: rawModel } : {}) };
+  const effort: AssistantEffort | undefined = cli === 'doubao'
+    ? (cfg.feishuDigest?.effort ?? DEFAULT_ASSISTANT_EFFORT)
+    : cfg.feishuDigest?.effort;
+  return {
+    cli,
+    ...(rawModel ? { model: rawModel } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 function defaultResolveBin(name: string): string {
@@ -61,7 +84,7 @@ export function buildAssistantCommand(
   if (spec.cli === 'doubao') {
     const args = ['-p', '-'];
     if (spec.model) args.push('--model', spec.model);
-    args.push('--effort', 'low', '-C', '/tmp');
+    args.push('--effort', spec.effort ?? DEFAULT_ASSISTANT_EFFORT, '-C', '/tmp');
     return { bin, args, env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' }, input: prompt };
   }
   if (spec.cli === 'claude') {
@@ -97,9 +120,10 @@ async function runSpec(
 ): Promise<string | undefined> {
   if (!spec) return undefined;
   const { bin, args, env, input } = buildAssistantCommand(spec, prompt, opts.resolveBin);
+  const defaultTimeout = spec.cli === 'doubao' && spec.effort === 'high' ? 90_000 : 45_000;
   const res = await exec(bin, args, {
     cwd: '/tmp',
-    timeoutMs: opts.timeoutMs ?? 30_000,
+    timeoutMs: opts.timeoutMs ?? defaultTimeout,
     ...(env ? { env } : {}),
     ...(input !== undefined ? { input } : {}),
   });
@@ -121,12 +145,12 @@ export async function runAssistantPrompt(
   return runSpec(exec, resolveAssistantSpec(cfg), prompt, opts);
 }
 
-/** Execute a one-shot prompt via the dedicated Feishu digest assistant (defaults to doubao). */
+/** Execute a one-shot prompt via the dedicated Feishu digest assistant (defaults to Doubao 2.1 Pro / high). */
 export async function runFeishuDigestPrompt(
   exec: Exec,
   cfg: DeckConfig,
   prompt: string,
   opts: { resolveBin?: (name: string) => string; timeoutMs?: number } = {},
 ): Promise<string | undefined> {
-  return runSpec(exec, resolveFeishuDigestSpec(cfg), prompt, { timeoutMs: 45_000, ...opts });
+  return runSpec(exec, resolveFeishuDigestSpec(cfg), prompt, { timeoutMs: 120_000, ...opts });
 }

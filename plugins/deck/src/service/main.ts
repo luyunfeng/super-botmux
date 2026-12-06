@@ -3,11 +3,12 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
+import { formatAssistantLabel, resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
 import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig } from '../core/config.js';
 import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
 import { buildPersonalTriagePrompt, parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
+import { loadHotMemory } from '../core/personal-memory.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
@@ -139,17 +140,20 @@ async function main(): Promise<void> {
     const spec = resolveFeishuDigestSpec(cfg);
     if (!spec) return undefined;
     const hasData = snap.meetings.length || snap.tagGroups.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length;
-    const engine = `${spec.cli}${spec.model ? ` · ${spec.model}` : ''}`;
-    if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], engine };
-    const prompt = buildPersonalTriagePrompt(snap, dev);
-    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 90_000 });
+    const engine = formatAssistantLabel(spec);
+    if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], memorySuggestions: [], engine };
+    const hot = loadHotMemory(deckHome);
+    const prompt = buildPersonalTriagePrompt(snap, dev, hot.entries);
+    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 240_000 });
     if (!out) return undefined;
     const parsed = parsePersonalTriageOutput(out, snap);
     if (!parsed) {
       console.error(`[deck] personal triage parse failed (len=${out.length})`);
       return undefined;
     }
-    return { ...parsed, engine };
+    const existingSet = new Set(hot.entries.map(x => x.trim()));
+    const memorySuggestions = parsed.memorySuggestions.filter(x => !existingSet.has(x.trim()));
+    return { ...parsed, memorySuggestions, engine };
   };
 
   const restartService = async (target: 'deck' | 'botmux' | 'herdr-reload'): Promise<{ message: string }> => {

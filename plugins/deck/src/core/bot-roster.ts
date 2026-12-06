@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { BotRoleNote, BotRoleTier, DeckConfig } from '../types.js';
 import { loadConfig, saveConfig } from './config.js';
-import { resolveAssistantSpec, resolveFeishuDigestSpec } from './assistant.js';
+import { formatAssistantLabel, resolveAssistantSpec, resolveFeishuDigestSpec } from './assistant.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
 
@@ -278,8 +278,8 @@ export function renderBotRosterMarkdown(roster: BotRosterSnapshot, cfg: DeckConf
   const asst = resolveAssistantSpec(cfg);
   const fd = resolveFeishuDigestSpec(cfg);
   const channel = cfg.notify.larkProfile || roster.feishuChannelProfile || '未配置';
-  const asstText = asst ? `${asst.cli}${asst.model ? ` / ${asst.model}` : ''}` : '关闭';
-  const fdText = fd ? `${fd.cli}${fd.model ? ` / ${fd.model}` : ''}` : '关闭';
+  const asstText = formatAssistantLabel(asst);
+  const fdText = formatAssistantLabel(fd);
 
   const botRows = roster.bots.map(b => {
     const dirDesc = b.mode === 'fixed'
