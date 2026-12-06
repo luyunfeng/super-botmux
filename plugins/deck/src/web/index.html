@@ -1021,7 +1021,7 @@ function viewOverview() {
   const rosterStrip = primaryBots.length
     ? '<section class="panel" aria-label="主力机器人分工速览">' +
       '<div class="ph"><h2>主力机器人分工</h2><span class="src">总控中转上下文 · 按项目分发执行</span>' +
-      '<div class="right"><button class="btn sm primary" data-act="tab" data-tab="bots">查看中转架构 &amp; 目录对照 →</button></div></div>' +
+      '<div class="right"><button class="btn sm primary" data-act="tab" data-tab="bots">查看引擎分工 &amp; 配置 →</button></div></div>' +
       '<div class="pb"><div class="roster-strip">' +
       primaryBots.map(b =>
         '<div class="r-mini' + (b.tier === 'hub' ? ' hub' : '') + '">' +
@@ -1048,6 +1048,84 @@ function viewBots() {
   const spokes = allBots.filter(b => b.tier === 'project' || b.tier === 'free' || b.tier === 'ops');
   const legacy = allBots.filter(b => b.tier === 'legacy');
   const dirs = (R.directories || []).filter(d => matchQ(q, d.name, d.path, d.note, d.bots.map(x => x.name).join(' ')));
+
+  const asst = assistantConfig();
+  const cfg = S.config || {};
+  const nCfg = cfg.notify || {};
+  const feishuProf = nCfg.larkProfile || R.feishuChannelProfile || '未配置';
+  const feishuGaps = (S.personal && S.personal.gaps) || [];
+  const channelBot = (R.bots || []).find(b => b.isFeishuChannel);
+  const dutyRows = [
+    {
+      task: 'Agent 卡片「总结 / 批量总结」',
+      who: asst.cli === 'off' ? '已关闭（仅本地兜底）' : '指挥台默认总结助手（不经过飞书机器人）',
+      engine: asst.cli === 'off' ? 'off' : (asst.cli + (asst.model ? ' · ' + asst.model : ' · 默认模型')),
+      scope: '读取 Herdr 屏幕输出与近期流水，生成 10 字人话标题、前几轮进展并同步改 Herdr 标签名',
+      ctl: '<span class="chip kind">跟随上方默认引擎</span>',
+    },
+    {
+      task: '飞书消息「AI 归纳」',
+      who: asst.cli === 'off' ? '已关闭（仅统计条数）' : '指挥台默认总结助手（同上）',
+      engine: asst.cli === 'off' ? 'off' : (asst.cli + (asst.model ? ' · ' + asst.model : ' · 默认模型')),
+      scope: '把近期 @我 / 私聊 / 待办 / 审批浓缩成 3~5 条人话要点',
+      ctl: '<span class="chip kind">跟随上方默认引擎</span>',
+    },
+    {
+      task: 'Agent 完成 / 卡住私聊提醒',
+      who: '提炼：' + (asst.cli === 'off' ? '原文摘要' : asst.cli) + ' · 发送：' + (channelBot ? channelBot.name : feishuProf),
+      engine: (asst.cli === 'off' ? '无模型' : (asst.model || '默认模型')) + ' → 飞书 ' + feishuProf,
+      scope: 'Herdr 完成一轮或卡住时自动提炼 3 行人话并通过飞书私聊推给你',
+      ctl: '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.enabled"' + (nCfg.enabled ? ' checked' : '') + '>总开关</label> ' +
+           '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onTurnDone"' + (nCfg.onTurnDone ? ' checked' : '') + '>完成</label> ' +
+           '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onBlocked"' + (nCfg.onBlocked ? ' checked' : '') + '>卡住</label>',
+    },
+    {
+      task: '个人飞书数据聚合（日历 / @我 / 私聊 / 待办 / 审批）',
+      who: (channelBot ? channelBot.name : feishuProf) + ' 应用通道（你的个人身份）',
+      engine: 'lark-cli --profile ' + feishuProf + ' --as user',
+      scope: feishuGaps.length ? ('待补权限：' + feishuGaps.map(g => g.area).join('、')) : '6 项数据源全部联通，每 5 分钟后台缓存刷新',
+      ctl: '<span class="pill ' + (feishuGaps.length ? 'p-need' : 'p-ok') + '">' + (feishuGaps.length ? feishuGaps.length + ' 项待授权' : '全部联通') + '</span>',
+    },
+    {
+      task: '卡片一键派活（Herdr 新开窗格）',
+      who: '本地 Herdr 终端',
+      engine: defaultDispatchCli() + '（派活抽屉内可临时改选 agy / claude / codex）',
+      scope: '给任务卡片自动开新 Tab（可选 worktree）启动对应 CLI',
+      ctl: '<span class="chip">跟随默认 CLI</span>',
+    },
+    {
+      task: '飞书群聊与多项目会话',
+      who: hubs.concat(spokes).map(b => b.name).join(' / ') || '本机机器人',
+      engine: hubs.concat(spokes).map(b => b.name + ':' + b.cliId).join(' · ') || '—',
+      scope: '按下方「主力机器人编队」与「目录对照表」各自独立运行',
+      ctl: S.links && S.links.bots ? '<a class="btn sm" href="' + esc(S.links.bots) + '" target="_blank" rel="noopener">后台改 Bot CLI ↗</a>' : '—',
+    },
+  ];
+  const engineMatrixHTML = '<section class="panel" aria-label="任务与引擎分工配置">' +
+    '<div class="ph"><h2>谁在干什么活（CLI / 模型 / 通道总览与配置）</h2><span class="src">一眼看清每件事由哪个机器人、哪个 CLI 与模型执行，并可直接在此切换</span></div>' +
+    '<div class="pb">' +
+    '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;margin:4px 0 10px;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px">' +
+      '<b style="font-size:12.5px">默认总结与派活 CLI：</b>' +
+      '<div class="seg" role="group">' +
+        [['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭 AI 总结']].map(([k, l]) =>
+          '<button data-act="cfg-asst-cli" data-cli="' + k + '" aria-pressed="' + (asst.cli === k) + '">' + l + '</button>'
+        ).join('') +
+      '</div>' +
+      (asst.cli !== 'off'
+        ? '<div style="display:inline-flex;gap:6px;align-items:center;flex:1 1 220px"><span class="muted" style="font-size:12px;white-space:nowrap">模型：</span>' +
+          '<input id="bots-asst-model" class="mono" style="padding:4px 8px;font-size:12px" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该 CLI 默认模型') + '">' +
+          '<button class="btn sm primary" data-act="bots-asst-model-save">保存模型</button></div>'
+        : '') +
+    '</div>' +
+    '<div class="tbl-wrap" style="margin:0"><table><thead><tr><th>任务场景</th><th>谁在干</th><th>CLI / 模型 / 通道</th><th>职责与生效范围</th><th>配置 / 状态</th></tr></thead><tbody>' +
+    dutyRows.map(r =>
+      '<tr><td><b>' + esc(r.task) + '</b></td>' +
+      '<td>' + esc(r.who) + '</td>' +
+      '<td><span class="mono" style="font-size:12px">' + esc(r.engine) + '</span></td>' +
+      '<td class="muted">' + esc(r.scope) + '</td>' +
+      '<td>' + r.ctl + '</td></tr>'
+    ).join('') +
+    '</tbody></table></div></div></section>';
 
   const hubFlowHTML = '<section class="panel" aria-label="总控中转分发架构">' +
     '<div class="ph"><h2>总控中转与分发架构</h2><span class="src">飞书 &amp; 外部消息先汇入中转站沉淀上下文，再按项目分发给专项执行机器人</span>' +
@@ -1140,7 +1218,7 @@ function viewBots() {
       '<div class="pb"><div class="bot-grid">' + legacy.map(renderCard).join('') + '</div></div></section>'
     : '';
 
-  return '<div class="cockpit">' + hubFlowHTML + mainBotsPanel + dirTableHTML + legacyPanel + '</div>';
+  return '<div class="cockpit">' + engineMatrixHTML + hubFlowHTML + mainBotsPanel + dirTableHTML + legacyPanel + '</div>';
 }
 
 /* ───────────── render: board ───────────── */
@@ -1622,7 +1700,7 @@ async function mkFromAttention(id) {
 const ACT = {
   tab(el) {
     S.tab = el.dataset.tab; renderTabs(); renderView();
-    if (S.tab === 'branches' && !S.config) loadConfig();
+    if ((S.tab === 'branches' || S.tab === 'bots') && !S.config) loadConfig();
     if (S.tab === 'recap' && !S.recap.data) loadRecap();
     if (S.tab === 'journal' && !S.events.loaded) loadEvents(false);
   },
@@ -1838,12 +1916,21 @@ const ACT = {
     const cli = el.dataset.cli;
     const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
     await patchConfig({ assistant: { cli, model: defModel } }, { toast: cli === 'off' ? '已关闭默认助手' : '默认助手已切换为 ' + cli });
+    if (S.tab === 'bots' || S.tab === 'overview') renderView();
     if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
   },
   async 'cfg-asst-model-save'() {
     const inp = $('#cfg-asst-model');
     const model = inp ? inp.value.trim() : '';
     await patchConfig({ assistant: { model: model || null } }, { toast: model ? '已设置默认模型：' + model : '已恢复助手默认模型' });
+    if (S.tab === 'bots' || S.tab === 'overview') renderView();
+    if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
+  },
+  async 'bots-asst-model-save'() {
+    const inp = $('#bots-asst-model');
+    const model = inp ? inp.value.trim() : '';
+    await patchConfig({ assistant: { model: model || null } }, { toast: model ? '已设置默认模型：' + model : '已恢复助手默认模型' });
+    renderView();
     if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
   },
   'cfg-repo-add'() { const inp = $('#cfg-repo'); return addWatchDir(inp ? inp.value : ''); },
@@ -1995,6 +2082,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.id === 'br-watch-dir') { e.preventDefault(); ACT['watch-add'](); }
   if (e.key === 'Enter' && e.target.id === 'cfg-repo') { e.preventDefault(); ACT['cfg-repo-add'](); }
   if (e.key === 'Enter' && e.target.id === 'cfg-asst-model') { e.preventDefault(); ACT['cfg-asst-model-save'](); }
+  if (e.key === 'Enter' && e.target.id === 'bots-asst-model') { e.preventDefault(); ACT['bots-asst-model-save'](); }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollScreen(); });
 document.addEventListener('dragstart', e => {
