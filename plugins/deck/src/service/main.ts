@@ -8,7 +8,7 @@ import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig } from '../core/config.js';
 import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
 import { buildPersonalTriagePrompt, parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
-import { loadHotMemory } from '../core/personal-memory.js';
+import { discoverRepoMemories, loadHotMemory } from '../core/personal-memory.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
@@ -110,7 +110,21 @@ async function main(): Promise<void> {
     if (!out) return undefined;
     return parseAgentSummaryOutput(out, input.agent.title || input.agent.name || input.agent.cli);
   };
-  const feishu = createFeishuHandlers({ store, engine, herdr, config, webUrl });
+  const repoPaths = (): string[] => {
+    const roots = new Set<string>();
+    for (const p of config().repos ?? []) if (p) roots.add(p);
+    for (const r of engine.current()?.repos ?? []) if (r.path) roots.add(r.path);
+    return [...roots];
+  };
+  const feishu = createFeishuHandlers({
+    store,
+    engine,
+    herdr,
+    config,
+    webUrl,
+    repoPaths,
+    triggerPersonalTriage: () => { void server?.triggerPersonalTriage({ notifyForce: true }); },
+  });
   const notifier = createNotifier({ exec, config, store, statePath: join(deckHome, 'state', 'notify.json'), webUrl, summarize });
   const fetchPersonal = (): Promise<PersonalFeishuSnapshot> => {
     const cfg = config();
@@ -143,7 +157,8 @@ async function main(): Promise<void> {
     const engine = formatAssistantLabel(spec);
     if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], memorySuggestions: [], engine };
     const hot = loadHotMemory(deckHome);
-    const prompt = buildPersonalTriagePrompt(snap, dev, hot.entries);
+    const repoMemories = discoverRepoMemories(repoPaths(), 12);
+    const prompt = buildPersonalTriagePrompt(snap, dev, hot.entries, repoMemories);
     const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 240_000 });
     if (!out) return undefined;
     const parsed = parsePersonalTriageOutput(out, snap);

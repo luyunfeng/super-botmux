@@ -6,7 +6,9 @@ import type {
   AgentView, DeckEvent, Notifier, NotifierDeps, TickResult,
 } from '../types.js';
 import { dayKey, inRanges, localMinutes } from '../core/time.js';
-import { agentAlertCard, agentLabel, recapCard } from './cards.js';
+import { loadPersonalActionsState, visiblePersonalActions } from '../core/personal-actions.js';
+import { loadHotMemory } from '../core/personal-memory.js';
+import { agentAlertCard, agentLabel, recapCard, storyCard } from './cards.js';
 import type { RecapFns } from './index.js';
 
 export type NotifierOptions = NotifierDeps & { recap?: RecapFns };
@@ -215,12 +217,70 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     }
   }
 
+  async function pushPersonalTriage(opts?: { force?: boolean }): Promise<boolean> {
+    const cfg = deps.config();
+    const n = cfg.notify;
+    if (!n.enabled || !n.larkProfile) return false;
+    const force = opts?.force === true;
+    if (!force && n.onPersonalTriage === false) return false;
+    const t = now();
+    const tz = cfg.timezone;
+    if (!force && inRanges(localMinutes(t, tz), n.quietHours)) return false;
+
+    const actionsState = loadPersonalActionsState(deps.store.home);
+    const { active, dismissed } = visiblePersonalActions(actionsState);
+    if (!force && active.length === 0 && (actionsState.storyline?.length ?? 0) === 0) return false;
+
+    state ??= loadState(deps.statePath);
+    const st = state;
+    const important = active.filter(x => x.priority === 'high' || x.source === 'meeting' || x.source === 'approval');
+    const unseenImportant = important.filter(x => !st.sent[`pa:${x.id}`]);
+    if (!force && unseenImportant.length === 0) return false;
+
+    const to = await resolveOwner(n.larkProfile);
+    if (!to) return false;
+
+    const hot = loadHotMemory(deps.store.home);
+    const existing = new Set(hot.entries.map(x => x.trim()));
+    const suggestions = (actionsState.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+    const headline = force
+      ? `✨ 豆姐故事线 & 待处理（${active.length} 项）`
+      : `📌 豆姐巡检：新增 ${unseenImportant.length} 项重点待处理（共 ${active.length} 项）`;
+    const card = storyCard(
+      {
+        storyline: actionsState.storyline ?? [],
+        active,
+        dismissedCount: dismissed.length,
+        memorySuggestions: suggestions,
+        updatedAt: actionsState.updatedAt,
+        engine: actionsState.engine,
+      },
+      { now: t, webUrl: deps.webUrl?.(), headline },
+    );
+    const dedupe = force
+      ? `pa-force:${t}`
+      : `pa-batch:${unseenImportant.map(x => x.id).sort().join(',')}`;
+    const sentOk = await send(n.larkProfile, to, card, dedupe);
+    if (sentOk) {
+      for (const item of unseenImportant) st.sent[`pa:${item.id}`] = t;
+      saveState(deps.statePath, st, t);
+    }
+    return sentOk;
+  }
+
   return {
     onTick(result) {
       chain = chain.then(() => run(result)).catch(err => {
         console.error('[deck] 提醒失败：', err instanceof Error ? err.message : err);
       });
       return chain;
+    },
+    notifyPersonalTriage(opts) {
+      let ok = false;
+      chain = chain.then(async () => { ok = await pushPersonalTriage(opts); }).catch(err => {
+        console.error('[deck] 故事线推卡失败：', err instanceof Error ? err.message : err);
+      });
+      return chain.then(() => ok);
     },
   };
 }

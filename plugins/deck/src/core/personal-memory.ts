@@ -1,8 +1,8 @@
 // Two-tier personal long-term memory:
 // 1. Hot memory (`~/deck/memory/active.md`, §-separated, 4000-char cap) injected into triage prompts.
 // 2. Weekly cold archive (`~/deck/memory/archive/YYYY-Www.md`) for completed/older facts + cross-week deep search.
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { writeFileAtomic } from './paths.js';
 
 export const HOT_MEMORY_LIMIT = 4000;
@@ -23,6 +23,20 @@ export interface ArchiveWeekSummary {
 export interface ArchiveMemoryEntry {
   week: string;
   date?: string;
+  text: string;
+}
+
+export interface RepoMemorySummary {
+  repoName: string;
+  repoPath: string;
+  memoryFile: string;
+  entries: string[];
+  totalCount: number;
+}
+
+export interface RepoMemoryHit {
+  repoName: string;
+  file: string;
   text: string;
 }
 
@@ -241,6 +255,129 @@ export function searchArchiveMemory(deckHome: string, rawQuery: string, limit = 
         if (hits.length >= limit) return hits;
       }
     }
+  }
+  return hits;
+}
+
+// ─── Read-only tracked-repo `.memory/` bridge ───────────────────────────────
+
+function canonicalDirKey(p: string): string {
+  return p.replace(/^\/data00(?=\/home\/)/, '').replace(/\/+$/, '');
+}
+
+function expandRepoCandidates(roots: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (dir: string) => {
+    const clean = dir.replace(/\/+$/, '');
+    if (!clean || clean === '/') return;
+    const key = canonicalDirKey(clean);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const raw of roots) {
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    add(trimmed);
+    // Also check immediate parent (e.g. a tracked sub-repo inside a workspace like `workbench-project`)
+    const parent = dirname(trimmed.replace(/\/+$/, ''));
+    if (parent && parent !== '/' && parent !== trimmed) add(parent);
+  }
+  return out;
+}
+
+function cleanRepoMemoryLine(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('- ') && !trimmed.startsWith('* ')) return '';
+  const body = trimmed.slice(2).trim();
+  if (!body) return '';
+  // Convert markdown link `[Title](file.md) — desc` into readable `Title：desc`
+  const mdLink = /^\[([^\]]+)\]\(([^)]+)\)\s*(?:[—–:-]\s*)?(.*)$/.exec(body);
+  if (mdLink) {
+    const title = mdLink[1].trim();
+    const desc = mdLink[3].trim();
+    return desc ? `${title}：${desc}` : title;
+  }
+  return body;
+}
+
+/** Read-only discovery of `.memory/MEMORY.md` or `.memory/index.md` under tracked repos/parents. Never writes to repos. */
+export function discoverRepoMemories(roots: string[], maxEntriesPerRepo = 25): RepoMemorySummary[] {
+  const candidates = expandRepoCandidates(roots);
+  const out: RepoMemorySummary[] = [];
+  for (const dir of candidates) {
+    const memDir = join(dir, '.memory');
+    if (!existsSync(memDir)) continue;
+    const indexFile = ['MEMORY.md', 'index.md'].map(f => join(memDir, f)).find(p => existsSync(p));
+    if (!indexFile) continue;
+    try {
+      const raw = readFileSync(indexFile, 'utf8');
+      const allLines = raw.split(/\r?\n/).map(cleanRepoMemoryLine).filter(Boolean);
+      if (!allLines.length) continue;
+      out.push({
+        repoName: basename(dir) || dir,
+        repoPath: dir,
+        memoryFile: indexFile,
+        entries: allLines.slice(0, maxEntriesPerRepo),
+        totalCount: allLines.length,
+      });
+    } catch { /* ignore unreadable repo memory */ }
+  }
+  return out;
+}
+
+/** Read-only deep search across discovered `.memory/` directories (index + topic `.md` files). */
+export function searchRepoMemories(roots: string[], rawQuery: string, limit = 30): RepoMemoryHit[] {
+  const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  const repos = discoverRepoMemories(roots, 200);
+  const hits: RepoMemoryHit[] = [];
+  const seen = new Set<string>();
+
+  for (const repo of repos) {
+    // 1. Search index entries first (fast, concise)
+    for (const line of repo.entries) {
+      const hay = `${repo.repoName} ${line}`.toLowerCase();
+      if (tokens.every(t => hay.includes(t))) {
+        const key = `${repo.repoName}|${line}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          hits.push({ repoName: repo.repoName, file: basename(repo.memoryFile), text: line });
+          if (hits.length >= limit) return hits;
+        }
+      }
+    }
+    // 2. Search individual topic `.md` files in `.memory/`
+    const memDir = join(repo.repoPath, '.memory');
+    try {
+      const files = readdirSync(memDir)
+        .filter(f => f.endsWith('.md') && f !== 'MEMORY.md' && f !== 'index.md')
+        .slice(0, 80);
+      for (const f of files) {
+        const full = join(memDir, f);
+        try {
+          if (statSync(full).size > 64_000) continue;
+          const content = readFileSync(full, 'utf8');
+          const hay = `${repo.repoName} ${f} ${content}`.toLowerCase();
+          if (!tokens.every(t => hay.includes(t))) continue;
+          const matchedLine = content
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .find(l => l && !l.startsWith('---') && tokens.some(t => l.toLowerCase().includes(t)))
+            ?? content.split(/\r?\n/).find(l => l.trim() && !l.startsWith('---'))
+            ?? f;
+          const clean = matchedLine.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim().slice(0, 180);
+          const key = `${repo.repoName}|${f}|${clean}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            hits.push({ repoName: repo.repoName, file: f, text: clean });
+            if (hits.length >= limit) return hits;
+          }
+        } catch { /* skip unreadable topic file */ }
+      }
+    } catch { /* skip unreadable memDir */ }
   }
   return hits;
 }

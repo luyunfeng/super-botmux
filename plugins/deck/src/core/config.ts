@@ -28,6 +28,7 @@ export const DEFAULT_CONFIG: DeckConfig = {
     onBlocked: true,
     blockedAfterSec: 90,
     onTurnDone: false,
+    onPersonalTriage: true,
     quietHours: ['12:00-14:00', '22:00-08:00'],
   },
   web: { bind: '127.0.0.1', port: 9388 },
@@ -116,7 +117,7 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
   const last = path[path.length - 1];
   const parent = path.length === 1 ? DEFAULT_CONFIG : defNode;
   const known = isObject(parent) && last in parent;
-  const optional = ['assistant.model', 'assistant.effort', 'feishuDigest.model', 'feishuDigest.effort', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'web.publicUrl'].includes(dottedKey);
+  const optional = ['assistant.model', 'assistant.effort', 'feishuDigest.model', 'feishuDigest.effort', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'notify.onPersonalTriage', 'web.publicUrl'].includes(dottedKey);
   if (!known && !optional) throw new Error(`没有这个配置项：${dottedKey}`);
   const sample = isObject(parent) ? parent[last] : undefined;
   const value = typeof sample === 'string' || (optional && !/^([[{"]|null$)/.test(raw.trim())) ? raw : parseRaw(raw);

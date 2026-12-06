@@ -32,10 +32,12 @@ import {
   addHotMemory,
   archiveHotMemory,
   deleteHotMemory,
+  discoverRepoMemories,
   listArchiveWeeks,
   loadHotMemory,
   readArchiveWeek,
   searchArchiveMemory,
+  searchRepoMemories,
   updateHotMemory,
 } from '../core/personal-memory.js';
 import { configPath } from '../core/config.js';
@@ -91,6 +93,7 @@ export interface DeckServer {
   port: number;
   close(): Promise<void>;
   webToken: string;
+  triggerPersonalTriage(opts?: { notifyForce?: boolean }): Promise<void>;
 }
 
 class HttpError extends Error {
@@ -291,7 +294,7 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
     } else if (key === 'notify') {
       if (!isObj(value)) bad('notify 必须是对象');
       for (const [nk, nv] of Object.entries(value as Record<string, unknown>)) {
-        if (nk === 'enabled' || nk === 'onBlocked' || nk === 'onTurnDone') {
+        if (nk === 'enabled' || nk === 'onBlocked' || nk === 'onTurnDone' || nk === 'onPersonalTriage') {
           if (typeof nv !== 'boolean') bad(`notify.${nk} 必须是布尔值`);
           next.notify[nk] = nv as boolean;
         } else if (nk === 'blockedAfterSec') {
@@ -355,13 +358,21 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     };
   };
 
+  const trackedRepoRoots = (): string[] => {
+    const roots = new Set<string>();
+    for (const p of opts.loadConfig().repos ?? []) if (p) roots.add(p);
+    for (const r of opts.engine.current()?.repos ?? []) if (r.path) roots.add(r.path);
+    return [...roots];
+  };
+
   const memoryPayload = () => {
     const hot = loadHotMemory(opts.deckHome);
     const archives = listArchiveWeeks(opts.deckHome);
+    const repoMemories = discoverRepoMemories(trackedRepoRoots(), 25);
     const st = loadPersonalActionsState(opts.deckHome);
     const existing = new Set(hot.entries.map(x => x.trim()));
     const suggestions = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
-    return { ...hot, archives, suggestions };
+    return { ...hot, archives, repoMemories, suggestions };
   };
 
   const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
@@ -391,7 +402,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     return personalInflight;
   };
 
-  const runPersonalTriage = async (forceFetch = false): Promise<void> => {
+  const runPersonalTriage = async (forceFetch = false, triageOpts?: { notifyForce?: boolean }): Promise<void> => {
     if (!opts.fetchPersonal) return;
     if (triageInflight) return triageInflight;
     triageInflight = (async () => {
@@ -430,6 +441,9 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       saveTriagedPersonalActions(opts.deckHome, items, engine, now(), triaged?.storyline, triaged?.memorySuggestions);
       if (triaged?.digest && personalCache) {
         personalCache.digest = { text: triaged.digest, updatedAt: now() };
+      }
+      if (opts.notifier?.notifyPersonalTriage) {
+        void opts.notifier.notifyPersonalTriage({ force: Boolean(triageOpts?.notifyForce) });
       }
     })().finally(() => { triageInflight = undefined; });
     return triageInflight;
@@ -727,6 +741,13 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       return sendJson(res, 200, { ok: true, personal: personalCache ?? null, actions: actionsPayload(), memory: memoryPayload() });
     }
 
+    if (method === 'POST' && path === '/api/personal/push') {
+      if (!opts.notifier?.notifyPersonalTriage) throw new HttpError(503, 'notify_unavailable', '未启用飞书私聊推送');
+      const pushed = await opts.notifier.notifyPersonalTriage({ force: true });
+      if (!pushed) throw new HttpError(400, 'push_failed', '推送失败：请检查设置里的「开启私聊提醒」和飞书通道配置');
+      return sendJson(res, 200, { ok: true, message: '已将最新故事线与待处理卡片推送到你的飞书私聊' });
+    }
+
     if (method === 'GET' && path === '/api/personal/memory') {
       return sendJson(res, 200, { ok: true, ...memoryPayload() });
     }
@@ -755,7 +776,12 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       const query = (q.get('q') ?? '').trim();
       try {
         if (query) {
-          return sendJson(res, 200, { ok: true, query, results: searchArchiveMemory(opts.deckHome, query) });
+          return sendJson(res, 200, {
+            ok: true,
+            query,
+            results: searchArchiveMemory(opts.deckHome, query),
+            repoHits: searchRepoMemories(trackedRepoRoots(), query, 25),
+          });
         }
         if (week) {
           return sendJson(res, 200, { ok: true, week, results: readArchiveWeek(opts.deckHome, week) });
@@ -1235,6 +1261,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   return {
     port: actualPort,
     webToken,
+    triggerPersonalTriage: (triageOpts) => runPersonalTriage(true, triageOpts),
     async close() {
       closed = true;
       for (const t of timers) { clearTimeout(t); clearInterval(t); }

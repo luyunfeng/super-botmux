@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
+import type { RepoMemorySummary } from './personal-memory.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
 
@@ -188,6 +189,7 @@ export function buildPersonalTriagePrompt(
   snap: PersonalFeishuSnapshot,
   dev?: DevStoryContext,
   activeMemory: string[] = [],
+  repoMemories: RepoMemorySummary[] = [],
 ): string {
   const owner = snap.ownerName || '我';
   const sections: string[] = [];
@@ -197,6 +199,22 @@ export function buildPersonalTriagePrompt(
     sections.push('【我的长期热记忆（项目背景/对接人/既定口径）】');
     for (const mem of activeMemory) {
       sections.push(`- ${oneLine(mem).slice(0, 220)}`);
+    }
+  }
+  if (repoMemories.length) {
+    const repoLines: string[] = [];
+    let budget = 800;
+    for (const rm of repoMemories.slice(0, 3)) {
+      for (const entry of rm.entries.slice(0, 6)) {
+        const line = `- [${rm.repoName}] ${truncate(oneLine(entry), 100)}`;
+        if (budget - line.length < 0) break;
+        repoLines.push(line);
+        budget -= line.length + 1;
+      }
+    }
+    if (repoLines.length) {
+      sections.push('\n【跟踪仓库只读项目记忆（供对齐项目背景与口径，禁止修改仓库）】');
+      sections.push(...repoLines);
     }
   }
   if (snap.tagGroups?.length) {

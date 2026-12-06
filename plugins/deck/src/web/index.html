@@ -512,9 +512,9 @@ const S = {
   links: null,
   roster: null, editBotId: '', showCfgJson: false,
   personal: null, personalActions: { active: [], dismissed: [], storyline: [], memorySuggestions: [], updatedAt: 0, engine: '', running: false },
-  memory: { limit: 4000, used: 0, entries: [], archives: [], suggestions: [] },
-  showMemory: false, memTab: 'hot', memEditIdx: -1, memArchiveWeek: '', memArchiveQuery: '', memArchiveResults: [], memArchiveBusy: false,
-  personalBusy: false, digestBusy: false, triageBusy: false, showDismissed: false, inboxTab: 'all',
+  memory: { limit: 4000, used: 0, entries: [], archives: [], repoMemories: [], suggestions: [] },
+  showMemory: false, memTab: 'hot', memEditIdx: -1, memArchiveWeek: '', memArchiveQuery: '', memArchiveResults: [], memRepoHits: [], memArchiveBusy: false,
+  personalBusy: false, digestBusy: false, triageBusy: false, pushBusy: false, showDismissed: false, inboxTab: 'all',
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
   openDetails: new Set(), draftDirty: false, screenBusy: false, opener: null,
@@ -1145,8 +1145,25 @@ function viewOverview() {
           ).join('') + '</div>'
         : '<div class="empty" style="padding:10px">热记忆还是空的。写几条长期项目背景/对接人/既有口径，豆姐每次串故事线都会自动带着这些上下文思考。</div>');
     const archWeeks = M.archives || [];
+    const repoMems = M.repoMemories || [];
+    const repoHits = S.memRepoHits || [];
+    const repoSection = !S.memArchiveQuery && repoMems.length
+      ? '<div style="margin-top:4px;padding-top:8px;border-top:1px dashed var(--border);display:grid;gap:6px">' +
+        '<div style="font-size:12px;font-weight:600;color:var(--muted)">关联跟踪仓库项目记忆（只读联动 · 绝不反写业务仓）</div>' +
+        repoMems.map(rm =>
+          '<details class="mem-row" style="display:block"><summary style="cursor:pointer;font-weight:600">' +
+          esc(rm.repoName) + ' <span class="chip num">' + rm.totalCount + ' 条</span> <span class="faint mono" style="font-size:11px">' + esc(rm.memoryFile) + '</span></summary>' +
+          '<ul style="margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--muted);display:grid;gap:3px">' +
+          (rm.entries || []).slice(0, 10).map(e => '<li>' + esc(e) + '</li>').join('') +
+          '</ul></details>'
+        ).join('') + '</div>'
+      : '';
+    const repoHitsHTML = S.memArchiveQuery && repoHits.length
+      ? '<div style="margin-top:6px;display:grid;gap:5px"><div style="font-size:12px;font-weight:600;color:var(--muted)">跟踪仓库 `.memory/` 命中（' + repoHits.length + ' 条，只读）</div>' +
+        repoHits.map(h => '<div class="mem-row"><span class="chip mono" style="flex-shrink:0">' + esc(h.repoName + '/' + h.file) + '</span><div class="mt">' + esc(h.text) + '</div></div>').join('') + '</div>'
+      : '';
     const archBody =
-      '<div style="display:flex;gap:6px;flex-wrap:wrap"><input id="mem-arch-q" style="flex:1;min-width:220px" value="' + esc(S.memArchiveQuery) + '" placeholder="深度回忆：输入关键词跨周检索历史归档（支持空格多关键词）"><button class="btn sm primary" data-act="mem-arch-search"' + (S.memArchiveBusy ? ' disabled' : '') + '>' + (S.memArchiveBusy ? '检索中…' : '深度查找') + '</button></div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap"><input id="mem-arch-q" style="flex:1;min-width:220px" value="' + esc(S.memArchiveQuery) + '" placeholder="深度回忆：输入关键词跨周归档与跟踪仓库 .memory/ 检索（支持空格多关键词）"><button class="btn sm primary" data-act="mem-arch-search"' + (S.memArchiveBusy ? ' disabled' : '') + '>' + (S.memArchiveBusy ? '检索中…' : '深度查找') + '</button></div>' +
       (archWeeks.length
         ? '<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"><span class="faint" style="font-size:12px">按周归档：</span>' +
           archWeeks.map(w => '<button class="chip' + (S.memArchiveWeek === w.week && !S.memArchiveQuery ? ' kind' : '') + '" data-act="mem-arch-week" data-w="' + esc(w.week) + '">' + esc(w.week) + ' (' + w.count + ')</button>').join('') + '</div>'
@@ -1155,7 +1172,8 @@ function viewOverview() {
         ? '<div style="display:grid;gap:5px">' + S.memArchiveResults.map(r =>
             '<div class="mem-row"><span class="chip mono" style="flex-shrink:0">' + esc(r.week) + (r.date ? ' · ' + esc(r.date.slice(5)) : '') + '</span><div class="mt">' + esc(r.text) + '</div></div>'
           ).join('') + '</div>'
-        : '<div class="empty" style="padding:10px">' + (S.memArchiveQuery ? '没有在按周归档里找到匹配「' + esc(S.memArchiveQuery) + '」的记录。' : archWeeks.length ? '点击上方周次或输入关键词查看历史归档。' : '还没有按周归档的历史记忆；把热记忆里已结束的条目点「归档到本周」就会按周沉淀在这里。') + '</div>');
+        : (repoHits.length ? '' : '<div class="empty" style="padding:10px">' + (S.memArchiveQuery ? '没有在按周归档或仓库记忆里找到匹配「' + esc(S.memArchiveQuery) + '」的记录。' : archWeeks.length ? '点击上方周次或输入关键词查看历史归档。' : '还没有按周归档的历史记忆；把热记忆里已结束的条目点「归档到本周」就会按周沉淀在这里。') + '</div>')) +
+      repoHitsHTML + repoSection;
     memBoxHTML = '<div class="mem-box">' +
       '<div class="mem-head">' +
         '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
@@ -1177,6 +1195,7 @@ function viewOverview() {
     '<div class="right">' +
     (PA.updatedAt ? '<span class="faint" style="font-size:12px">' + esc((PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)) + '</span>' : '') +
     '<button class="btn sm' + (S.showMemory ? ' primary' : '') + '" data-act="mem-toggle">长期记忆 ' + (M.used || 0) + '/' + (M.limit || 4000) + (memSugs.length ? ' · +' + memSugs.length + '建议' : '') + '</button>' +
+    '<button class="btn sm" data-act="personal-push"' + (S.pushBusy ? ' disabled' : '') + ' title="把当前故事线和待处理作为交互卡片私聊发到飞书">' + (S.pushBusy ? '推送中…' : '推卡片到飞书') + '</button>' +
     '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在深度串故事线…' : '刷新故事线') + '</button></div></div>' +
     '<div class="pb">' + memBoxHTML + (stories.length
       ? '<div class="story-grid">' + stories.map(st =>
@@ -1266,6 +1285,7 @@ function viewBots() {
       engine: (asst.cli === 'off' ? '无模型' : (asst.model || '默认模型')) + ' → 飞书 ' + feishuProf,
       scope: 'Herdr 完成一轮或卡住时自动提炼 3 行人话并通过飞书私聊推给你',
       ctl: '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.enabled"' + (nCfg.enabled ? ' checked' : '') + '>总开关</label> ' +
+           '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onPersonalTriage"' + (nCfg.onPersonalTriage !== false ? ' checked' : '') + '>故事线推卡</label> ' +
            '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onTurnDone"' + (nCfg.onTurnDone ? ' checked' : '') + '>完成</label> ' +
            '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onBlocked"' + (nCfg.onBlocked ? ' checked' : '') + '>卡住</label>',
     },
@@ -1829,7 +1849,7 @@ function renderSettings() {
         '</select></label>'
       : '') +
     (asst.cli !== 'off' ? '<div class="inline-confirm" style="margin-top:6px"><input id="cfg-asst-model" class="mono" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'doubao' ? '5 (Doubao 2.1 Pro)' : asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该助手默认模型') + '"><button class="btn sm" data-act="cfg-asst-model-save">保存</button></div>' : '') +
-    '<h3 class="sec-title">飞书提醒</h3>' + tog('notify.enabled', '开启私聊提醒', n.enabled) + tog('notify.onBlocked', 'Agent 卡住时提醒', n.onBlocked) + tog('notify.onTurnDone', 'Agent 完成一轮时提醒', n.onTurnDone) +
+    '<h3 class="sec-title">飞书提醒</h3>' + tog('notify.enabled', '开启私聊提醒', n.enabled) + tog('notify.onPersonalTriage', '巡检发现新重点待办时推交互卡片', n.onPersonalTriage !== false) + tog('notify.onBlocked', 'Agent 卡住时提醒', n.onBlocked) + tog('notify.onTurnDone', 'Agent 完成一轮时提醒', n.onTurnDone) +
     '<label class="line"><span>每日战报时间</span><input type="time" data-cfg="notify.dailyRecapAt" value="' + esc(n.dailyRecapAt || '') + '"></label>' +
     '<h3 class="sec-title">关注目录 / 仓库</h3><div class="faint" style="font-size:11.5px;margin:-2px 0 6px">支持单个 git 仓库或父目录（自动递归扫描子仓库）</div>' + ((c.repos || []).length ? c.repos.map((r, i) => '<div class="line"><span class="mono ell" style="font-size:12px" title="' + esc(r) + '">' + esc(r) + '</span><button class="btn sm" data-act="cfg-repo-rm" data-i="' + i + '"' + (S.watchBusy ? ' disabled' : '') + '>移除</button></div>').join('') : '<div class="muted" style="font-size:12.5px">还没有手动添加的目录。</div>') +
     '<div class="inline-confirm"><input id="cfg-repo" placeholder="/绝对路径/仓库或父目录"' + (S.watchBusy ? ' disabled' : '') + '><button class="btn" data-act="cfg-repo-add"' + (S.watchBusy ? ' disabled' : '') + '>添加</button></div>' +
@@ -1939,6 +1959,14 @@ const ACT = {
     }
     renderView();
   },
+  async 'personal-push'() {
+    if (S.pushBusy) return;
+    S.pushBusy = true; renderView();
+    const r = await api('POST', '/api/personal/push', {});
+    S.pushBusy = false;
+    if (r && r.ok) toast(r.message || '已推送故事线卡片到飞书私聊');
+    renderView();
+  },
   async 'mem-toggle'() {
     S.showMemory = !S.showMemory;
     renderView();
@@ -1999,7 +2027,7 @@ const ACT = {
   },
   async 'mem-arch-week'(el) {
     const w = el.dataset.w;
-    S.memArchiveWeek = w; S.memArchiveQuery = ''; S.memArchiveBusy = true; renderView();
+    S.memArchiveWeek = w; S.memArchiveQuery = ''; S.memRepoHits = []; S.memArchiveBusy = true; renderView();
     const r = await api('GET', '/api/personal/memory/archive?week=' + enc(w));
     S.memArchiveBusy = false;
     if (r && r.ok) S.memArchiveResults = r.results || [];
@@ -2008,12 +2036,13 @@ const ACT = {
   async 'mem-arch-search'() {
     const inp = $('#mem-arch-q');
     const q = inp ? inp.value.trim() : '';
-    S.memArchiveQuery = q; S.memArchiveBusy = true; renderView();
+    S.memArchiveQuery = q; S.memRepoHits = []; S.memArchiveBusy = true; renderView();
     const url = q ? '/api/personal/memory/archive?q=' + enc(q) : '/api/personal/memory/archive';
     const r = await api('GET', url);
     S.memArchiveBusy = false;
     if (r && r.ok) {
       S.memArchiveResults = r.results || [];
+      S.memRepoHits = r.repoHits || [];
       if (r.week) S.memArchiveWeek = r.week;
     }
     renderView();

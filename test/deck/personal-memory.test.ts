@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,11 +7,13 @@ import {
   addHotMemory,
   archiveHotMemory,
   deleteHotMemory,
+  discoverRepoMemories,
   isoWeekKey,
   listArchiveWeeks,
   loadHotMemory,
   readArchiveWeek,
   searchArchiveMemory,
+  searchRepoMemories,
   updateHotMemory,
 } from '../../plugins/deck/src/core/personal-memory.js';
 import {
@@ -140,5 +142,39 @@ describe('two-tier personal long-term memory', () => {
     expect(parsed?.storyline[0]?.url).toBe('https://example.feishu.cn/docx/doc1');
     expect(parsed?.items[0]?.url).toBe('https://example.feishu.cn/client/message/open?messageId=om_1');
     expect(parsed?.memorySuggestions).toEqual(['评审会拍板下周上线前先完成单测']);
+  });
+
+  it('discovers and searches tracked-repo .memory/ read-only (including parent workspace dir)', () => {
+    const ws = join(dir, 'demo-workspace');
+    const subRepo = join(ws, 'sub-app');
+    mkdirSync(join(ws, '.memory'), { recursive: true });
+    mkdirSync(subRepo, { recursive: true });
+    writeFileSync(
+      join(ws, '.memory', 'MEMORY.md'),
+      '- [编辑锁规范](lock-rule.md) — 只锁任务级不细拆到节点\n- [发布流程](release.md) — 统一走 release 分支\n',
+    );
+    writeFileSync(
+      join(ws, '.memory', 'lock-rule.md'),
+      '# 编辑锁规范\n\n第二个人进入编辑时才提示是否接管编辑权。\n',
+    );
+
+    const discovered = discoverRepoMemories([subRepo]);
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0].repoName).toBe('demo-workspace');
+    expect(discovered[0].totalCount).toBe(2);
+    expect(discovered[0].entries[0]).toBe('编辑锁规范：只锁任务级不细拆到节点');
+
+    const hits = searchRepoMemories([subRepo], '接管 编辑权');
+    expect(hits).toHaveLength(1);
+    expect(hits[0].repoName).toBe('demo-workspace');
+    expect(hits[0].file).toBe('lock-rule.md');
+
+    const snap: PersonalFeishuSnapshot = {
+      at: 1000, profile: 'doujie', watchTags: ['on track'], tagGroups: [], timeline: [],
+      meetings: [], atMe: [], dms: [], flags: [], tasks: [], approvals: [], gaps: [],
+    };
+    const prompt = buildPersonalTriagePrompt(snap, undefined, [], discovered);
+    expect(prompt).toContain('跟踪仓库只读项目记忆');
+    expect(prompt).toContain('编辑锁规范：只锁任务级不细拆到节点');
   });
 });

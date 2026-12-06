@@ -1,13 +1,36 @@
 // Pure Feishu card builders (schema 2.0). Every callback uses a `deck.` action.
 import type { AgentStatus, AgentView, BranchFlag, BranchView, DeckSnapshot, Recap, RecapRangeName } from '../types.js';
 import { HERDR_KIND_TO_BOTMUX_CLI } from '../types.js';
+import type { PersonalActionItem, PersonalActionSource, PersonalStoryEntry, StoryStatus } from '../core/personal-actions.js';
+import type { ArchiveMemoryEntry, ArchiveWeekSummary, HotMemorySnapshot, RepoMemoryHit, RepoMemorySummary } from '../core/personal-memory.js';
 import { ago, dayKey, duration } from '../core/time.js';
 import { oneLine, truncate } from '../core/text.js';
 
 type El = Record<string, unknown>;
 type Template = 'blue' | 'red' | 'orange' | 'green' | 'grey' | 'turquoise' | 'purple';
 
-export interface BoardCardOpts { now: number; tz: string; webUrl?: string }
+export interface BoardCardOpts { now: number; tz: string; webUrl?: string; personalActiveCount?: number }
+
+export interface StoryCardInput {
+  storyline: PersonalStoryEntry[];
+  active: PersonalActionItem[];
+  dismissedCount: number;
+  memorySuggestions: string[];
+  updatedAt: number;
+  engine?: string;
+}
+
+export interface MemoryCardInput {
+  hot: HotMemorySnapshot;
+  archives: ArchiveWeekSummary[];
+  repoMemories: RepoMemorySummary[];
+  query?: string;
+  searchHits?: {
+    hot: string[];
+    archive: ArchiveMemoryEntry[];
+    repo: RepoMemoryHit[];
+  };
+}
 
 export const AGENTS_PER_PAGE = 6;
 export const SCREEN_LINES = 25;
@@ -140,10 +163,15 @@ export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<s
 
   const today = dayKey(now, tz);
   const doneToday = snapshot.cards.filter(c => c.status === 'done' && c.doneAt && dayKey(Date.parse(c.doneAt), tz) === today).length;
-  els.push(hr(), md(`待办 ${snapshot.counts.todo} · 进行中 ${snapshot.counts.doing} · 等我验收 ${snapshot.counts.review} · 今日完成 ${doneToday}`));
+  const personalLine = opts.personalActiveCount
+    ? ` · 会议/飞书待处理 ${opts.personalActiveCount}`
+    : '';
+  els.push(hr(), md(`待办 ${snapshot.counts.todo} · 进行中 ${snapshot.counts.doing} · 等我验收 ${snapshot.counts.review} · 今日完成 ${doneToday}${personalLine}`));
 
   const buttons = [
-    button('现场 Agent', { action: 'deck.view', view: 'agents', page: 0 }, 'primary'),
+    button('故事线 & 待办', { action: 'deck.view', view: 'story' }, 'primary'),
+    button('现场 Agent', { action: 'deck.view', view: 'agents', page: 0 }),
+    button('长期记忆', { action: 'deck.view', view: 'memory' }),
     button('今日战报', { action: 'deck.view', view: 'recap', range: 'today' }),
     button('分支体检', { action: 'deck.view', view: 'branches' }),
     button('刷新', { action: 'deck.view', view: 'board' }),
@@ -344,4 +372,202 @@ export function branchesCard(branches: BranchView[], now = Date.now()): Record<s
     button('返回看板', { action: 'deck.view', view: 'board' }),
   ]));
   return card(`分支体检（${flagged.length}）`, flagged.length ? 'orange' : 'green', els);
+}
+
+// ─── personal storyline & actions (/deck story) ─────────────────────────────
+
+const STORY_STATUS_META: Record<StoryStatus, { label: string; color: string }> = {
+  active: { label: '推进中', color: 'blue' },
+  waiting: { label: '待确认', color: 'orange' },
+  done: { label: '已对齐', color: 'green' },
+};
+
+const PA_SOURCE_META: Record<PersonalActionSource, { label: string; color: string }> = {
+  meeting: { label: '会议遗留', color: 'red' },
+  approval: { label: '待审批', color: 'red' },
+  at: { label: '群里 @我', color: 'orange' },
+  dm: { label: '私聊找我', color: 'orange' },
+  task: { label: '飞书待办', color: 'blue' },
+};
+
+export function storyCard(
+  input: StoryCardInput,
+  opts: { now?: number; webUrl?: string; headline?: string } = {},
+): Record<string, unknown> {
+  const now = opts.now ?? Date.now();
+  const els: El[] = [];
+  const metaParts = [
+    input.engine || 'doubao · 5 (high)',
+    input.updatedAt ? `${ago(input.updatedAt, now)}更新` : '尚未扫描',
+    input.dismissedCount ? `已取消关注 ${input.dismissedCount} 项` : '',
+  ].filter(Boolean);
+  els.push(md(`*${esc(metaParts.join(' · '))}*`));
+
+  // 1. Work storyline
+  els.push(hr(), md('**上班故事线**'));
+  const stories = input.storyline.slice(0, 4);
+  if (!stories.length) {
+    els.push(md('暂无故事线，点下方「立即重扫」由豆包 Pro 深度串联会议、标签群与研发进度。'));
+  } else {
+    for (const st of stories) {
+      const sm = STORY_STATUS_META[st.status] ?? STORY_STATUS_META.active;
+      const lines = [
+        `<text_tag color='${sm.color}'>${sm.label}</text_tag> **${esc(truncate(oneLine(st.topic), 28))}**`,
+        esc(truncate(oneLine(st.summary), 100)),
+      ];
+      for (const t of (st.timeline ?? []).slice(0, 2)) {
+        lines.push(`- ${esc(truncate(oneLine(t), 70))}`);
+      }
+      if (st.nextStep) lines.push(`👉 **下一步**：${esc(truncate(oneLine(st.nextStep), 60))}`);
+      els.push(md(lines.join('\n')));
+      if (st.url) els.push(row([urlButton('去飞书原讨论 ↗', st.url)]));
+    }
+  }
+
+  // 2. Action items (interactive: dismiss / mkcard / open in Feishu)
+  els.push(hr(), md(`**需要你处理（${input.active.length} 项）**`));
+  const shown = input.active.slice(0, 6);
+  if (!shown.length) {
+    els.push(md('当前没有待处理的会议遗留或飞书找你事项。'));
+  } else {
+    for (const item of shown) {
+      const src = PA_SOURCE_META[item.source] ?? PA_SOURCE_META.at;
+      const subParts = [item.who, item.due ? `截止 ${item.due}` : ''].filter(Boolean);
+      const lines = [
+        `<text_tag color='${src.color}'>${src.label}</text_tag> **${esc(truncate(oneLine(item.title), 36))}**` +
+          (subParts.length ? ` · ${esc(subParts.join(' · '))}` : ''),
+      ];
+      if (item.detail) lines.push(esc(truncate(oneLine(item.detail), 90)));
+      els.push(md(lines.join('\n')));
+      const btns: El[] = [];
+      if (item.url) btns.push(urlButton('去飞书 ↗', item.url));
+      btns.push(button('转任务卡', { action: 'deck.pa_mkcard', id: item.id }));
+      btns.push(button('取消关注', { action: 'deck.pa_dismiss', id: item.id }));
+      els.push(row(btns));
+    }
+    if (input.active.length > shown.length) {
+      els.push(md(`*另有 ${input.active.length - shown.length} 项，可在网页指挥台查看全部。*`));
+    }
+  }
+
+  // 3. Memory suggestions from Doubao Pro
+  const sugs = input.memorySuggestions.slice(0, 2);
+  if (sugs.length) {
+    els.push(hr(), md('**💡 豆姐建议记住（一键存入长期热记忆）**'));
+    sugs.forEach((s, i) => {
+      els.push(md(`- ${esc(truncate(oneLine(s), 100))}`));
+      els.push(row([
+        button('记住', { action: 'deck.mem_sug_add', i }, 'primary'),
+        button('忽略', { action: 'deck.mem_sug_drop', i }),
+      ]));
+    });
+  }
+
+  const nav: El[] = [
+    button('立即重扫', { action: 'deck.story_refresh' }, 'primary'),
+    button('长期记忆', { action: 'deck.view', view: 'memory' }),
+    button('刷新卡片', { action: 'deck.view', view: 'story' }),
+    button('返回看板', { action: 'deck.view', view: 'board' }),
+  ];
+  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl));
+  els.push(hr(), row(nav));
+
+  const hasHigh = input.active.some(x => x.priority === 'high' || x.source === 'meeting' || x.source === 'approval');
+  const title = opts.headline ?? `豆姐故事线 & 待处理（${input.active.length} 项）`;
+  return card(title, hasHigh ? 'red' : 'blue', els);
+}
+
+// ─── two-tier long-term memory + read-only repo memory (/deck mem) ──────────
+
+export function memoryCard(
+  input: MemoryCardInput,
+  opts: { webUrl?: string } = {},
+): Record<string, unknown> {
+  const els: El[] = [];
+  const pct = Math.min(100, Math.round((input.hot.used / (input.hot.limit || 4000)) * 100));
+
+  // Search form right inside the Feishu card
+  els.push({
+    tag: 'form',
+    name: 'mem_search',
+    elements: [
+      { tag: 'input', name: 'query', width: 'fill', max_length: 120, placeholder: plain('跨热记忆、按周归档与跟踪仓库 .memory/ 深度查找…') },
+      {
+        tag: 'button', name: 'go_search', type: 'default', text: plain('深度查找'),
+        form_action_type: 'submit', behaviors: [{ type: 'callback', value: { action: 'deck.mem_search' } }],
+      },
+    ],
+  });
+
+  if (input.query) {
+    const hotHits = input.searchHits?.hot ?? [];
+    const archHits = input.searchHits?.archive ?? [];
+    const repoHits = input.searchHits?.repo ?? [];
+    const total = hotHits.length + archHits.length + repoHits.length;
+    els.push(hr(), md(`**深度回忆「${esc(truncate(input.query, 32))}」— 共找到 ${total} 条**`));
+    if (!total) {
+      els.push(md('没有在热记忆、按周归档或跟踪仓库 `.memory/` 中找到匹配记录。'));
+    } else {
+      if (hotHits.length) {
+        els.push(md('**热记忆命中**\n' + hotHits.slice(0, 4).map(x => `- ${esc(truncate(oneLine(x), 100))}`).join('\n')));
+      }
+      if (archHits.length) {
+        els.push(md('**按周冷归档命中**\n' + archHits.slice(0, 5).map(x => `- [${esc(x.week)}${x.date ? ` ${esc(x.date.slice(5))}` : ''}] ${esc(truncate(oneLine(x.text), 90))}`).join('\n')));
+      }
+      if (repoHits.length) {
+        els.push(md('**跟踪仓库 `.memory/` 命中（只读）**\n' + repoHits.slice(0, 5).map(x => `- [${esc(x.repoName)}/${esc(x.file)}] ${esc(truncate(oneLine(x.text), 90))}`).join('\n')));
+      }
+    }
+  } else {
+    // Quick-add hot memory form
+    els.push({
+      tag: 'form',
+      name: 'mem_add',
+      elements: [
+        { tag: 'input', name: 'text', width: 'fill', max_length: 400, placeholder: plain('新增一条长期热记忆（核心对接人、敲定口径、长期约束…）') },
+        {
+          tag: 'button', name: 'go_add', type: 'primary', text: plain('记住'),
+          form_action_type: 'submit', behaviors: [{ type: 'callback', value: { action: 'deck.mem_add' } }],
+        },
+      ],
+    });
+
+    els.push(hr(), md(`**热记忆（${input.hot.used} / ${input.hot.limit} 字 · ${pct}% · 共 ${input.hot.entries.length} 条）**`));
+    if (!input.hot.entries.length) {
+      els.push(md('热记忆还是空的。在上方直接输入记住，或在 `/deck story` 里一键收录豆姐建议。'));
+    } else {
+      input.hot.entries.slice(0, 6).forEach((entry, idx) => {
+        els.push(md(`${idx + 1}. ${esc(truncate(oneLine(entry), 120))}`));
+        els.push(row([button('归档到本周', { action: 'deck.mem_archive', i: idx })]));
+      });
+      if (input.hot.entries.length > 6) {
+        els.push(md(`*另有 ${input.hot.entries.length - 6} 条热记忆，可在网页版或搜索查看。*`));
+      }
+    }
+
+    if (input.archives.length) {
+      const weekStr = input.archives.slice(0, 6).map(w => `\`${w.week}\`(${w.count})`).join(' · ');
+      els.push(hr(), md(`**按周冷归档（共 ${input.archives.length} 周）**\n${weekStr}`));
+    }
+
+    if (input.repoMemories.length) {
+      const lines = input.repoMemories.slice(0, 4).map(r =>
+        `- **${esc(r.repoName)}**（${r.totalCount} 条索引，只读联动）`,
+      );
+      els.push(hr(), md(`**关联跟踪仓库记忆（只读，不反写仓库）**\n${lines.join('\n')}`));
+    }
+  }
+
+  const nav: El[] = [
+    button('故事线 & 待办', { action: 'deck.view', view: 'story' }, 'primary'),
+    ...(input.query ? [button('返回全部记忆', { action: 'deck.view', view: 'memory' })] : [button('刷新', { action: 'deck.view', view: 'memory' })]),
+    button('返回看板', { action: 'deck.view', view: 'board' }),
+  ];
+  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl));
+  els.push(hr(), row(nav));
+
+  const title = input.query
+    ? `深度回忆 · ${truncate(input.query, 24)}`
+    : `长期记忆（${input.hot.used}/${input.hot.limit} 字）`;
+  return card(title, input.query ? 'purple' : 'turquoise', els);
 }

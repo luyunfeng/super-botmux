@@ -1,5 +1,10 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createFeishuHandlers } from '../../plugins/deck/src/feishu/index.js';
+import { saveTriagedPersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
+import { loadHotMemory } from '../../plugins/deck/src/core/personal-memory.js';
 import type {
   AgentView, Card, DeckConfig, DeckEvent, DeckSnapshot, FeishuDeps, HerdrClient, PluginCardActionRequest,
 } from '../../plugins/deck/src/types.js';
@@ -261,6 +266,84 @@ describe('feishu handlers', () => {
       expect(await p).toEqual({ schemaVersion: 1, reply: { text: '指挥台还在启动，稍后再试。' } });
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('supports /deck story & /deck mem interactive cards with dismiss, mkcard, add, archive, and cross-repo search', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'deck-feishu-story-'));
+    try {
+      const ws = join(tmp, 'proj-a');
+      mkdirSync(join(ws, '.memory'), { recursive: true });
+      writeFileSync(join(ws, '.memory', 'MEMORY.md'), '- [网关口径](gw.md) — 统一走灰度集群校验\n');
+
+      saveTriagedPersonalActions(
+        tmp,
+        [{ id: 'meeting:m1', source: 'meeting', title: '确认编辑锁交互细节', who: '评审会', detail: '确认未保存修改如何处理', priority: 'high', url: 'https://feishu.cn/doc/1', createdAt: NOW }],
+        'doubao · 5 (high)',
+        NOW,
+        [{ id: 'story:lock', topic: '编辑锁简化方案', status: 'active', summary: '改为任务级编辑锁', timeline: ['12-03 评审会敲定'], nextStep: '确认覆盖策略', sources: ['评审会'], url: 'https://feishu.cn/doc/1' }],
+        ['编辑锁只做任务级不细拆节点'],
+      );
+
+      const trigger = vi.fn();
+      const base = setup();
+      base.store.home = tmp;
+      const h = createFeishuHandlers({
+        ...base.deps,
+        repoPaths: () => [ws],
+        triggerPersonalTriage: trigger,
+      });
+      const callCmd = (args: string) => h.handleCommand({ schemaVersion: 1, larkAppId: 'cli', command: '/deck', args, privileges: { canOperate: true } });
+      const callAct = (actionName: string, value: Record<string, unknown> = {}, formValue: Record<string, unknown> = {}) =>
+        h.handleCardAction({
+          schemaVersion: 1, eventId: null, larkAppId: 'cli', operator: {}, context: {}, actionName,
+          action: { name: null, value: { action: actionName, ...value }, option: null, formValue },
+          privileges: { canOperate: true },
+        } as PluginCardActionRequest);
+
+      // 1. /deck story card
+      const storyRes = await callCmd('story');
+      const storyCard = (storyRes.reply as any).card;
+      expect(storyCard.schema).toBe('2.0');
+      expect(actionsIn(storyCard).every(a => a.startsWith('deck.'))).toBe(true);
+      expect(JSON.stringify(storyCard)).toContain('编辑锁简化方案');
+      expect(JSON.stringify(storyCard)).toContain('确认编辑锁交互细节');
+
+      // 2. Accept memory suggestion right from card
+      const sugRes = await callAct('deck.mem_sug_add', { i: 0 });
+      expect(sugRes.ack?.toast?.type).toBe('success');
+      expect(loadHotMemory(tmp).entries).toEqual(['编辑锁只做任务级不细拆节点']);
+
+      // 3. Convert personal action to board card, then dismiss it
+      const mkRes = await callAct('deck.pa_mkcard', { id: 'meeting:m1' });
+      expect(mkRes.ack?.toast?.type).toBe('success');
+      expect(base.store.createCard).toHaveBeenCalledWith(expect.objectContaining({ title: '确认编辑锁交互细节', status: 'todo' }), { source: 'feishu' });
+
+      const disRes = await callAct('deck.pa_dismiss', { id: 'meeting:m1' });
+      expect(disRes.ack?.toast?.type).toBe('success');
+      expect(JSON.stringify(disRes.ack?.card)).not.toContain('确认编辑锁交互细节');
+
+      // 4. Refresh triggers async callback
+      const refRes = await callAct('deck.story_refresh');
+      expect(refRes.ack?.toast?.type).toBe('info');
+      expect(trigger).toHaveBeenCalledTimes(1);
+
+      // 5. /deck mem add + archive + deep search across archive & repo .memory/
+      const memAdd = await callAct('deck.mem_add', {}, { text: '财务项目对接人是张三' });
+      expect(memAdd.ack?.toast?.type).toBe('success');
+      expect(loadHotMemory(tmp).entries).toHaveLength(2);
+
+      const archRes = await callAct('deck.mem_archive', { i: 0 });
+      expect(archRes.ack?.toast?.type).toBe('success');
+      expect(loadHotMemory(tmp).entries).toHaveLength(1);
+
+      const searchArchive = await callCmd('mem 任务级');
+      expect(JSON.stringify((searchArchive.reply as any).card)).toContain('按周冷归档命中');
+
+      const searchRepo = await callAct('deck.mem_search', {}, { query: '灰度集群' });
+      expect(JSON.stringify(searchRepo.ack?.card)).toContain('proj-a/MEMORY.md');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

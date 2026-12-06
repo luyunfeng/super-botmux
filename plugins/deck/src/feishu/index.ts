@@ -6,9 +6,24 @@ import type {
 } from '../types.js';
 import { CARD_STATUSES, STATUS_LABEL } from '../types.js';
 import { normalizeCardId } from '../core/ids.js';
+import {
+  dismissMemorySuggestion,
+  dismissPersonalAction,
+  loadPersonalActionsState,
+  visiblePersonalActions,
+} from '../core/personal-actions.js';
+import {
+  addHotMemory,
+  archiveHotMemory,
+  discoverRepoMemories,
+  listArchiveWeeks,
+  loadHotMemory,
+  searchArchiveMemory,
+  searchRepoMemories,
+} from '../core/personal-memory.js';
 import { oneLine, truncate } from '../core/text.js';
 import {
-  adoptCard, agentScreenCard, agentsCard, boardCard, branchesCard, recapCard,
+  adoptCard, agentScreenCard, agentsCard, boardCard, branchesCard, memoryCard, recapCard, storyCard,
 } from './cards.js';
 
 export { createNotifier } from './notify.js';
@@ -38,6 +53,9 @@ export const KEY_ALLOWLIST: ReadonlySet<string> = new Set([
 const HELP = [
   '指挥台用法：',
   '/deck  看板',
+  '/deck story  上班故事线与会议/飞书待处理（可原地取消关注、转任务卡）',
+  '/deck mem [关键词]  查看长期记忆或跨周/仓库深度查找',
+  '/deck mem add <内容>  随手新增一条长期热记忆',
   '/deck agents  现场 Agent',
   '/deck add <标题>  记一张卡',
   '/deck done <卡片号> [结果]  完成卡片',
@@ -85,8 +103,57 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
     return { ...snap, cards, counts, agents };
   }
 
-  const board = (snap: DeckSnapshot) =>
-    boardCard(snap, { now: now(), tz: tz(), webUrl: deps.webUrl?.() });
+  const trackedRepoRoots = (snap?: DeckSnapshot): string[] => {
+    const roots = new Set<string>();
+    for (const p of deps.repoPaths?.() ?? []) if (p) roots.add(p);
+    for (const p of deps.config().repos ?? []) if (p) roots.add(p);
+    for (const r of snap?.repos ?? []) if (r.path) roots.add(r.path);
+    return [...roots];
+  };
+
+  const buildStoryCard = () => {
+    const st = loadPersonalActionsState(deps.store.home);
+    const { active, dismissed } = visiblePersonalActions(st);
+    const hot = loadHotMemory(deps.store.home);
+    const existing = new Set(hot.entries.map(x => x.trim()));
+    const suggestions = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+    return storyCard(
+      {
+        storyline: st.storyline ?? [],
+        active,
+        dismissedCount: dismissed.length,
+        memorySuggestions: suggestions,
+        updatedAt: st.updatedAt,
+        engine: st.engine,
+      },
+      { now: now(), webUrl: deps.webUrl?.() },
+    );
+  };
+
+  const buildMemoryCard = (snap: DeckSnapshot | undefined, query?: string) => {
+    const hot = loadHotMemory(deps.store.home);
+    const archives = listArchiveWeeks(deps.store.home);
+    const roots = trackedRepoRoots(snap);
+    const repoMemories = discoverRepoMemories(roots, 20);
+    const q = query?.trim();
+    if (q) {
+      const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const hotHits = hot.entries.filter(e => tokens.every(t => e.toLowerCase().includes(t)));
+      const archiveHits = searchArchiveMemory(deps.store.home, q, 20);
+      const repoHits = searchRepoMemories(roots, q, 20);
+      return memoryCard(
+        { hot, archives, repoMemories, query: q, searchHits: { hot: hotHits, archive: archiveHits, repo: repoHits } },
+        { webUrl: deps.webUrl?.() },
+      );
+    }
+    return memoryCard({ hot, archives, repoMemories }, { webUrl: deps.webUrl?.() });
+  };
+
+  const board = (snap: DeckSnapshot) => {
+    const st = loadPersonalActionsState(deps.store.home);
+    const personalActiveCount = visiblePersonalActions(st).active.length;
+    return boardCard(snap, { now: now(), tz: tz(), webUrl: deps.webUrl?.(), personalActiveCount });
+  };
 
   async function loadRecap(snap: DeckSnapshot, name: RecapRangeName): Promise<Record<string, unknown>> {
     const fns = deps.recap ?? (await import('../engine/recap.js') as RecapFns);
@@ -101,6 +168,8 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
   async function view(snap: DeckSnapshot, value: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
     switch (str(value.view)) {
       case 'board': return board(snap);
+      case 'story': return buildStoryCard();
+      case 'memory': return buildMemoryCard(snap);
       case 'agents': return agentsCard(snap, Number(value.page) || 0, now());
       case 'recap': {
         const r = str(value.range);
@@ -134,6 +203,25 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
       const outcome = oneLine(rest.slice(1).join(' '));
       const c = deps.store.updateCard(id, { status: 'done', ...(outcome ? { outcome } : {}) }, actor);
       return text(`已完成 ${c.id}：${c.title}`);
+    }
+
+    if (sub === 'story' || sub === 'today') {
+      return { schemaVersion: 1, reply: { card: buildStoryCard() } };
+    }
+    if (sub === 'mem' || sub === 'memory') {
+      const snap0 = deps.engine.current();
+      if (rest[0] === 'add') {
+        const content = tail.replace(/^add\s+/i, '').trim();
+        if (!content) return text('用法：/deck mem add <要长期记住的内容>');
+        try {
+          addHotMemory(deps.store.home, content);
+          dismissMemorySuggestion(deps.store.home, content);
+        } catch (err) {
+          return text(err instanceof Error ? err.message : '写入记忆失败');
+        }
+        return { schemaVersion: 1, reply: { card: buildMemoryCard(snap0) } };
+      }
+      return { schemaVersion: 1, reply: { card: buildMemoryCard(snap0, tail || undefined) } };
     }
 
     const known = ['', 'agents', 'recap', 'branches'];
@@ -270,6 +358,81 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
       }
       case 'deck.adopt':
         return agent ? cardReply(adoptCard(agent)) : toast('warning', AGENT_GONE);
+      case 'deck.pa_dismiss': {
+        const id = str(value.id).trim();
+        if (!id) return toast('warning', '缺少待办标识');
+        dismissPersonalAction(deps.store.home, id, now());
+        return toast('success', '已取消关注，后续巡检不再重复提醒', buildStoryCard());
+      }
+      case 'deck.pa_mkcard': {
+        const id = str(value.id).trim();
+        const st = loadPersonalActionsState(deps.store.home);
+        const item = st.items.find(x => x.id === id);
+        if (!item) return toast('warning', '找不到这条待办，请刷新卡片');
+        const body = [item.who ? `来源：${item.who}` : '', item.detail ?? '', item.url ? `原链接：${item.url}` : ''].filter(Boolean).join('\n');
+        const c = deps.store.createCard({
+          title: truncate(oneLine(item.title), 200),
+          status: 'todo',
+          body,
+          ...(item.url ? { links: [item.url] } : {}),
+        }, actor);
+        return toast('success', `已转为看板任务卡 ${c.id}`, buildStoryCard());
+      }
+      case 'deck.story_refresh': {
+        if (!deps.triggerPersonalTriage) return toast('info', '当前环境未启用后台重扫');
+        deps.triggerPersonalTriage();
+        return toast('info', '豆包 Pro 正在后台深度重扫，完成后将自动推送新卡片');
+      }
+      case 'deck.mem_sug_add': {
+        const idx = Number(value.i);
+        const st = loadPersonalActionsState(deps.store.home);
+        const hot = loadHotMemory(deps.store.home);
+        const existing = new Set(hot.entries.map(x => x.trim()));
+        const sugs = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+        const chosen = Number.isInteger(idx) ? sugs[idx] : undefined;
+        if (!chosen) return toast('warning', '这条建议已经处理过了', buildStoryCard());
+        try {
+          addHotMemory(deps.store.home, chosen);
+          dismissMemorySuggestion(deps.store.home, chosen);
+        } catch (err) {
+          return toast('warning', err instanceof Error ? err.message : '写入失败');
+        }
+        return toast('success', '已收入长期热记忆', buildStoryCard());
+      }
+      case 'deck.mem_sug_drop': {
+        const idx = Number(value.i);
+        const st = loadPersonalActionsState(deps.store.home);
+        const hot = loadHotMemory(deps.store.home);
+        const existing = new Set(hot.entries.map(x => x.trim()));
+        const sugs = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+        const chosen = Number.isInteger(idx) ? sugs[idx] : undefined;
+        if (chosen) dismissMemorySuggestion(deps.store.home, chosen);
+        return toast('info', '已忽略该条建议', buildStoryCard());
+      }
+      case 'deck.mem_add': {
+        const content = str(req.action.formValue?.text).trim();
+        if (!content) return toast('warning', '请先输入要记住的内容');
+        try {
+          addHotMemory(deps.store.home, content);
+          dismissMemorySuggestion(deps.store.home, content);
+        } catch (err) {
+          return toast('warning', err instanceof Error ? err.message : '写入记忆失败');
+        }
+        return toast('success', '已存入长期热记忆', buildMemoryCard(snap));
+      }
+      case 'deck.mem_archive': {
+        const idx = Number(value.i);
+        try {
+          const r = archiveHotMemory(deps.store.home, idx, now(), tz());
+          return toast('success', `已归档到 ${r.archivedWeek}，随时可跨周检索`, buildMemoryCard(snap));
+        } catch (err) {
+          return toast('warning', err instanceof Error ? err.message : '归档失败');
+        }
+      }
+      case 'deck.mem_search': {
+        const query = str(req.action.formValue?.query).trim();
+        return cardReply(buildMemoryCard(snap, query || undefined));
+      }
       default:
         return toast('warning', '未知操作');
     }

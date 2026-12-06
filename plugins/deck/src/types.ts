@@ -240,6 +240,8 @@ export interface DeckConfig {
     blockedAfterSec: number;
     /** Default false. */
     onTurnDone: boolean;
+    /** Push interactive Feishu card when proactive personal triage finds new high-priority/meeting items. Default true. */
+    onPersonalTriage?: boolean;
     /** `HH:MM` local time for the daily recap direct message; absent = off. */
     dailyRecapAt?: string;
     /** Optional lightweight LLM model (e.g. `gemini-4-hydrogen-low`) for plain-language summaries; `off` disables it. */
@@ -688,12 +690,18 @@ export interface FeishuDeps {
   config: () => DeckConfig;
   /** Web page URL with token for "open web" buttons; undefined when not reachable. */
   webUrl?: () => string | undefined;
+  /** Optional trigger to run a background personal Feishu + Doubao Pro triage and push the updated card. */
+  triggerPersonalTriage?: () => void;
+  /** Optional provider of tracked repository paths for read-only `.memory/` discovery. */
+  repoPaths?: () => string[];
   now?: () => number;
 }
 
 export interface Notifier {
   /** Called after every engine tick. Never throws. */
   onTick(result: TickResult): Promise<void>;
+  /** Push an interactive storyline & personal-action card after triage (deduped unless force=true). Never throws. */
+  notifyPersonalTriage?(opts?: { force?: boolean }): Promise<boolean>;
 }
 
 export interface NotifierDeps {

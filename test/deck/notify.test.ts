@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createNotifier } from '../../plugins/deck/src/feishu/index.js';
+import { saveTriagedPersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
 import type {
   AgentView, DeckConfig, DeckEvent, DeckSnapshot, ExecResult, Recap, TickResult,
 } from '../../plugins/deck/src/types.js';
@@ -45,6 +46,7 @@ function setup(over: Partial<DeckConfig['notify']> = {}, exec?: (c: string, a: s
     exec: run,
     config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
     store: {
+      home: dir,
       queryEvents: () => [{ id: 'e0', ts: 1, kind: 'agent.blocked', source: 'herdr', agent: 'herdr:w1:p1', text: 'x', detail: '继续吗? (y/n)' }],
       listCards: () => [],
     } as any,
@@ -281,5 +283,37 @@ describe('notifier', () => {
     };
     await s.make().onTick(tick([], [fakeDone]));
     expect(s.calls).toHaveLength(0);
+  });
+
+  it('pushes interactive storyline card once for new high-priority/meeting actions and dedupes repeat runs', async () => {
+    saveTriagedPersonalActions(
+      dir,
+      [{ id: 'meeting:m9', source: 'meeting', title: '确认方案上线窗口', who: '周会', priority: 'high', createdAt: T0 }],
+      'doubao · 5 (high)',
+      T0,
+      [{ id: 'story:launch', topic: '上线窗口对齐', status: 'active', summary: '周会确定下周二上线', timeline: [], sources: ['周会'] }],
+    );
+
+    const s = setup({ onPersonalTriage: true });
+    const n = s.make();
+    expect(await n.notifyPersonalTriage?.()).toBe(true);
+    expect(s.calls).toHaveLength(1);
+    const card = JSON.parse(s.calls[0][s.calls[0].indexOf('--content') + 1]);
+    expect(card.schema).toBe('2.0');
+    expect(JSON.stringify(card)).toContain('确认方案上线窗口');
+    expect(JSON.stringify(card)).toContain('deck.pa_dismiss');
+
+    // Second run with same unseen items does NOT spam
+    expect(await n.notifyPersonalTriage?.()).toBe(false);
+    expect(s.calls).toHaveLength(1);
+
+    // Explicit force push sends immediately
+    expect(await n.notifyPersonalTriage?.({ force: true })).toBe(true);
+    expect(s.calls).toHaveLength(2);
+
+    // Respects onPersonalTriage: false when not forced
+    const off = setup({ onPersonalTriage: false });
+    expect(await off.make().notifyPersonalTriage?.()).toBe(false);
+    expect(off.calls).toHaveLength(0);
   });
 });
