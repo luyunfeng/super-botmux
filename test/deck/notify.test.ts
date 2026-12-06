@@ -233,4 +233,53 @@ describe('notifier', () => {
     expect(bad.calls.some(c => c.includes('+messages-send'))).toBe(false);
     spy.mockRestore();
   });
+
+  it('uses plain-language summary on turn done, hides raw snippet, and falls back when summarize fails', async () => {
+    const calls: string[][] = [];
+    const run = vi.fn(async (cmd: string, args: string[]) => {
+      calls.push([cmd, ...args]);
+      return ok;
+    });
+    const notify = { enabled: true, larkProfile: 'p1', ownerOpenId: 'ou_me', onBlocked: true, blockedAfterSec: 90, onTurnDone: true, quietHours: [] };
+    const turn: DeckEvent = {
+      id: 't-sum-1', ts: T0, kind: 'agent.turn', source: 'herdr', agent: 'herdr:w1:p1', agentLabel: 'claude', text: '完成', detail: 'RAW_TERMINAL_LINE',
+    };
+    const withSummary = createNotifier({
+      exec: run,
+      config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
+      store: { queryEvents: () => [], listCards: () => [] } as any,
+      statePath: join(dir, 'state', 'notify-sum.json'),
+      now: () => T0,
+      summarize: async () => '- **干了什么**：完成了接口校验\n- **现在怎样**：已自测通过\n- **要不要你管**：不用管',
+    });
+    await withSummary.onTick(tick([], [turn]));
+    expect(calls).toHaveLength(1);
+    const card1 = JSON.parse(calls[0][calls[0].indexOf('--content') + 1]);
+    expect(card1.header.template).toBe('green');
+    expect(JSON.stringify(card1)).toContain('完成了接口校验');
+    expect(JSON.stringify(card1)).not.toContain('RAW_TERMINAL_LINE');
+
+    const withFailure = createNotifier({
+      exec: run,
+      config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
+      store: { queryEvents: () => [], listCards: () => [] } as any,
+      statePath: join(dir, 'state', 'notify-fail.json'),
+      now: () => T0,
+      summarize: async () => { throw new Error('summary boom'); },
+    });
+    await withFailure.onTick(tick([], [{ ...turn, id: 't-sum-2' }]));
+    expect(calls).toHaveLength(2);
+    const card2 = JSON.parse(calls[1][calls[1].indexOf('--content') + 1]);
+    expect(JSON.stringify(card2)).toContain('RAW_TERMINAL_LINE');
+  });
+
+  it('skips fake-done turn notifications while background shell tasks are still running', async () => {
+    const s = setup({ onTurnDone: true });
+    const fakeDone: DeckEvent = {
+      id: 't-bg', ts: T0, kind: 'agent.turn', source: 'herdr', agent: 'herdr:w1:p1', agentLabel: 'claude', text: '完成',
+      detail: 'Running tests...\n2 task(s) running in background',
+    };
+    await s.make().onTick(tick([], [fakeDone]));
+    expect(s.calls).toHaveLength(0);
+  });
 });

@@ -181,9 +181,12 @@ export interface Store {
 
 export type Tone = 'snark' | 'plain';
 
+export type AssistantCli = 'agy' | 'claude' | 'codex' | 'off';
+export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'claude', 'codex', 'off'];
+
 /** `~/deck/config.json`. Every field has a default; see core/config.ts. */
 export interface DeckConfig {
-  /** Explicitly tracked repo roots (absolute). */
+  /** Explicitly tracked repo roots or parent watch directories (absolute). */
   repos: string[];
   ignoreRepos: string[];
   /** Also track repos found under Herdr/botmux working directories and bots.json defaults. */
@@ -194,6 +197,12 @@ export interface DeckConfig {
   timezone: string;
   /** Default `snark`. */
   tone: Tone;
+  /** Default assistant used for one-click context summary, alert digests, and card dispatch default. */
+  assistant?: {
+    cli: AssistantCli;
+    /** Optional model override (e.g. `gemini-4-hydrogen-low` for agy). Empty/absent uses CLI default. */
+    model?: string;
+  };
   notify: {
     /** Default false until a profile is configured. */
     enabled: boolean;
@@ -209,6 +218,8 @@ export interface DeckConfig {
     onTurnDone: boolean;
     /** `HH:MM` local time for the daily recap direct message; absent = off. */
     dailyRecapAt?: string;
+    /** Optional lightweight LLM model (e.g. `gemini-4-hydrogen-low`) for plain-language summaries; `off` disables it. */
+    summaryModel?: string;
     /** Ranges like `12:00-14:00`, `22:00-08:00`. */
     quietHours: string[];
   };
@@ -289,6 +300,7 @@ export interface HerdrTabRaw {
   id: string;
   workspaceId: string;
   label: string;
+  paneCount?: number;
 }
 
 /** Thin wrapper over the `herdr` CLI. Methods throw `Error` with a short message on failure. */
@@ -305,6 +317,9 @@ export interface HerdrClient {
   focus(target: string): Promise<void>;
   createTab(opts: { workspaceId?: string; cwd: string; label?: string }): Promise<{ tabId: string; paneId: string }>;
   startAgent(opts: { name: string; kind: string; paneId: string; timeoutMs?: number }): Promise<void>;
+  renameAgent?(target: string, name: string): Promise<void>;
+  renamePane?(paneId: string, label: string): Promise<void>;
+  renameTab?(tabId: string, label: string): Promise<void>;
   closeTab?(tabId: string): Promise<void>;
 }
 
@@ -399,6 +414,21 @@ export interface CommitRaw {
 
 // ─── Snapshot (what the web page and Feishu cards render) ───────────────────
 
+export interface AgentSummary {
+  /** Short plain-language title (<=10 Chinese chars recommended). */
+  title: string;
+  /** One-sentence current status in plain language. */
+  brief: string;
+  /** Recent work items from the last few turns (shown on hover / detail). */
+  history: string[];
+  /** What input or decision is needed from the user right now, if any. */
+  nextInput?: string;
+  /** Epoch ms when the summary was generated or edited. */
+  updatedAt: number;
+  /** True when the user manually edited the title. */
+  manual?: boolean;
+}
+
 export interface AgentView {
   /** `herdr:<paneId>` or `botmux:<sessionId>`. */
   key: string;
@@ -415,6 +445,8 @@ export interface AgentView {
   branch?: string;
   workspace?: string;
   tab?: string;
+  tabId?: string;
+  tabSinglePane?: boolean;
   paneId?: string;
   focused?: boolean;
   card?: string;
@@ -425,6 +457,8 @@ export interface AgentView {
   lastTurnAt?: number;
   /** Agent turns recorded today. */
   turnsToday?: number;
+  /** Cached plain-language summary generated on demand or edited by the user. */
+  summary?: AgentSummary;
 }
 
 export type BranchFlag =
@@ -646,6 +680,8 @@ export interface NotifierDeps {
   statePath: string;
   now?: () => number;
   webUrl?: () => string | undefined;
+  /** Optional plain-language summary generator for turn/blocked alert cards. */
+  summarize?: (input: { agent: AgentView; status: 'done' | 'blocked'; excerpt: string }) => Promise<string | undefined>;
 }
 
 // ─── Board Markdown (AI-readable snapshot) ──────────────────────────────────

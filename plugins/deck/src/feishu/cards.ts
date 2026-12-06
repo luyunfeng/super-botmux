@@ -77,18 +77,35 @@ function statusPhrase(a: AgentView, now: number): string {
   return base;
 }
 
-/** `claude · 工作区/标签`. */
+/** `人话标题 · 工作区/标签` or `claude · 工作区/标签`. */
 export function agentLabel(a: AgentView): string {
   const where = [a.workspace, a.tab].filter(Boolean).join('/');
-  return [a.name ?? a.cli, where].filter(Boolean).join(' · ');
+  const primary = a.summary?.title || a.name || a.cli;
+  return [primary, where].filter(Boolean).join(' · ');
+}
+
+function agentAdoptCommand(a: AgentView): string | undefined {
+  if (a.source !== 'herdr' || !a.adoptHint?.bots.length) return undefined;
+  const bot = a.adoptHint.bots[0].replace(/`/g, '');
+  return `@${bot} ${a.adoptHint.command}`;
 }
 
 function agentBlock(a: AgentView, now: number): El {
   const where = [a.workspace, a.tab].filter(Boolean).join('/');
-  const head = [`**${esc(a.name ?? a.cli)}**`, where ? esc(where) : '', statusPhrase(a, now)].filter(Boolean).join(' · ');
+  const displayName = a.summary?.title || a.name || a.cli;
+  const codeTag = a.summary?.title && a.name && a.summary.title !== a.name ? ` (${esc(a.name)})` : '';
+  const turns = a.turnsToday ? ` · 今日 ${a.turnsToday} 轮` : '';
+  const head = [`**${esc(displayName)}**${codeTag}`, where ? esc(where) : '', statusPhrase(a, now) + turns].filter(Boolean).join(' · ');
   const linked = a.card ? `卡片 ${a.card}` : '未关联卡片';
-  const title = a.title ? `${esc(truncate(oneLine(a.title), 80))} · ` : '';
-  return md(`${head}\n${title}${linked}`);
+  const brief = a.summary?.brief
+    ? `${esc(truncate(oneLine(a.summary.brief), 100))}\n`
+    : (a.title ? `${esc(truncate(oneLine(a.title), 80))} · ` : '');
+  const needLine = a.summary?.nextInput && !/不用管|无需/.test(a.summary.nextInput)
+    ? `\n👉 **待你输入**：${esc(truncate(oneLine(a.summary.nextInput), 80))}`
+    : '';
+  const adopt = agentAdoptCommand(a);
+  const adoptLine = adopt ? `\n飞书接管：\`${adopt}\`` : '';
+  return md(`${head}\n${brief}${linked}${needLine}${adoptLine}`);
 }
 
 // ─── board ──────────────────────────────────────────────────────────────────
@@ -141,7 +158,12 @@ export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<s
 export function sortAgents(agents: AgentView[]): AgentView[] {
   return agents
     .map((a, i) => ({ a, i }))
-    .sort((x, y) => STATUS_ORDER[x.a.status] - STATUS_ORDER[y.a.status] || x.i - y.i)
+    .sort((x, y) =>
+      (STATUS_ORDER[x.a.status] - STATUS_ORDER[y.a.status])
+      || ((y.a.turnsToday ?? 0) - (x.a.turnsToday ?? 0))
+      || ((y.a.lastTurnAt ?? 0) - (x.a.lastTurnAt ?? 0))
+      || (x.i - y.i),
+    )
     .map(x => x.a);
 }
 
@@ -212,15 +234,21 @@ export function agentScreenCard(agent: AgentView, screen: string, now: number): 
 export function agentAlertCard(
   agent: AgentView,
   excerpt: string | undefined,
-  opts: { now: number; headline: string; webUrl?: string },
+  opts: { now: number; headline: string; webUrl?: string; summary?: string; template?: Template },
 ): Record<string, unknown> {
-  const els: El[] = [agentBlock(agent, opts.now)];
-  if (excerpt) els.push(md('```text\n' + screenExcerpt(excerpt).split('\n').slice(-12).join('\n') + '\n```'));
+  const els: El[] = [];
+  const summary = opts.summary?.trim();
+  if (summary) els.push(md(summary));
+  els.push(agentBlock(agent, opts.now));
+  const showRaw = Boolean(excerpt) && (!summary || agent.status === 'blocked');
+  if (showRaw && excerpt) {
+    els.push(md('```text\n' + screenExcerpt(excerpt).split('\n').slice(-12).join('\n') + '\n```'));
+  }
   els.push(replyForm(agent.key));
   const btns = [button('看屏幕', { action: 'deck.peek', agent: agent.key }, 'primary')];
   if (opts.webUrl) btns.push(urlButton('打开网页版', opts.webUrl));
   els.push(row(btns));
-  return card(opts.headline, statusTemplate(agent.status), els);
+  return card(opts.headline, opts.template ?? statusTemplate(agent.status), els);
 }
 
 // ─── adopt ──────────────────────────────────────────────────────────────────

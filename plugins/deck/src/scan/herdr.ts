@@ -116,7 +116,8 @@ export function createHerdrClient(exec: Exec, opts: { bin?: string; timeoutMs?: 
       const out: HerdrTabRaw[] = [];
       for (const t of list(result.tabs)) {
         const id = str(t.tab_id);
-        if (id) out.push({ id, workspaceId: str(t.workspace_id) ?? workspaceId ?? '', label: str(t.label) ?? id });
+        const paneCount = typeof t.pane_count === 'number' && Number.isFinite(t.pane_count) ? t.pane_count : undefined;
+        if (id) out.push({ id, workspaceId: str(t.workspace_id) ?? workspaceId ?? '', label: str(t.label) ?? id, ...(paneCount !== undefined ? { paneCount } : {}) });
       }
       return out;
     },
@@ -142,6 +143,15 @@ export function createHerdrClient(exec: Exec, opts: { bin?: string; timeoutMs?: 
     },
     async focus(target) {
       await run('agent focus', ['agent', 'focus', target]);
+    },
+    async renameAgent(target, name) {
+      await run('agent rename', ['agent', 'rename', target, name]);
+    },
+    async renamePane(paneId, label) {
+      await run('pane rename', ['pane', 'rename', paneId, label]);
+    },
+    async renameTab(tabId, label) {
+      await run('tab rename', ['tab', 'rename', tabId, label]);
     },
     async createTab({ workspaceId, cwd, label }) {
       const args = ['tab', 'create', ...(workspaceId ? ['--workspace', workspaceId] : []), '--cwd', cwd];

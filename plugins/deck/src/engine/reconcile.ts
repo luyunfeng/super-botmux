@@ -1,13 +1,14 @@
 // The scan engine: one tick reads Herdr, botmux and git, journals what changed,
 // and builds the snapshot the web page and Feishu cards render.
 import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { writeFileAtomic } from '../core/paths.js';
+import { loadAgentSummaries } from '../core/agent-summaries.js';
 import { inferTags, oneLine, truncate } from '../core/text.js';
 import { dayKey, localMinutes, startOfDay } from '../core/time.js';
-import { readBotWorkingDirs, readBotmuxSessions, readBotsByCli } from '../scan/botmux.js';
+import { rankAdoptBots, readBotAdoptInfos, readBotWorkingDirs, readBotmuxSessions, type BotAdoptInfo } from '../scan/botmux.js';
 import { cleanScreen } from '../scan/herdr.js';
-import { currentBranch, isAncestor, listCommits, repoToplevel, scanRepo } from '../scan/git.js';
+import { currentBranch, discoverGitRepos, isAncestor, listCommits, repoToplevel, resolveMainRepo, scanRepo, type DiscoverReposResult } from '../scan/git.js';
 import { branchView, cardForAgent, cardForCommit, detachedViews } from './link.js';
 import { pickQuip } from './quip.js';
 import {
@@ -35,7 +36,7 @@ const BRANCH_TTL = 30_000;
 const BOTS_TTL = 60_000;
 const BOTMUX_EVERY = 3;
 const GIT_EVERY = 6;
-const MAX_REPOS = 25;
+const MAX_REPOS = 50;
 const MAX_SCREEN_READS = 5;
 const EXIT_AFTER_MISSES = 3;
 const COMMIT_MAX_AGE = 7 * 86_400_000;
@@ -146,10 +147,11 @@ export function createEngine(deps: EngineDeps): Engine {
     (repo ? scans.get(repo)?.defaultBranch : undefined) ?? (branch === 'main' || branch === 'master' ? branch : undefined);
   const toplevels = new Map<string, Timed<string | undefined>>();
   const branches = new Map<string, Timed<string | undefined>>();
+  const dirExpansions = new Map<string, Timed<DiscoverReposResult | undefined>>();
   const seqs = new Map<string, number>();
   /** Agent statuses as persisted before this tick; the auto-move rule needs the transition, not the level. */
   let prevStatus = new Map<string, string>();
-  let botsCache: Timed<{ byCli: Record<string, string[]>; dirs: string[] }> | undefined;
+  let botsCache: Timed<{ infos: BotAdoptInfo[]; dirs: string[] }> | undefined;
 
   async function cached<T>(
     map: Map<string, Timed<T | undefined>>,
@@ -166,19 +168,20 @@ export function createEngine(deps: EngineDeps): Engine {
 
   const topOf = (dir: string) => cached(toplevels, dir, TOPLEVEL_TTL, () => repoToplevel(exec, dir));
   const branchOf = (dir: string) => cached(branches, dir, BRANCH_TTL, () => currentBranch(exec, dir));
+  const expandDir = (dir: string) => cached(dirExpansions, dir, TOPLEVEL_TTL, () => discoverGitRepos(exec, dir));
 
   async function locate(dir: string | undefined): Promise<{ repo?: string; branch?: string }> {
     if (!dir) return {};
-    const repo = await topOf(dir);
-    if (!repo) return {};
-    return { repo, branch: await branchOf(dir) };
+    const top = await topOf(dir);
+    if (!top) return {};
+    return { repo: resolveMainRepo(top), branch: await branchOf(dir) };
   }
 
   function bots() {
-    if (!deps.botsJsonPath) return { byCli: {}, dirs: [] };
+    if (!deps.botsJsonPath) return { infos: [] as BotAdoptInfo[], dirs: [] as string[] };
     if (!botsCache || now() - botsCache.at > BOTS_TTL) {
       botsCache = {
-        value: { byCli: readBotsByCli(deps.botsJsonPath), dirs: readBotWorkingDirs(deps.botsJsonPath) },
+        value: { infos: readBotAdoptInfos(deps.botsJsonPath), dirs: readBotWorkingDirs(deps.botsJsonPath) },
         at: now(),
       };
     }
@@ -203,20 +206,21 @@ export function createEngine(deps: EngineDeps): Engine {
   async function herdrView(
     a: HerdrAgentRaw,
     ws: Map<string, string>,
-    tabs: Map<string, string>,
+    tabs: Map<string, { label: string; paneCount?: number }>,
     cards: Card[],
-    byCli: Record<string, string[]>,
+    botInfos: BotAdoptInfo[],
   ): Promise<AgentView> {
     const key = `herdr:${a.paneId}`;
     const { repo, branch } = await locate(a.cwd);
     const workspace = ws.get(a.workspaceId);
-    const tab = tabs.get(a.tabId);
+    const tabInfo = tabs.get(a.tabId);
+    const tab = tabInfo?.label;
     const label = agentLabel(a.kind, workspace, tab, repo);
     const st = touchStatus(key, a.status, label, state.herdrBaselined, repo, branch);
     if (a.stateSeq !== undefined) seqs.set(key, a.stateSeq);
     else seqs.delete(key);
     const botCli = HERDR_KIND_TO_BOTMUX_CLI[a.kind] ?? a.kind;
-    const botNames = byCli[botCli];
+    const botNames = rankAdoptBots(botInfos, botCli, { cwd: a.cwd, repo, workspace });
     return {
       key,
       source: 'herdr',
@@ -230,6 +234,8 @@ export function createEngine(deps: EngineDeps): Engine {
       branch,
       workspace,
       tab,
+      ...(a.tabId ? { tabId: a.tabId } : {}),
+      ...(tabInfo?.paneCount !== undefined ? { tabSinglePane: tabInfo.paneCount === 1 } : {}),
       paneId: a.paneId,
       focused: a.focused,
       card: cardForAgent(cards, key, repo, branch, defaultBranchOf(repo, branch))?.id,
@@ -489,7 +495,13 @@ export function createEngine(deps: EngineDeps): Engine {
       if (rec) rec.lastTurnAt = t;
     };
 
-    const { byCli, dirs: botDirs } = bots();
+    const { infos: botInfos, dirs: botDirs } = bots();
+
+    if (opts.git === true) {
+      dirExpansions.clear();
+      toplevels.clear();
+      branches.clear();
+    }
 
     // herdr
     let herdrOk = false;
@@ -501,9 +513,9 @@ export function createEngine(deps: EngineDeps): Engine {
           Promise.all([...new Set(agents.map(a => a.workspaceId))].map(id => herdr.listTabs(id).catch(() => []))),
         ]);
         const ws = new Map(workspaces.map(w => [w.id, w.label]));
-        const tabMap = new Map(tabs.flat().map(x => [x.id, x.label]));
+        const tabMap = new Map(tabs.flat().map(x => [x.id, { label: x.label, paneCount: x.paneCount }]));
         herdrViews = [];
-        for (const a of agents) herdrViews.push(await herdrView(a, ws, tabMap, cards, byCli));
+        for (const a of agents) herdrViews.push(await herdrView(a, ws, tabMap, cards, botInfos));
         herdrOk = true;
         health.herdr = 'ok';
       } catch (err) {
@@ -539,18 +551,25 @@ export function createEngine(deps: EngineDeps): Engine {
     if (herdrOk) await herdrEvents(herdrViews, pending, budget, bumpTurn);
 
     const agentViews = [...herdrViews, ...botmuxViews];
+    const summaries = loadAgentSummaries(dirname(dirname(deps.statePath)));
     for (const v of agentViews) {
       v.lastTurnAt = state.agents[v.key]?.lastTurnAt;
       v.turnsToday = state.turns.counts[v.key] ?? 0;
+      if (summaries[v.key]) v.summary = summaries[v.key];
     }
 
     // repos + git
     const doGit = opts.git === true || tickNo === 0 || tickNo % GIT_EVERY === 0;
-    const repoPaths = await repoSet(config, cards, agentViews, botDirs);
     if (doGit) {
+      const { repos: repoPaths, errors: dirErrors } = await repoSet(config, cards, agentViews, botDirs);
       const fresh = new Map<string, RepoScan>();
       const results = await Promise.all(repoPaths.map(p => scanRepo(exec, p, { now: t, dirtyCheck: true })));
       for (const s of results) if (!fresh.has(s.path)) fresh.set(s.path, s);
+      for (const e of dirErrors) {
+        if (!fresh.has(e.path)) {
+          fresh.set(e.path, { path: e.path, name: basename(e.path) || e.path, defaultBranch: '', branches: [], worktrees: [], error: e.error });
+        }
+      }
       scans = fresh;
       for (const s of fresh.values()) if (!s.error) await gitEvents(s, cards, pending);
     }
@@ -607,17 +626,38 @@ export function createEngine(deps: EngineDeps): Engine {
     cards: Card[],
     agents: AgentView[],
     botDirs: string[],
-  ): Promise<string[]> {
-    const ordered = [...config.repos, ...cards.map(c => c.repo).filter((r): r is string => !!r)];
+  ): Promise<{ repos: string[]; errors: Array<{ path: string; error: string }> }> {
+    const ordered: string[] = [];
+    const errors: Array<{ path: string; error: string }> = [];
+    const ignoredNorm = config.ignoreRepos.map(p => p.replace(/\/+$/, '') || '/');
+    const isIgnored = (p: string): boolean => {
+      const n = p.replace(/\/+$/, '') || '/';
+      return ignoredNorm.some(ig => n === ig || n.startsWith(ig + '/'));
+    };
+
+    for (const entry of config.repos) {
+      if (isIgnored(entry)) continue;
+      const expanded = (await expandDir(entry)) ?? { repos: [] };
+      if (expanded.repos.length > 0) {
+        ordered.push(...expanded.repos);
+      } else if (expanded.error) {
+        errors.push({ path: entry, error: expanded.error });
+      }
+    }
+    for (const c of cards) {
+      if (c.repo) ordered.push(resolveMainRepo(c.repo));
+    }
     if (config.autoDiscoverRepos) {
       const dirs = [...agents.map(a => a.cwd), ...botDirs].filter((d): d is string => !!d);
       for (const d of new Set(dirs)) {
         const top = await topOf(d);
-        if (top) ordered.push(top);
+        if (top) ordered.push(resolveMainRepo(top));
       }
     }
-    const ignored = new Set(config.ignoreRepos);
-    return [...new Set(ordered)].filter(r => !ignored.has(r)).slice(0, MAX_REPOS);
+    return {
+      repos: [...new Set(ordered)].filter(r => !isIgnored(r)).slice(0, MAX_REPOS),
+      errors,
+    };
   }
 
   function buildSnapshot(c: {
@@ -633,12 +673,13 @@ export function createEngine(deps: EngineDeps): Engine {
     const { t, tz, day, cards, agentViews, scanList, config } = c;
     const branchViews = scanList.flatMap(scan => {
       if (scan.error) return [];
+      const repoPaths = new Set([scan.path, ...scan.worktrees.map(w => w.path)]);
       const views = scan.branches.map(b =>
         branchView(b, scan, {
           staleDays: config.staleDays,
           now: t,
           cards,
-          agentsOnBranch: agentViews.filter(a => a.repo === scan.path && a.branch === b.name).map(a => a.key),
+          agentsOnBranch: agentViews.filter(a => !!a.repo && repoPaths.has(a.repo) && a.branch === b.name).map(a => a.key),
         }),
       );
       return [...views, ...detachedViews(scan)];

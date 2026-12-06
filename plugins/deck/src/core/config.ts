@@ -1,7 +1,7 @@
 // ~/deck/config.json: defaults, tolerant loading, validated dotted-key edits.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DeckConfig } from '../types.js';
+import { ASSISTANT_CLIS, type DeckConfig } from '../types.js';
 import { writeFileAtomic } from './paths.js';
 
 export const DEFAULT_CONFIG: DeckConfig = {
@@ -11,6 +11,10 @@ export const DEFAULT_CONFIG: DeckConfig = {
   staleDays: 5,
   timezone: 'Asia/Shanghai',
   tone: 'snark',
+  assistant: {
+    cli: 'agy',
+    model: 'gemini-4-hydrogen-low',
+  },
   notify: {
     enabled: false,
     onBlocked: true,
@@ -79,6 +83,9 @@ function validate(key: string, value: unknown): void {
   if (key === 'staleDays' && !(typeof value === 'number' && value > 0)) {
     throw new Error('staleDays 必须大于 0。');
   }
+  if (key === 'assistant.cli' && !(typeof value === 'string' && (ASSISTANT_CLIS as readonly string[]).includes(value))) {
+    throw new Error(`assistant.cli 只能是 ${ASSISTANT_CLIS.join('、')}。`);
+  }
 }
 
 /** Returns a new config with `dottedKey` set. Throws a Chinese error on bad key or value. */
@@ -98,7 +105,7 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
   const last = path[path.length - 1];
   const parent = path.length === 1 ? DEFAULT_CONFIG : defNode;
   const known = isObject(parent) && last in parent;
-  const optional = ['notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'web.publicUrl'].includes(dottedKey);
+  const optional = ['assistant.model', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'web.publicUrl'].includes(dottedKey);
   if (!known && !optional) throw new Error(`没有这个配置项：${dottedKey}`);
   const sample = isObject(parent) ? parent[last] : undefined;
   const value = typeof sample === 'string' || (optional && !/^([[{"]|null$)/.test(raw.trim())) ? raw : parseRaw(raw);

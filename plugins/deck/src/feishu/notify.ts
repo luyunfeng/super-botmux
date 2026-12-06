@@ -54,6 +54,13 @@ function idempotencyKey(dedupe: string): string {
   return createHash('sha256').update(dedupe).digest('hex').slice(0, 50);
 }
 
+/** Detect fake-done screen snapshots while a background shell task is still running. */
+export function isBackgroundTaskRunning(snippet: string | undefined): boolean {
+  if (!snippet) return false;
+  const tail = snippet.split('\n').slice(-8).join('\n').toLowerCase();
+  return tail.includes('task(s)') && tail.includes('running');
+}
+
 export function createNotifier(deps: NotifierOptions): Notifier {
   const now = () => (deps.now ?? Date.now)();
   let state: NotifyState | undefined;
@@ -153,7 +160,12 @@ export function createNotifier(deps: NotifierOptions): Notifier {
           if (st.sent[key]) continue;
           const to = await target();
           if (!to) return;
-          const card = agentAlertCard(a, blockedExcerpt(a.key, result), { now: t, headline: `${agentLabel(a)} 卡住了`, webUrl });
+          const excerpt = blockedExcerpt(a.key, result);
+          let summary: string | undefined;
+          if (deps.summarize && excerpt?.trim()) {
+            try { summary = await deps.summarize({ agent: a, status: 'blocked', excerpt }); } catch { summary = undefined; }
+          }
+          const card = agentAlertCard(a, excerpt, { now: t, headline: `${agentLabel(a)} 卡住了`, webUrl, summary, template: 'red' });
           if (await send(profile, to, card, key)) record(key);
         }
       }
@@ -162,12 +174,17 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     if (!quiet && n.onTurnDone) {
       const turns = result.newEvents.filter(e => e.kind === 'agent.turn').slice(0, MAX_TURN_CARDS);
       for (const e of turns) {
+        if (isBackgroundTaskRunning(e.detail)) continue;
         const key = `turn:${e.id}`;
         if (st.sent[key]) continue;
         const to = await target();
         if (!to) return;
         const a = turnAgent(e, result);
-        const card = agentAlertCard(a, e.detail, { now: t, headline: `${agentLabel(a)} 干完一轮`, webUrl });
+        let summary: string | undefined;
+        if (deps.summarize && e.detail?.trim()) {
+          try { summary = await deps.summarize({ agent: a, status: 'done', excerpt: e.detail }); } catch { summary = undefined; }
+        }
+        const card = agentAlertCard(a, e.detail, { now: t, headline: `✅ ${agentLabel(a)} 已完成`, webUrl, summary, template: 'green' });
         if (await send(profile, to, card, key)) record(key);
       }
     }

@@ -20,7 +20,7 @@ export function createExec(defaults: { env?: NodeJS.ProcessEnv; timeoutMs?: numb
       try {
         child = spawn(cmd, args, {
           cwd: opts.cwd,
-          env: opts.env ?? defaults.env ?? process.env,
+          env: opts.env ? { ...(defaults.env ?? process.env), ...opts.env } : (defaults.env ?? process.env),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {

@@ -592,3 +592,54 @@ describe('engine honest status age', () => {
     expect(r.snapshot.attention.find(a => a.kind === 'agent-blocked')?.since).toBeUndefined();
   });
 });
+
+describe('engine custom watch directories and worktree agents', () => {
+  it('expands a parent directory in config.repos, deduplicates worktree agents, and picks up newly added repos on forced rescan', async () => {
+    const ws = join(root, 'my-ws');
+    const repoB = join(ws, 'svc-b');
+    mkdirSync(repoB, { recursive: true });
+    git(repoB, 'init');
+    writeFileSync(join(repoB, 'b.txt'), 'b');
+    git(repoB, 'add', '.');
+    git(repoB, 'commit', '-m', 'init b');
+
+    const wtDir = join(ws, 'proj-wt');
+    git(repo, 'worktree', 'add', wtDir, '-b', 'feat/wt-agent');
+
+    const clock = () => now;
+    const fs = fakeStore(clock);
+    const h = fakeHerdr();
+    h.state.agents = [agent('working', { cwd: wtDir })];
+    const cfg = config({ repos: [ws, join(root, 'missing-dir')], autoDiscoverRepos: false });
+    const engine = createEngine({
+      store: fs.store,
+      config: () => cfg,
+      exec: realExec,
+      herdr: h.client,
+      statePath: join(root, 'state-ws.json'),
+      now: clock,
+    });
+
+    const first = await engine.tick({ git: true });
+    const okRepos = first.snapshot.repos.filter(r => !r.error).map(r => r.path).sort();
+    expect(okRepos).toEqual([repo, repoB].sort());
+    expect(first.snapshot.repos.find(r => r.path === join(root, 'missing-dir'))?.error).toBeTruthy();
+
+    // Agent running inside the linked worktree is matched to the main repo's branch
+    const wtBranch = first.snapshot.branches.find(b => b.repo === repo && b.name === 'feat/wt-agent');
+    expect(wtBranch?.agents).toEqual(['herdr:w1:p1']);
+    expect(first.snapshot.agents[0].repo).toBe(repo);
+    expect(first.snapshot.agents[0].branch).toBe('feat/wt-agent');
+
+    // Creating a new repo inside the watched parent dir is discovered immediately on forced rescan
+    const repoC = join(ws, 'svc-c');
+    mkdirSync(repoC, { recursive: true });
+    git(repoC, 'init');
+    writeFileSync(join(repoC, 'c.txt'), 'c');
+    git(repoC, 'add', '.');
+    git(repoC, 'commit', '-m', 'init c');
+
+    const rescanned = await engine.tick({ git: true });
+    expect(rescanned.snapshot.repos.filter(r => !r.error).map(r => r.path).sort()).toEqual([repo, repoB, repoC].sort());
+  });
+});

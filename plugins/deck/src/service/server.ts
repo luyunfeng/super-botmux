@@ -3,16 +3,20 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
-  AgentView, BoardInput, Card, CardPatch, DeckConfig, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
+  AgentSummary, AgentView, AssistantCli, BoardInput, Card, CardPatch, DeckConfig, DeckEvent, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
   FeishuHandlers, HerdrClient, NewCard, Notifier, Recap, RecapInput, RecapRange, RecapRangeName, Store, TickResult,
 } from '../types.js';
-import { CARD_KINDS, CARD_STATUSES } from '../types.js';
+import { ASSISTANT_CLIS, CARD_KINDS, CARD_STATUSES } from '../types.js';
 import { normalizeCardId } from '../core/ids.js';
 import { oneLine, truncate } from '../core/text.js';
 import { webTokenPath, writeFileAtomic } from '../core/paths.js';
+import { loadAgentSummaries, upsertAgentSummary } from '../core/agent-summaries.js';
+import { buildBotRoster, saveBotRole, type BotRoleTier } from '../core/bot-roster.js';
+import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
 import { dispatchCard } from './dispatch.js';
 
 const VERSION = '0.1.0';
@@ -28,6 +32,7 @@ export interface DeckServerOptions {
   host: string;
   deckHome: string;
   pluginHome: string;
+  botsJsonPath?: string;
   callbackToken?: string;
   store: Store;
   engine: Engine;
@@ -43,6 +48,9 @@ export interface DeckServerOptions {
   };
   writeBoard?: (input: BoardInput) => void;
   dispatch?: typeof dispatchCard;
+  summarizeAgent?: (input: { agent: AgentView; screen?: string; events: DeckEvent[] }) => Promise<AgentSummary | undefined>;
+  fetchPersonal?: () => Promise<PersonalFeishuSnapshot>;
+  digestPersonal?: (snap: PersonalFeishuSnapshot) => Promise<string | undefined>;
   now?: () => number;
   tickMs?: number;
   disableLoop?: boolean;
@@ -203,8 +211,17 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
   const next = structuredClone(cfg);
   const bad = (m: string): never => { throw new HttpError(400, 'bad_config', m); };
   const absPaths = (v: unknown, name: string): string[] => {
-    if (!isStrArr(v) || v.length > 200 || v.some(p => !p.startsWith('/'))) bad(`${name} 必须是绝对路径数组`);
-    return v as string[];
+    if (!isStrArr(v) || v.length > 200) bad(`${name} 必须是绝对路径数组`);
+    const out: string[] = [];
+    for (const raw of v as string[]) {
+      const trimmed = raw.trim();
+      const expanded = trimmed === '~' ? homedir() : trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : trimmed;
+      if (!expanded.startsWith('/')) bad(`${name} 必须是绝对路径数组`);
+      const cleaned = expanded.replace(/\/+$/, '') || '/';
+      if (cleaned === '/') bad(`${name} 不能直接填写根目录 /`);
+      if (!out.includes(cleaned)) out.push(cleaned);
+    }
+    return out;
   };
   for (const [key, value] of Object.entries(body)) {
     if (key === 'tone') {
@@ -217,6 +234,25 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
       next.repos = absPaths(value, 'repos');
     } else if (key === 'ignoreRepos') {
       next.ignoreRepos = absPaths(value, 'ignoreRepos');
+    } else if (key === 'assistant') {
+      if (!isObj(value)) bad('assistant 必须是对象');
+      const cur = next.assistant ?? { cli: 'agy' as AssistantCli };
+      const updated = { ...cur };
+      for (const [ak, av] of Object.entries(value as Record<string, unknown>)) {
+        if (ak === 'cli') {
+          if (!isStr(av) || !(ASSISTANT_CLIS as readonly string[]).includes(av)) {
+            bad(`assistant.cli 只能是 ${ASSISTANT_CLIS.join('、')}`);
+          }
+          updated.cli = av as AssistantCli;
+        } else if (ak === 'model') {
+          if (av === null || av === '') delete updated.model;
+          else if (isStr(av) && av.trim().length <= 80 && !/[\s\r\n\0]/.test(av.trim())) updated.model = av.trim();
+          else bad('assistant.model 格式不对（不能包含空白，长度不超过 80）');
+        } else {
+          bad(`不允许修改 assistant.${ak}`);
+        }
+      }
+      next.assistant = updated;
     } else if (key === 'notify') {
       if (!isObj(value)) bad('notify 必须是对象');
       for (const [nk, nv] of Object.entries(value as Record<string, unknown>)) {
@@ -262,6 +298,33 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   const sseClients = new Set<ServerResponse>();
   const timers = new Set<NodeJS.Timeout>();
   let closed = false;
+
+  // ── Personal Feishu cache (5 min TTL, non-blocking background refresh) ────
+  const PERSONAL_TTL_MS = 5 * 60_000;
+  let personalCache: PersonalFeishuSnapshot | undefined;
+  let personalInflight: Promise<PersonalFeishuSnapshot | undefined> | undefined;
+
+  const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
+    if (!opts.fetchPersonal) return Promise.resolve(undefined);
+    const fresh = personalCache && now() - personalCache.at < PERSONAL_TTL_MS;
+    if (!force && fresh) return Promise.resolve(personalCache);
+    if (!personalInflight) {
+      const prevDigest = personalCache?.digest;
+      personalInflight = opts.fetchPersonal()
+        .then(snap => {
+          if (prevDigest && !snap.digest) snap.digest = prevDigest;
+          personalCache = snap;
+          return snap;
+        })
+        .catch(err => {
+          console.error('[deck] personal feishu scan failed:', (err as Error).message);
+          return personalCache;
+        })
+        .finally(() => { personalInflight = undefined; });
+    }
+    if (!force && personalCache) return Promise.resolve(personalCache);
+    return personalInflight;
+  };
 
   // ── Engine ticks: serialized, shared by the loop and /api/refresh ─────────
   let inflight: Promise<TickResult> | undefined;
@@ -375,11 +438,180 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     return card;
   };
 
+  async function syncHerdrTitle(agent: AgentView, title: string): Promise<boolean> {
+    if (agent.source !== 'herdr' || !agent.paneId || !opts.herdr) return false;
+    const clean = oneLine(title).trim();
+    if (!clean) return false;
+    let renamed = false;
+    if (opts.herdr.renamePane) {
+      try {
+        await opts.herdr.renamePane(agent.paneId, clean);
+        renamed = true;
+      } catch (err) {
+        console.error('[deck] herdr pane rename failed:', (err as Error).message);
+      }
+    }
+    if (agent.tabId && agent.tabSinglePane !== false && opts.herdr.renameTab) {
+      try {
+        await opts.herdr.renameTab(agent.tabId, clean);
+        renamed = true;
+      } catch (err) {
+        console.error('[deck] herdr tab rename failed:', (err as Error).message);
+      }
+    }
+    if (!renamed && opts.herdr.renameAgent && /^[a-z][a-z0-9_-]{0,31}$/.test(clean)) {
+      try {
+        await opts.herdr.renameAgent(agent.paneId, clean);
+        renamed = true;
+      } catch (err) {
+        console.error('[deck] herdr agent rename failed:', (err as Error).message);
+      }
+    }
+    return renamed;
+  }
+
+  async function computeAndSaveAgentSummary(agent: AgentView): Promise<{ summary: AgentSummary; herdrRenamed: boolean }> {
+    let screen: string | undefined;
+    if (agent.source === 'herdr' && agent.paneId && opts.herdr) {
+      try { screen = await opts.herdr.readScreen(agent.paneId, 180); } catch { /* fallback to events */ }
+    }
+    const events = opts.store.queryEvents({ agent: agent.key, limit: 20 });
+    let generated: AgentSummary | undefined;
+    if (opts.summarizeAgent) {
+      try { generated = await opts.summarizeAgent({ agent, screen, events }); } catch { generated = undefined; }
+    }
+    if (!generated) {
+      const recent = events.map(e => oneLine(e.text)).filter(Boolean).slice(0, 4);
+      const fallbackTitle = truncate(oneLine(agent.title || agent.name || agent.cli), 10);
+      const fallbackBrief = recent[0]
+        ? truncate(recent[0], 100)
+        : (agent.title && agent.title !== agent.name ? truncate(oneLine(agent.title), 100) : '暂无近期输出，点「看屏幕」查看现场');
+      generated = {
+        title: fallbackTitle,
+        brief: fallbackBrief,
+        history: recent,
+        nextInput: agent.status === 'blocked' ? '等待你确认或回复' : '目前不用管',
+        updatedAt: now(),
+      };
+    }
+    const saved = upsertAgentSummary(opts.deckHome, agent.key, generated, now());
+    const herdrRenamed = await syncHerdrTitle(agent, saved.title);
+    return { summary: saved, herdrRenamed };
+  }
+
   // ── Routes ────────────────────────────────────────────────────────────────
   async function api(req: IncomingMessage, res: ServerResponse, method: string, path: string, url: URL): Promise<void> {
     const q = url.searchParams;
     const actor = { source: 'user' as const };
     let m: RegExpExecArray | null;
+
+    if (method === 'GET' && path === '/api/links') {
+      const botmuxDir = join(homedir(), '.botmux');
+      let dashPort = '7891';
+      let dashToken = '';
+      try {
+        const p = readFileSync(join(botmuxDir, '.dashboard-port'), 'utf8').trim();
+        if (/^\d{2,5}$/.test(p)) dashPort = p;
+      } catch { /* default 7891 */ }
+      try {
+        dashToken = readFileSync(join(botmuxDir, '.dashboard-token'), 'utf8').trim();
+      } catch { /* no token file */ }
+      const reqHost = String(req.headers.host ?? '').trim();
+      let host = reqHost ? reqHost.replace(/:\d+$/, '') : '';
+      if (!host) {
+        const pub = opts.loadConfig().web.publicUrl;
+        try { if (pub) host = new URL(pub).hostname; } catch { /* ignore */ }
+      }
+      if (!host || host === '0.0.0.0') host = '127.0.0.1';
+      const base = `http://${host}:${dashPort}`;
+      const qTok = dashToken ? `?t=${encodeURIComponent(dashToken)}` : '';
+      return sendJson(res, 200, {
+        ok: true,
+        workbench: `${base}/workbench${qTok}`,
+        dashboard: `${base}/${qTok}`,
+        bots: `${base}/${qTok}#/bots`,
+        roles: `${base}/${qTok}#/roles`,
+        schedules: `${base}/${qTok}#/schedules`,
+        sessions: `${base}/${qTok}#/sessions`,
+      });
+    }
+
+    if (method === 'GET' && path === '/api/bots') {
+      const snap = await snapshot();
+      const activeBotNames = snap.agents
+        .filter(a => a.source === 'botmux' && a.botName)
+        .map(a => a.botName!);
+      const roster = buildBotRoster({
+        botsJsonPath: opts.botsJsonPath ?? join(homedir(), '.botmux', 'bots.json'),
+        deckHome: opts.deckHome,
+        feishuChannelProfile: opts.loadConfig().notify.larkProfile,
+        activeBotNames,
+        now: now(),
+      });
+      return sendJson(res, 200, { ok: true, ...roster });
+    }
+
+    if (method === 'PATCH' && (m = /^\/api\/bots\/([^/]+)\/role$/.exec(path))) {
+      const id = decodeURIComponent(m[1]).trim();
+      if (!id) throw new HttpError(400, 'bad_bot_id', '机器人标识不能为空');
+      const body = await readJson(req);
+      const validTiers = new Set(['hub', 'project', 'free', 'ops', 'legacy']);
+      if (body.tier !== undefined && (!isStr(body.tier) || !validTiers.has(body.tier))) {
+        throw new HttpError(400, 'bad_tier', '层级只能是 hub、project、free、ops 或 legacy');
+      }
+      const saved = saveBotRole(
+        opts.deckHome,
+        id,
+        {
+          ...(isStr(body.role) ? { role: body.role } : {}),
+          ...(isStr(body.tier) ? { tier: body.tier as BotRoleTier } : {}),
+          ...(isStr(body.summary) ? { summary: body.summary } : {}),
+          ...(isStr(body.dirNote) ? { dirNote: body.dirNote } : {}),
+        },
+        now(),
+      );
+      const snap = await snapshot();
+      const activeBotNames = snap.agents
+        .filter(a => a.source === 'botmux' && a.botName)
+        .map(a => a.botName!);
+      const roster = buildBotRoster({
+        botsJsonPath: opts.botsJsonPath ?? join(homedir(), '.botmux', 'bots.json'),
+        deckHome: opts.deckHome,
+        feishuChannelProfile: opts.loadConfig().notify.larkProfile,
+        activeBotNames,
+        now: now(),
+      });
+      return sendJson(res, 200, { ok: true, saved, ...roster });
+    }
+
+    if (method === 'GET' && path === '/api/personal') {
+      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null });
+      const force = q.get('refresh') === '1' || q.get('refresh') === 'true';
+      const personal = await loadPersonal(force);
+      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ?? null });
+    }
+
+    if (method === 'POST' && path === '/api/personal/digest') {
+      if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
+      const personal = await loadPersonal(false);
+      if (!personal) throw new HttpError(503, 'personal_empty', '暂未拉取到个人飞书消息');
+      let text: string | undefined;
+      if (opts.digestPersonal) {
+        try { text = await opts.digestPersonal(personal); } catch { text = undefined; }
+      }
+      if (!text) {
+        const parts = [
+          personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
+          personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
+          personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
+          personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
+        ].filter(Boolean);
+        text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
+      }
+      personal.digest = { text, updatedAt: now() };
+      personalCache = personal;
+      return sendJson(res, 200, { ok: true, digest: personal.digest, personal });
+    }
 
     if (method === 'GET' && path === '/api/snapshot') return sendJson(res, 200, await snapshot());
     if (method === 'POST' && path === '/api/refresh') return sendJson(res, 200, (await runTick({ git: true })).snapshot);
@@ -496,6 +728,66 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       return sendJson(res, 202, { ok: true, message: '已开始派活' });
     }
 
+    if (method === 'POST' && path === '/api/agents/summarize-all') {
+      const force = q.get('force') === '1' || q.get('force') === 'true';
+      const snap = await snapshot();
+      const existing = loadAgentSummaries(opts.deckHome);
+      const targets = snap.agents.filter(a => {
+        if (force) return true;
+        const cur = existing[a.key];
+        return !cur || (now() - cur.updatedAt > 10 * 60_000 && !cur.manual);
+      });
+      const updated: Record<string, AgentSummary> = {};
+      const CONCURRENCY = 3;
+      let cursor = 0;
+      const runOne = async (agent: AgentView): Promise<void> => {
+        const res = await computeAndSaveAgentSummary(agent);
+        if (res.summary) updated[agent.key] = res.summary;
+      };
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, async () => {
+        while (cursor < targets.length) {
+          const nextAgent = targets[cursor++];
+          try { await runOne(nextAgent); } catch { /* best effort per agent */ }
+        }
+      }));
+      const freshSnap = (await runTick({ git: false })).snapshot;
+      return sendJson(res, 200, { ok: true, count: Object.keys(updated).length, summaries: updated, snapshot: freshSnap });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/agents\/([^/]+)\/summarize$/.exec(path))) {
+      const key = decodeURIComponent(m[1]);
+      const snap = await snapshot();
+      const agent = snap.agents.find(a => a.key === key);
+      if (!agent) throw new HttpError(404, 'not_found', '找不到这个 Agent');
+      const { summary, herdrRenamed } = await computeAndSaveAgentSummary(agent);
+      const freshSnap = (await runTick({ git: false })).snapshot;
+      return sendJson(res, 200, { ok: true, summary, herdrRenamed, snapshot: freshSnap });
+    }
+
+    if (method === 'PATCH' && (m = /^\/api\/agents\/([^/]+)\/summary$/.exec(path))) {
+      const key = decodeURIComponent(m[1]);
+      const snap = await snapshot();
+      const agent = snap.agents.find(a => a.key === key);
+      if (!agent) throw new HttpError(404, 'not_found', '找不到这个 Agent');
+      const body = await readJson(req);
+      const prev = loadAgentSummaries(opts.deckHome)[key];
+      const title = isStr(body.title) ? body.title.trim().slice(0, 24) : (prev?.title ?? agent.name ?? agent.title).slice(0, 24);
+      if (!title) throw new HttpError(400, 'bad_title', '标题不能为空');
+      const brief = isStr(body.brief) ? body.brief.trim().slice(0, 180) : (prev?.brief ?? '');
+      const nextInput = isStr(body.nextInput) ? body.nextInput.trim().slice(0, 120) : prev?.nextInput;
+      const summary = upsertAgentSummary(opts.deckHome, key, {
+        title,
+        brief,
+        history: prev?.history ?? [],
+        ...(nextInput ? { nextInput } : {}),
+        updatedAt: now(),
+        manual: true,
+      }, now());
+      const herdrRenamed = body.syncHerdr !== false ? await syncHerdrTitle(agent, title) : false;
+      const freshSnap = (await runTick({ git: false })).snapshot;
+      return sendJson(res, 200, { ok: true, summary, herdrRenamed, snapshot: freshSnap });
+    }
+
     if ((m = /^\/api\/agents\/([^/]+)\/(screen|prompt|keys|focus)$/.exec(path))) {
       const key = decodeURIComponent(m[1]);
       const action = m[2];
@@ -512,7 +804,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       };
       try {
         if (action === 'screen') {
-          const lines = Math.min(200, Math.max(5, Number(q.get('lines')) || 60));
+          const lines = Math.min(300, Math.max(5, Number(q.get('lines')) || 120));
           return sendJson(res, 200, { text: await herdr.readScreen(pane, lines), status: agent.status, at: now() });
         }
         if (action === 'focus') {
@@ -686,6 +978,14 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       runTick().catch(err => console.error('[deck] tick failed:', (err as Error).message)).finally(next);
     };
     loop();
+    if (opts.fetchPersonal) {
+      const warmup = setTimeout(() => {
+        timers.delete(warmup);
+        if (!closed) void loadPersonal(false);
+      }, 1_500);
+      warmup.unref();
+      timers.add(warmup);
+    }
   }
   const ka = setInterval(() => { for (const c of sseClients) c.write(': keepalive\n\n'); }, 20_000);
   ka.unref();

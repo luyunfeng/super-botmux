@@ -123,6 +123,24 @@ describe('herdr client', () => {
     const { exec } = fakeExec(() => ({ stdout: json({}) }));
     await expect(createHerdrClient(exec).createTab({ cwd: '/r' })).rejects.toThrow('herdr tab create');
   });
+
+  it('renames pane and tab with Chinese labels and parses pane_count', async () => {
+    const { exec, calls } = fakeExec(args => {
+      if (args[0] === 'tab' && args[1] === 'list') {
+        return { stdout: json({ tabs: [{ tab_id: 'w1:t2', workspace_id: 'w1', label: '老名字', pane_count: 1 }] }) };
+      }
+      return {};
+    });
+    const client = createHerdrClient(exec);
+    const tabs = await client.listTabs('w1');
+    expect(tabs).toEqual([{ id: 'w1:t2', workspaceId: 'w1', label: '老名字', paneCount: 1 }]);
+    await client.renamePane!('w1:p9', '导出模块重构');
+    await client.renameTab!('w1:t2', '导出模块重构');
+    expect(calls.slice(1)).toEqual([
+      ['pane', 'rename', 'w1:p9', '导出模块重构'],
+      ['tab', 'rename', 'w1:t2', '导出模块重构'],
+    ]);
+  });
 });
 
 describe('cleanScreen', () => {

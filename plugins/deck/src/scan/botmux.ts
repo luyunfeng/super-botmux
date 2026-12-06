@@ -66,15 +66,65 @@ function readBots(botsJsonPath: string): Json[] {
   }
 }
 
+export interface BotAdoptInfo {
+  name: string;
+  cli: string;
+  workingDir?: string;
+}
+
 /** cliId → bot names. Reads only name/cliId; never exposes other fields. */
 export function readBotsByCli(botsJsonPath: string): Record<string, string[]> {
   const out: Record<string, string[]> = {};
+  for (const b of readBotAdoptInfos(botsJsonPath)) {
+    (out[b.cli] ??= []).push(b.name);
+  }
+  return out;
+}
+
+export function readBotAdoptInfos(botsJsonPath: string): BotAdoptInfo[] {
+  const out: BotAdoptInfo[] = [];
   for (const bot of readBots(botsJsonPath)) {
     const cli = str(bot.cliId);
     if (!cli) continue;
-    (out[cli] ??= []).push(str(bot.name) ?? str(bot.botName) ?? cli);
+    out.push({
+      name: str(bot.name) ?? str(bot.botName) ?? cli,
+      cli,
+      workingDir: str(bot.defaultWorkingDir) ?? str(bot.workingDir),
+    });
   }
   return out;
+}
+
+const OPS_HINT_RE = /(?:^|[\/\-_])(boss|ops|admin|infra|deploy|sre)(?:$|[\/\-_])/i;
+
+function normDir(p: string | undefined): string {
+  return (p ?? '').replace(/^\/data00(?=\/home\/)/, '').replace(/\/+$/, '');
+}
+
+/** Rank matching bots for `/adopt`: exact/child dir match first, then dev bots for dev repos and ops bots for ops repos. */
+export function rankAdoptBots(
+  bots: BotAdoptInfo[],
+  cli: string,
+  ctx: { cwd?: string; repo?: string; workspace?: string },
+): string[] {
+  const candidates = bots.filter(b => b.cli === cli);
+  if (candidates.length <= 1) return candidates.map(b => b.name);
+  const targetDirs = [normDir(ctx.cwd), normDir(ctx.repo)].filter(Boolean);
+  const targetIsOps = [ctx.cwd, ctx.repo, ctx.workspace].some(v => v && OPS_HINT_RE.test(v));
+  const scored = candidates.map((b, idx) => {
+    let score = 0;
+    const bDir = normDir(b.workingDir);
+    if (bDir) {
+      if (targetDirs.some(t => t === bDir || t.startsWith(`${bDir}/`) || bDir.startsWith(`${t}/`))) {
+        score += 100;
+      }
+    }
+    const botIsOps = OPS_HINT_RE.test(b.name) || (bDir ? OPS_HINT_RE.test(bDir) : false);
+    if (botIsOps) score += targetIsOps ? 50 : -20;
+    return { name: b.name, score, idx };
+  });
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  return scored.map(s => s.name);
 }
 
 export function readBotWorkingDirs(botsJsonPath: string): string[] {

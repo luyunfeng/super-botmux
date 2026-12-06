@@ -44,12 +44,27 @@ export default function PluginDashboard({ api }: { pluginId: string; api: Dashbo
     api.restartService().then(() => setTimeout(refresh, 1500), err => setError(`重启失败：${err instanceof Error ? err.message : String(err)}`));
   };
 
-  return h('div', { style: { padding: 24, maxWidth: 560 } },
-    h('h2', null, '指挥台'),
-    h('p', null, '指挥台记录所有 AI 干过的活，盯住分支，并在飞书里遥控 Agent。看板在独立的网页里。'),
-    h('p', null, `服务状态：${status}`),
-    error ? h('p', { style: { color: '#c0392b' } }, error) : null,
-    h('div', { style: { display: 'flex', gap: 12 } },
-      h('a', { href: url || undefined, target: '_blank', rel: 'noopener', style: { opacity: url ? 1 : 0.5, pointerEvents: url ? 'auto' : 'none' } }, '打开指挥台'),
-      h('button', { type: 'button', onClick: restart }, '重启服务')));
+  const cardStyle = {
+    padding: 24, maxWidth: 600, background: 'var(--surface, #fff)', border: '1px solid var(--border, #e3e6ee)',
+    borderRadius: 12, margin: 20,
+  };
+  const btnPrimary = {
+    display: 'inline-flex', alignItems: 'center', padding: '7px 14px', borderRadius: 8, textDecoration: 'none',
+    background: '#4f56e8', color: '#fff', fontWeight: 600, fontSize: 13.5,
+    opacity: url ? 1 : 0.5, pointerEvents: url ? 'auto' : 'none',
+  };
+  const btnSecondary = {
+    display: 'inline-flex', alignItems: 'center', padding: '7px 14px', borderRadius: 8, textDecoration: 'none',
+    border: '1px solid var(--border, #c8cedb)', color: 'inherit', fontSize: 13.5, background: 'transparent', cursor: 'pointer',
+  };
+
+  return h('div', { style: cardStyle },
+    h('h2', { style: { margin: '0 0 8px' } }, 'Super Agent 指挥台'),
+    h('p', { style: { margin: '0 0 12px', opacity: 0.8 } }, '统一查看所有 Herdr 窗格与飞书话题、按需生成 10 字人话标题和前几轮总结，并一键复制飞书接管指令。'),
+    h('p', { style: { margin: '0 0 16px', fontSize: 13 } }, `服务状态：${status}`),
+    error ? h('p', { style: { color: '#c0392b', margin: '0 0 12px' } }, error) : null,
+    h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap' } },
+      h('a', { href: url || undefined, target: '_blank', rel: 'noopener', style: btnPrimary }, '打开 Super Agent 指挥台 ↗'),
+      h('a', { href: '/workbench', target: '_blank', rel: 'noopener', style: btnSecondary }, '打开工作台 ↗'),
+      h('button', { type: 'button', onClick: restart, style: btnSecondary }, '重启服务')));
 }

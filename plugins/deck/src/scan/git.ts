@@ -1,5 +1,6 @@
 // Read-only git scanning. Never throws: failures land in RepoScan.error.
-import { basename } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import type { BranchRaw, CommitRaw, Exec, RepoScan, WorktreeRaw } from '../types.js';
 
 const US = '\u001f';
@@ -7,6 +8,22 @@ const GIT_TIMEOUT = 15_000;
 const MAX_AHEAD_BEHIND = 60;
 const MAX_DIRTY_CHECKS = 12;
 const BATCH = 8;
+const DISCOVER_MAX_DEPTH = 3;
+const DISCOVER_MAX_DIRS = 500;
+const DISCOVER_MAX_REPOS = 50;
+const SKIP_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'target',
+  'vendor',
+  '__pycache__',
+  'venv',
+  'coverage',
+  'tmp',
+  'logs',
+]);
 
 async function git(exec: Exec, repo: string, args: string[]): Promise<string | undefined> {
   const res = await exec('git', ['-C', repo, ...args], { timeoutMs: GIT_TIMEOUT });
@@ -151,4 +168,124 @@ export async function scanRepo(
 export async function isAncestor(exec: Exec, repo: string, ancestor: string, descendant: string): Promise<boolean> {
   const res = await exec('git', ['-C', repo, 'merge-base', '--is-ancestor', ancestor, descendant], { timeoutMs: GIT_TIMEOUT });
   return res.code === 0;
+}
+
+function safeRealpath(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+/**
+ * If `dir` is a linked git worktree (`.git` file pointing to `<main>/.git/worktrees/<name>`),
+ * return the main repository root so worktrees are deduplicated with their main repo.
+ */
+export function resolveMainRepo(dir: string): string {
+  const dotGit = join(dir, '.git');
+  try {
+    if (lstatSync(dotGit).isFile()) {
+      const content = readFileSync(dotGit, 'utf8');
+      const m = /^gitdir:\s*(.+)$/m.exec(content);
+      if (m) {
+        const gitdir = resolve(dir, m[1].trim()).replace(/\\/g, '/');
+        const wm = /^(.*)\/\.git\/worktrees\/[^/]+\/?$/.exec(gitdir);
+        if (wm) {
+          const mainRoot = wm[1] || '/';
+          if (existsSync(join(mainRoot, '.git'))) return safeRealpath(mainRoot);
+        }
+      }
+    }
+  } catch { /* fall through */ }
+  return safeRealpath(dir);
+}
+
+export interface DiscoverReposResult {
+  repos: string[];
+  error?: string;
+}
+
+/**
+ * Resolve a configured directory into git repository roots:
+ * - If `inputDir` is inside a git repo (or is one), returns its main repository root.
+ * - Otherwise, walks subdirectories up to `maxDepth` (default 3) to discover child git repos,
+ *   deduplicating linked worktrees back to their main repo.
+ */
+export async function discoverGitRepos(
+  exec: Exec,
+  inputDir: string,
+  opts: { maxDepth?: number; maxDirs?: number; maxRepos?: number } = {},
+): Promise<DiscoverReposResult> {
+  const trimmed = inputDir.replace(/\/+$/, '') || '/';
+  if (trimmed === '/') return { repos: [], error: '不支持直接扫描根目录 /' };
+
+  try {
+    const st = statSync(trimmed);
+    if (!st.isDirectory()) return { repos: [], error: '路径不是目录' };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { repos: [], error: code === 'ENOENT' ? '目录不存在' : '无法访问目录' };
+  }
+
+  const top = await repoToplevel(exec, trimmed);
+  if (top) return { repos: [resolveMainRepo(top)] };
+
+  const maxDepth = opts.maxDepth ?? DISCOVER_MAX_DEPTH;
+  const maxDirs = opts.maxDirs ?? DISCOVER_MAX_DIRS;
+  const maxRepos = opts.maxRepos ?? DISCOVER_MAX_REPOS;
+  const found: string[] = [];
+  const seenRepos = new Set<string>();
+  const visitedDirs = new Set<string>([safeRealpath(trimmed)]);
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: trimmed, depth: 0 }];
+  let visited = 0;
+
+  while (queue.length > 0 && visited < maxDirs && found.length < maxRepos) {
+    const { dir, depth } = queue.shift()!;
+    visited++;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      const sub = join(dir, ent.name);
+      if (ent.isSymbolicLink()) {
+        try {
+          if (!statSync(sub).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+      }
+      const realSub = safeRealpath(sub);
+      if (visitedDirs.has(realSub)) continue;
+      visitedDirs.add(realSub);
+
+      let hasGit = false;
+      try {
+        lstatSync(join(sub, '.git'));
+        hasGit = true;
+      } catch { /* not a repo root */ }
+
+      if (hasGit) {
+        const mainRepo = resolveMainRepo(sub);
+        if (!seenRepos.has(mainRepo)) {
+          seenRepos.add(mainRepo);
+          found.push(mainRepo);
+          if (found.length >= maxRepos) break;
+        }
+        continue;
+      }
+      if (depth + 1 < maxDepth) {
+        queue.push({ dir: sub, depth: depth + 1 });
+      }
+    }
+  }
+
+  if (found.length === 0) return { repos: [], error: '目录下未发现 git 仓库' };
+  return { repos: found };
 }

@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startDeckServer, type DeckServer, type DeckServerOptions } from '../../plugins/deck/src/service/server.js';
@@ -255,6 +255,19 @@ describe('config', () => {
     expect((await call('/api/config', { method: 'PATCH', body: { web: { bind: '0.0.0.0' } } })).status).toBe(400);
     expect((await call('/api/config', { method: 'PATCH', body: { notify: { larkProfile: 'x' } } })).status).toBe(400);
     expect((await call('/api/config', { method: 'PATCH', body: { repos: ['relative'] } })).status).toBe(400);
+    expect((await call('/api/config', { method: 'PATCH', body: { repos: ['/'] } })).status).toBe(400);
+    const expanded = await call('/api/config', { method: 'PATCH', body: { repos: ['~/code-work/', `${homedir()}/code-work`] } });
+    expect(expanded.status).toBe(200);
+    expect(getCfg().repos).toEqual([join(homedir(), 'code-work')]);
+
+    const asstOk = await call('/api/config', { method: 'PATCH', body: { assistant: { cli: 'claude', model: 'haiku' } } });
+    expect(asstOk.status).toBe(200);
+    expect(getCfg().assistant).toEqual({ cli: 'claude', model: 'haiku' });
+    const asstClear = await call('/api/config', { method: 'PATCH', body: { assistant: { model: null } } });
+    expect(asstClear.status).toBe(200);
+    expect(getCfg().assistant).toEqual({ cli: 'claude' });
+    expect((await call('/api/config', { method: 'PATCH', body: { assistant: { cli: 'vim' } } })).status).toBe(400);
+    expect((await call('/api/config', { method: 'PATCH', body: { assistant: { model: 'bad model' } } })).status).toBe(400);
   });
 });
 

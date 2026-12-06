@@ -594,6 +594,37 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
             >关闭终端 ✕</button>
           ) : null}
           {/* 手机上不重复给入口：列表页顶栏的 ◐ 已经直达同一块面板（底部 sheet）。 */}
+          {responsive.mode !== 'mobile' && props.manageAuthed === true && !props.demo ? (
+            <>
+              <button
+                type="button"
+                className="wb-layout-level"
+                title="打开 Super Agent 指挥台"
+                onClick={async () => {
+                  const win = window.open('about:blank', '_blank', 'noopener');
+                  try {
+                    const r = await fetch('/api/plugins/deck/service/api/link', { credentials: 'same-origin' });
+                    const data = await r.json() as { url?: string };
+                    if (r.ok && data?.url) {
+                      if (win) win.location.href = data.url;
+                      else window.open(data.url, '_blank', 'noopener');
+                      return;
+                    }
+                  } catch { /* fallback */ }
+                  if (win) win.location.href = '/#/plugin/deck';
+                  else window.open('/#/plugin/deck', '_blank', 'noopener');
+                }}
+              >指挥台 ↗</button>
+              <a
+                className="wb-layout-level"
+                href="/#/"
+                target="_blank"
+                rel="noopener"
+                title="打开 botmux 后台管理"
+                style={{ textDecoration: 'none' }}
+              >后台管理 ↗</a>
+            </>
+          ) : null}
           {responsive.mode !== 'mobile'
             ? <WorkbenchAppearanceMenu standingLink={props.manageAuthed === true} api={api} />
             : null}

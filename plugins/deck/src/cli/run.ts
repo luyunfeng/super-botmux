@@ -36,6 +36,7 @@ export interface CliDeps {
   }>;
   loadGit?: () => Promise<{
     scanRepo: (exec: Exec, repoPath: string, opts: { now: number; dirtyCheck?: boolean }) => Promise<RepoScan>;
+    discoverGitRepos?: (exec: Exec, dir: string) => Promise<{ repos: string[]; error?: string }>;
   }>;
 }
 
@@ -394,14 +395,23 @@ const FLAG_LABEL: Record<string, string> = { merged: '已合并', stale: '久未
 const branches: Handler = async (args, c) => {
   parse(args, {});
   const cfg = c.config();
-  const roots = [...new Set([...cfg.repos, ...c.store.listCards().map(x => x.repo).filter((r): r is string => !!r)])]
+  const gitMod = await (c.deps.loadGit ?? (() => import('../scan/git.js')))();
+  const expanded: string[] = [];
+  for (const entry of cfg.repos) {
+    if (gitMod.discoverGitRepos) {
+      const found = await gitMod.discoverGitRepos(c.deps.exec, entry);
+      expanded.push(...(found.repos.length ? found.repos : [entry]));
+    } else {
+      expanded.push(entry);
+    }
+  }
+  const roots = [...new Set([...expanded, ...c.store.listCards().map(x => x.repo).filter((r): r is string => !!r)])]
     .filter(r => !cfg.ignoreRepos.includes(r));
   if (!roots.length) throw new CliError('没有已跟踪的仓库。先用 `deck repo add <目录>` 添加。');
-  const { scanRepo } = await (c.deps.loadGit ?? (() => import('../scan/git.js')))();
   const now = c.deps.now();
   const result = [];
   for (const root of roots) {
-    const scan = await scanRepo(c.deps.exec, root, { now, dirtyCheck: true });
+    const scan = await gitMod.scanRepo(c.deps.exec, root, { now, dirtyCheck: true });
     result.push({ scan, items: scan.error ? [] : branchFlags(scan, cfg.staleDays, now) });
   }
   if (c.json) {

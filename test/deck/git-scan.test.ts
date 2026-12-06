@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createExec } from '../../plugins/deck/src/core/exec.js';
-import { currentBranch, listCommits, repoToplevel, scanRepo } from '../../plugins/deck/src/scan/git.js';
+import { currentBranch, discoverGitRepos, listCommits, repoToplevel, resolveMainRepo, scanRepo } from '../../plugins/deck/src/scan/git.js';
 
 const exec = createExec();
 let root: string;
@@ -108,5 +108,41 @@ describe('listCommits', () => {
     expect(all[0].author).toBe('t');
     expect(await listCommits(exec, repo, 'feat/ahead', 1)).toHaveLength(1);
     expect(await listCommits(exec, repo, 'nope..nothing')).toEqual([]);
+  });
+});
+
+describe('discoverGitRepos & resolveMainRepo', () => {
+  it('resolves a repo, a repo subdirectory, and a linked worktree to the main repo', async () => {
+    const wtDir = join(root, 'wt');
+    expect(resolveMainRepo(wtDir)).toBe(repo);
+    expect(await discoverGitRepos(exec, repo)).toEqual({ repos: [repo] });
+    expect(await discoverGitRepos(exec, join(repo, 'sub'))).toEqual({ repos: [repo] });
+    expect(await discoverGitRepos(exec, wtDir)).toEqual({ repos: [repo] });
+  });
+
+  it('recursively discovers child repos under a parent workspace dir and deduplicates worktrees', async () => {
+    const ws = join(root, 'workspace');
+    const nested = join(ws, 'group', 'sub-repo');
+    const skipped = join(ws, 'node_modules', 'fake-pkg');
+    const hidden = join(ws, '.hidden-repo');
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(skipped, { recursive: true });
+    mkdirSync(hidden, { recursive: true });
+    git(nested, 'init');
+    commit(nested, 'n.txt', 'nested init');
+    git(skipped, 'init');
+    git(hidden, 'init');
+
+    const res = await discoverGitRepos(exec, root);
+    expect(res.error).toBeUndefined();
+    expect(res.repos).toEqual([repo, nested]);
+  });
+
+  it('returns clear errors for missing, empty, or root paths', async () => {
+    const emptyDir = join(root, 'empty-dir');
+    mkdirSync(emptyDir, { recursive: true });
+    expect((await discoverGitRepos(exec, emptyDir)).error).toBeTruthy();
+    expect((await discoverGitRepos(exec, join(root, 'does-not-exist'))).error).toBeTruthy();
+    expect((await discoverGitRepos(exec, '/')).error).toBeTruthy();
   });
 });
