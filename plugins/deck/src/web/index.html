@@ -492,7 +492,7 @@ const S = {
   recap: { range: 'today', data: null, loading: false },
   recap7d: null,
   links: null,
-  roster: null, editBotId: '',
+  roster: null, editBotId: '', showCfgJson: false,
   personal: null, personalBusy: false, digestBusy: false,
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
@@ -1116,9 +1116,12 @@ function viewBots() {
       ctl: S.links && S.links.bots ? '<a class="btn sm" href="' + esc(S.links.bots) + '" target="_blank" rel="noopener">后台改 Bot CLI ↗</a>' : '—',
     },
   ];
+  const cfgJsonText = JSON.stringify(S.config || {}, null, 2);
   const engineMatrixHTML = '<section class="panel" aria-label="任务与引擎分工配置">' +
-    '<div class="ph"><h2>谁在干什么活（CLI / 模型 / 通道总览与配置）</h2><span class="src">一眼看清每件事由哪个机器人、哪个 CLI 与模型执行，并可直接在此切换</span></div>' +
+    '<div class="ph"><h2>谁在干什么活（CLI / 模型 / 通道总览与配置）</h2><span class="src">单一配置源：<code>' + esc(R.configFile || '~/deck/config.json') + '</code>（分工/引擎/通道）+ <code>~/.botmux/bots.json</code>（机器人本体）</span>' +
+    '<div class="right"><button class="btn sm" data-act="bots-copy-md">复制 Markdown 台账</button><button class="btn sm" data-act="bots-cfg-toggle">' + (S.showCfgJson ? '收起总配置 JSON' : '查看总配置 JSON') + '</button></div></div>' +
     '<div class="pb">' +
+    (S.showCfgJson ? '<div style="margin:4px 0 10px"><div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)"><span>当前生效的 <code>' + esc(R.configFile || '~/deck/config.json') + '</code>（实时同步，已脱敏）</span><button class="btn sm" data-act="copy" data-text="' + esc(cfgJsonText) + '">复制 JSON</button></div><pre style="max-height:260px">' + esc(cfgJsonText) + '</pre></div>' : '') +
     '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;margin:4px 0 10px;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px">' +
       '<b style="font-size:12.5px">默认总结与派活 CLI：</b>' +
       '<div class="seg" role="group">' +
@@ -1742,6 +1745,14 @@ const ACT = {
   async 'bots-refresh'() {
     const r = await api('GET', '/api/bots');
     if (r && r.ok) { S.roster = r; renderTabs(); renderView(); toast('已刷新机器人分工台账'); }
+  },
+  'bots-cfg-toggle'() { S.showCfgJson = !S.showCfgJson; renderView(); },
+  async 'bots-copy-md'() {
+    const r = await api('GET', '/api/bots/markdown');
+    if (r && r.markdown) {
+      if (await copyText(r.markdown)) toast('已复制实时 Markdown 台账');
+      else toast('请手动从总配置或 CLI 导出', 'err');
+    }
   },
   'bot-role-edit'(el) {
     const id = el.dataset.id;

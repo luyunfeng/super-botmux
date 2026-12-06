@@ -15,7 +15,8 @@ import { normalizeCardId } from '../core/ids.js';
 import { oneLine, truncate } from '../core/text.js';
 import { webTokenPath, writeFileAtomic } from '../core/paths.js';
 import { loadAgentSummaries, upsertAgentSummary } from '../core/agent-summaries.js';
-import { buildBotRoster, saveBotRole, type BotRoleTier } from '../core/bot-roster.js';
+import { buildBotRoster, renderBotRosterMarkdown, saveBotRole, type BotRoleTier } from '../core/bot-roster.js';
+import { configPath } from '../core/config.js';
 import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
 import { dispatchCard } from './dispatch.js';
 
@@ -539,17 +540,36 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
 
     if (method === 'GET' && path === '/api/bots') {
       const snap = await snapshot();
+      const cfg = opts.loadConfig();
       const activeBotNames = snap.agents
         .filter(a => a.source === 'botmux' && a.botName)
         .map(a => a.botName!);
       const roster = buildBotRoster({
         botsJsonPath: opts.botsJsonPath ?? join(homedir(), '.botmux', 'bots.json'),
         deckHome: opts.deckHome,
-        feishuChannelProfile: opts.loadConfig().notify.larkProfile,
+        config: cfg,
+        feishuChannelProfile: cfg.notify.larkProfile,
         activeBotNames,
         now: now(),
       });
-      return sendJson(res, 200, { ok: true, ...roster });
+      return sendJson(res, 200, { ok: true, configFile: configPath(opts.deckHome), ...roster });
+    }
+
+    if (method === 'GET' && path === '/api/bots/markdown') {
+      const snap = await snapshot();
+      const cfg = opts.loadConfig();
+      const activeBotNames = snap.agents
+        .filter(a => a.source === 'botmux' && a.botName)
+        .map(a => a.botName!);
+      const roster = buildBotRoster({
+        botsJsonPath: opts.botsJsonPath ?? join(homedir(), '.botmux', 'bots.json'),
+        deckHome: opts.deckHome,
+        config: cfg,
+        feishuChannelProfile: cfg.notify.larkProfile,
+        activeBotNames,
+        now: now(),
+      });
+      return sendJson(res, 200, { ok: true, markdown: renderBotRosterMarkdown(roster, cfg) });
     }
 
     if (method === 'PATCH' && (m = /^\/api\/bots\/([^/]+)\/role$/.exec(path))) {
@@ -572,17 +592,19 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
         now(),
       );
       const snap = await snapshot();
+      const cfg = opts.loadConfig();
       const activeBotNames = snap.agents
         .filter(a => a.source === 'botmux' && a.botName)
         .map(a => a.botName!);
       const roster = buildBotRoster({
         botsJsonPath: opts.botsJsonPath ?? join(homedir(), '.botmux', 'bots.json'),
         deckHome: opts.deckHome,
-        feishuChannelProfile: opts.loadConfig().notify.larkProfile,
+        config: cfg,
+        feishuChannelProfile: cfg.notify.larkProfile,
         activeBotNames,
         now: now(),
       });
-      return sendJson(res, 200, { ok: true, saved, ...roster });
+      return sendJson(res, 200, { ok: true, saved, configFile: configPath(opts.deckHome), ...roster });
     }
 
     if (method === 'GET' && path === '/api/personal') {

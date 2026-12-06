@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG: DeckConfig = {
     cli: 'doubao',
     model: '5',
   },
+  botRoles: {},
   notify: {
     enabled: false,
     onBlocked: true,

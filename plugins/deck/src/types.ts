@@ -184,6 +184,16 @@ export type Tone = 'snark' | 'plain';
 export type AssistantCli = 'agy' | 'doubao' | 'claude' | 'codex' | 'off';
 export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'doubao', 'claude', 'codex', 'off'];
 
+export type BotRoleTier = 'hub' | 'project' | 'free' | 'ops' | 'legacy';
+
+export interface BotRoleNote {
+  role: string;
+  tier: BotRoleTier;
+  summary: string;
+  dirNote?: string;
+  updatedAt: number;
+}
+
 /** `~/deck/config.json`. Every field has a default; see core/config.ts. */
 export interface DeckConfig {
   /** Explicitly tracked repo roots or parent watch directories (absolute). */
@@ -208,6 +218,8 @@ export interface DeckConfig {
     cli: AssistantCli;
     model?: string;
   };
+  /** Division-of-labor metadata keyed by bot larkAppId (single source of truth in ~/deck/config.json). */
+  botRoles?: Record<string, BotRoleNote>;
   notify: {
     /** Default false until a profile is configured. */
     enabled: boolean;

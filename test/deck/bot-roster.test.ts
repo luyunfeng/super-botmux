@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildBotRoster, saveBotRole } from '../../plugins/deck/src/core/bot-roster.js';
+import { buildBotRoster, saveBotRole, syncBotRosterMarkdown } from '../../plugins/deck/src/core/bot-roster.js';
+import { configPath, loadConfig } from '../../plugins/deck/src/core/config.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'deck-roster-')); });
@@ -56,12 +57,22 @@ describe('bot roster & division-of-labor metadata', () => {
       ['botmux-boss', 'fixed'],
     ]);
 
+    const legacyPath = join(dir, 'state', 'bot-roles.json');
+    mkdirSync(join(dir, 'state'), { recursive: true });
+    writeFileSync(legacyPath, JSON.stringify({ cli_ops: { role: '旧运维', tier: 'ops', summary: 'old', updatedAt: 1 } }));
+
     saveBotRole(dir, 'cli_free', {
       role: '多项目机动研发',
       tier: 'free',
       summary: '随时弹选仓卡片切入任意仓库开发',
       dirNote: '全部业务与实验仓库根目录',
     }, 2000);
+
+    // Persisted into single source ~/deck/config.json and legacy split file removed
+    expect(existsSync(configPath(dir))).toBe(true);
+    expect(existsSync(legacyPath)).toBe(false);
+    expect(loadConfig(dir).botRoles?.cli_free?.role).toBe('多项目机动研发');
+    expect(loadConfig(dir).botRoles?.cli_ops?.role).toBe('旧运维');
 
     const snap2 = buildBotRoster({
       botsJsonPath: botsJson,
@@ -73,5 +84,16 @@ describe('bot roster & division-of-labor metadata', () => {
     expect(freeBot.role).toBe('多项目机动研发');
     expect(freeBot.summary).toBe('随时弹选仓卡片切入任意仓库开发');
     expect(snap2.directories.find(d => d.name === 'code-work')?.note).toBe('全部业务与实验仓库根目录');
+
+    // Auto-sync Markdown preserves surrounding manual text while replacing only the marked block
+    const mdFile = join(dir, 'index.md');
+    writeFileSync(mdFile, '# 顶部手写说明\n\n<!-- deck:roster:start -->\n旧内容\n<!-- deck:roster:end -->\n\n## 底部手写说明\n');
+    syncBotRosterMarkdown(mdFile, snap2, loadConfig(dir));
+    const mdAfter = readFileSync(mdFile, 'utf8');
+    expect(mdAfter).toContain('# 顶部手写说明');
+    expect(mdAfter).toContain('## 底部手写说明');
+    expect(mdAfter).not.toContain('旧内容');
+    expect(mdAfter).toContain('多项目机动研发');
+    expect(mdAfter).toContain('doubao / 5');
   });
 });

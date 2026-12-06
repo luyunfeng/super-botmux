@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { CARD_KINDS, CARD_STATUSES, KIND_LABEL, STATUS_LABEL } from '../types.js';
 import { renderBoardMarkdown, writeBoardFiles } from '../core/board-md.js';
+import { buildBotRoster, renderBotRosterMarkdown, syncBotRosterMarkdown } from '../core/bot-roster.js';
 import { loadConfig, saveConfig, setConfigValue } from '../core/config.js';
 import { detectContext, findCardForContext } from '../core/context.js';
 import { createExec } from '../core/exec.js';
@@ -62,6 +63,7 @@ const USAGE = `用法：deck <命令>
   branches
   repo add|rm <目录> / repo ls
   config get [key] / config set <key> <value>
+  roster [sync <md路径>]      导出或自动同步机器人与目录分工台账
   open                       打印带 token 的 Web 地址
   install [--shim] [--claude-skill] [--force]
 大多数命令支持 --json。`;
@@ -546,6 +548,29 @@ const install: Handler = async (args, c) => {
   if (failed) throw new CliError('', failed.code);
 };
 
+const rosterCmd: Handler = async (args, c) => {
+  const { positionals } = parse(args, {});
+  const [sub, target] = positionals;
+  const cfg = c.config();
+  const botsJsonPath = join(homedir(), '.botmux', 'bots.json');
+  const snap = buildBotRoster({
+    botsJsonPath,
+    deckHome: c.home,
+    config: cfg,
+    feishuChannelProfile: cfg.notify.larkProfile,
+    now: c.deps.now(),
+  });
+  if (sub === 'sync') {
+    if (!target) throw new CliError('用法：deck roster sync <Markdown 文件路径>', 2);
+    const abs = resolve(c.deps.cwd, target);
+    syncBotRosterMarkdown(abs, snap, cfg);
+    c.out(c.json ? JSON.stringify({ ok: true, file: abs, bots: snap.bots.length }) : `已同步机器人与目录台账到 ${abs}`);
+    return;
+  }
+  if (c.json) return c.out(JSON.stringify(snap, null, 2));
+  c.out(renderBotRosterMarkdown(snap, cfg));
+};
+
 const COMMANDS: Record<string, { run: Handler; writes: boolean }> = {
   board: { run: board, writes: false },
   context: { run: context, writes: false },
@@ -562,6 +587,7 @@ const COMMANDS: Record<string, { run: Handler; writes: boolean }> = {
   branches: { run: branches, writes: false },
   repo: { run: repo, writes: false },
   config: { run: config, writes: false },
+  roster: { run: rosterCmd, writes: false },
   open: { run: open, writes: false },
   install: { run: install, writes: false },
 };

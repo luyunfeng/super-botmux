@@ -1,18 +1,13 @@
-// Bot roster & division-of-labor metadata store (reads safe fields from bots.json + user role notes in ~/deck/state/bot-roles.json).
-import { existsSync, readFileSync } from 'node:fs';
+// Bot roster & division-of-labor metadata: reads bots.json (safe fields) + ~/deck/config.json (`botRoles`).
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import type { BotRoleNote, BotRoleTier, DeckConfig } from '../types.js';
+import { loadConfig, saveConfig } from './config.js';
+import { resolveAssistantSpec, resolveFeishuDigestSpec } from './assistant.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
 
-export type BotRoleTier = 'hub' | 'project' | 'free' | 'ops' | 'legacy';
-
-export interface BotRoleNote {
-  role: string;
-  tier: BotRoleTier;
-  summary: string;
-  dirNote?: string;
-  updatedAt: number;
-}
+export type { BotRoleNote, BotRoleTier };
 
 export interface BotRosterEntry {
   appId: string;
@@ -47,45 +42,56 @@ export interface BotRosterSnapshot {
   directories: DirMappingEntry[];
 }
 
+export const ROSTER_SYNC_START = '<!-- deck:roster:start -->';
+export const ROSTER_SYNC_END = '<!-- deck:roster:end -->';
+
 const VALID_TIERS = new Set<BotRoleTier>(['hub', 'project', 'free', 'ops', 'legacy']);
 const OPS_RE = /(?:^|[\/\-_])(boss|ops|admin|infra|sre)(?:$|[\/\-_])/i;
 
-export function botRolesPath(deckHome: string): string {
+function legacyBotRolesPath(deckHome: string): string {
   return join(deckHome, 'state', 'bot-roles.json');
 }
 
-export function loadBotRoles(deckHome: string): Record<string, BotRoleNote> {
-  const path = botRolesPath(deckHome);
-  if (!existsSync(path)) return {};
+function sanitizeRoleMap(raw: unknown): Record<string, BotRoleNote> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, BotRoleNote> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object') continue;
+    const r = v as Record<string, unknown>;
+    const tier = VALID_TIERS.has(r.tier as BotRoleTier) ? (r.tier as BotRoleTier) : 'project';
+    out[k] = {
+      role: typeof r.role === 'string' ? truncate(oneLine(r.role), 32) : '',
+      tier,
+      summary: typeof r.summary === 'string' ? truncate(oneLine(r.summary), 200) : '',
+      ...(typeof r.dirNote === 'string' && r.dirNote.trim() ? { dirNote: truncate(oneLine(r.dirNote), 120) } : {}),
+      updatedAt: typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : 0,
+    };
+  }
+  return out;
+}
+
+/** Load bot role metadata from ~/deck/config.json (`botRoles`), falling back once to legacy state/bot-roles.json. */
+export function loadBotRoles(deckHome: string, cfg?: DeckConfig): Record<string, BotRoleNote> {
+  const fromConfig = sanitizeRoleMap((cfg ?? loadConfig(deckHome)).botRoles);
+  if (Object.keys(fromConfig).length > 0) return fromConfig;
+  const legacy = legacyBotRolesPath(deckHome);
+  if (!existsSync(legacy)) return {};
   try {
-    const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const out: Record<string, BotRoleNote> = {};
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (!v || typeof v !== 'object') continue;
-      const r = v as Record<string, unknown>;
-      const tier = VALID_TIERS.has(r.tier as BotRoleTier) ? (r.tier as BotRoleTier) : 'project';
-      out[k] = {
-        role: typeof r.role === 'string' ? truncate(oneLine(r.role), 32) : '',
-        tier,
-        summary: typeof r.summary === 'string' ? truncate(oneLine(r.summary), 200) : '',
-        ...(typeof r.dirNote === 'string' && r.dirNote.trim() ? { dirNote: truncate(oneLine(r.dirNote), 120) } : {}),
-        updatedAt: typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : 0,
-      };
-    }
-    return out;
+    return sanitizeRoleMap(JSON.parse(readFileSync(legacy, 'utf8')));
   } catch {
     return {};
   }
 }
 
+/** Persist bot role metadata directly into ~/deck/config.json (`botRoles`) and remove legacy split file if present. */
 export function saveBotRole(
   deckHome: string,
   id: string,
   patch: Partial<Pick<BotRoleNote, 'role' | 'tier' | 'summary' | 'dirNote'>>,
   now = Date.now(),
 ): BotRoleNote {
-  const all = loadBotRoles(deckHome);
+  const cfg = loadConfig(deckHome);
+  const all = loadBotRoles(deckHome, cfg);
   const prev = all[id] ?? { role: '', tier: 'project' as BotRoleTier, summary: '', updatedAt: 0 };
   const tier = patch.tier && VALID_TIERS.has(patch.tier) ? patch.tier : prev.tier;
   const next: BotRoleNote = {
@@ -98,7 +104,12 @@ export function saveBotRole(
     updatedAt: now,
   };
   all[id] = next;
-  writeFileAtomic(botRolesPath(deckHome), JSON.stringify(all, null, 2) + '\n');
+  cfg.botRoles = all;
+  saveConfig(deckHome, cfg);
+  const legacy = legacyBotRolesPath(deckHome);
+  if (existsSync(legacy)) {
+    try { rmSync(legacy, { force: true }); } catch { /* best effort cleanup */ }
+  }
   return next;
 }
 
@@ -146,12 +157,13 @@ const TIER_ORDER: Record<BotRoleTier, number> = { hub: 0, project: 1, free: 2, o
 export function buildBotRoster(input: {
   botsJsonPath: string;
   deckHome: string;
+  config?: DeckConfig;
   feishuChannelProfile?: string;
   activeBotNames?: string[];
   now?: number;
 }): BotRosterSnapshot {
   const now = input.now ?? Date.now();
-  const roles = loadBotRoles(input.deckHome);
+  const roles = loadBotRoles(input.deckHome, input.config);
   const activeCount = new Map<string, number>();
   for (const bn of input.activeBotNames ?? []) {
     activeCount.set(bn, (activeCount.get(bn) ?? 0) + 1);
@@ -216,7 +228,6 @@ export function buildBotRoster(input: {
 
   bots.sort((a, b) => (TIER_ORDER[a.tier] - TIER_ORDER[b.tier]) || a.name.localeCompare(b.name, 'zh-CN'));
 
-  // Build directory ↔ bot mapping table
   const dirMap = new Map<string, DirMappingEntry>();
   const touchDir = (rawPath: string, mode: 'fixed' | 'picker' | 'group', bot: BotRosterEntry): void => {
     const key = normPath(rawPath);
@@ -256,4 +267,71 @@ export function buildBotRoster(input: {
     bots,
     directories,
   };
+}
+
+function mdCell(s: string): string {
+  return oneLine(s).replace(/\|/g, '\\|');
+}
+
+/** Render live Markdown tables from bots.json + ~/deck/config.json (single source of truth). */
+export function renderBotRosterMarkdown(roster: BotRosterSnapshot, cfg: DeckConfig): string {
+  const asst = resolveAssistantSpec(cfg);
+  const fd = resolveFeishuDigestSpec(cfg);
+  const channel = cfg.notify.larkProfile || roster.feishuChannelProfile || '未配置';
+  const asstText = asst ? `${asst.cli}${asst.model ? ` / ${asst.model}` : ''}` : '关闭';
+  const fdText = fd ? `${fd.cli}${fd.model ? ` / ${fd.model}` : ''}` : '关闭';
+
+  const botRows = roster.bots.map(b => {
+    const dirDesc = b.mode === 'fixed'
+      ? `固定 \`${b.defaultWorkingDir}\``
+      : `无固定目录（选仓根 \`${b.workingDir || '~/code-work'}\`）`;
+    const cliDesc = `\`${b.cliId}\`${b.model ? ` / \`${b.model}\`` : ''}`;
+    const roleDesc = `**${mdCell(b.role)}**${b.isFeishuChannel ? '（飞书通道）' : ''}：${mdCell(b.summary)}`;
+    return `| **${mdCell(b.name)}** | \`${mdCell(b.appId)}\` | ${cliDesc} | ${roleDesc} | ${dirDesc} |`;
+  });
+
+  const dirRows = roster.directories.map(d => {
+    const modeLabel = d.mode === 'picker' ? '自动弹选仓卡片' : d.mode === 'fixed' ? '固定默认直进' : '群绑定直进';
+    const who = d.bots.map(b => `**${mdCell(b.name)}**`).join('、');
+    return `| \`${mdCell(d.path)}\` | ${modeLabel} | ${who} | ${mdCell(d.note || d.bots.map(b => b.role).join(' / '))} |`;
+  });
+
+  return [
+    '> 本区块由 `deck roster sync` 从 `~/.botmux/bots.json` 与 `~/deck/config.json` 自动生成，请勿手改明细。',
+    '',
+    '### 机器人台账',
+    '| 飞书名称 | App ID | CLI / 模型 | 分工定位 | 目录模式 |',
+    '| --- | --- | --- | --- | --- |',
+    ...botRows,
+    '',
+    '### 目录 ↔ 机器人对照',
+    '| 目录路径 | 启动方式 | 归属机器人 | 用途说明 |',
+    '| --- | --- | --- | --- |',
+    ...dirRows,
+    '',
+    '### 指挥台后台引擎配置（`~/deck/config.json`）',
+    `- **代码 / Agent 卡片总结 & 3 行提醒提炼**：\`${asstText}\``,
+    `- **飞书消息 AI 归纳**：\`${fdText}\``,
+    `- **飞书个人读取 & 私聊提醒通道**：\`${channel}\``,
+  ].join('\n');
+}
+
+/** Update the auto-synced block inside `targetFile` (or append/create it if markers are absent). */
+export function syncBotRosterMarkdown(targetFile: string, roster: BotRosterSnapshot, cfg: DeckConfig): string {
+  const block = `${ROSTER_SYNC_START}\n${renderBotRosterMarkdown(roster, cfg)}\n${ROSTER_SYNC_END}`;
+  let next: string;
+  if (existsSync(targetFile)) {
+    const existing = readFileSync(targetFile, 'utf8');
+    const startIdx = existing.indexOf(ROSTER_SYNC_START);
+    const endIdx = existing.indexOf(ROSTER_SYNC_END);
+    if (startIdx >= 0 && endIdx > startIdx) {
+      next = existing.slice(0, startIdx) + block + existing.slice(endIdx + ROSTER_SYNC_END.length);
+    } else {
+      next = `${existing.trimEnd()}\n\n${block}\n`;
+    }
+  } else {
+    next = `${block}\n`;
+  }
+  writeFileAtomic(targetFile, next);
+  return block;
 }
