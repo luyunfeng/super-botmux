@@ -41,36 +41,158 @@ export function esc(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-const plain = (content: string) => ({ tag: 'plain_text', content });
-const md = (content: string): El => ({ tag: 'markdown', content });
-const hr = (): El => ({ tag: 'hr' });
+type BtnType = 'default' | 'primary' | 'primary_filled' | 'danger' | 'danger_filled';
 
-type BtnType = 'default' | 'primary' | 'danger';
-
-function button(label: string, value: Record<string, unknown>, type: BtnType = 'default'): El {
-  return { tag: 'button', text: plain(label), type, behaviors: [{ type: 'callback', value }] };
+interface CardHeaderOpts {
+  subtitle?: string;
+  icon?: string;
+  tags?: Array<{ text: string; color: string }>;
 }
 
-function urlButton(label: string, url: string): El {
-  return { tag: 'button', text: plain(label), type: 'default', behaviors: [{ type: 'open_url', default_url: url }] };
+const plain = (content: string) => ({ tag: 'plain_text', content });
+const md = (content: string, extra: Record<string, unknown> = {}): El => ({ tag: 'markdown', content, ...extra });
+const hr = (): El => ({ tag: 'hr', margin: '8px 0px 8px 0px' });
+
+function stdIcon(token: string, color?: string): El {
+  return { tag: 'standard_icon', token, ...(color ? { color } : {}) };
+}
+
+function iconDiv(token: string, color: string, content: string, lines?: number, margin = '0px'): El {
+  return {
+    tag: 'div',
+    margin,
+    icon: stdIcon(token, color),
+    text: { tag: 'lark_md', content, ...(lines ? { lines } : {}) },
+  };
+}
+
+function sectionHeader(token: string, color: string, title: string, note?: string): El {
+  const label = note ? `**${title}**  <font color='grey'>${esc(note)}</font>` : `**${title}**`;
+  return iconDiv(token, color, label, 1, '4px 0px 8px 0px');
+}
+
+function button(
+  label: string,
+  value: Record<string, unknown>,
+  type: BtnType = 'default',
+  opts: { icon?: string; width?: 'default' | 'fill'; size?: 'small' | 'medium'; margin?: string } = {},
+): El {
+  return {
+    tag: 'button',
+    text: plain(label),
+    type,
+    ...(opts.size ? { size: opts.size } : {}),
+    ...(opts.width ? { width: opts.width } : {}),
+    ...(opts.margin ? { margin: opts.margin } : {}),
+    ...(opts.icon ? { icon: stdIcon(opts.icon) } : {}),
+    behaviors: [{ type: 'callback', value }],
+  };
+}
+
+function urlButton(
+  label: string,
+  url: string,
+  type: BtnType = 'default',
+  opts: { icon?: string; width?: 'default' | 'fill'; size?: 'small' | 'medium' } = {},
+): El {
+  return {
+    tag: 'button',
+    text: plain(label),
+    type,
+    ...(opts.size ? { size: opts.size } : {}),
+    ...(opts.width ? { width: opts.width } : {}),
+    ...(opts.icon ? { icon: stdIcon(opts.icon) } : {}),
+    behaviors: [{ type: 'open_url', default_url: url }],
+  };
 }
 
 /** A wrapping row of buttons. */
-function row(buttons: El[]): El {
+function row(buttons: El[], margin = '0px'): El {
   return {
     tag: 'column_set',
     flex_mode: 'flow',
     horizontal_spacing: '8px',
+    margin,
     columns: buttons.map(b => ({ tag: 'column', width: 'auto', elements: [b] })),
   };
 }
 
-function card(title: string, template: Template, elements: El[]): Record<string, unknown> {
+/** Rounded Bento container (works on all Feishu client versions without column.background_style limits). */
+function bentoBox(
+  elements: El[],
+  opts: {
+    bg?: string;
+    border?: string;
+    padding?: string;
+    spacing?: string;
+    margin?: string;
+    url?: string;
+  } = {},
+): El {
+  return {
+    tag: 'interactive_container',
+    width: 'fill',
+    has_border: true,
+    border_color: opts.border ?? 'grey-200',
+    background_style: opts.bg ?? 'grey-50',
+    corner_radius: '8px',
+    padding: opts.padding ?? '12px 12px 12px 12px',
+    vertical_spacing: opts.spacing ?? '4px',
+    margin: opts.margin ?? '0px 0px 8px 0px',
+    ...(opts.url ? { behaviors: [{ type: 'open_url', default_url: opts.url }] } : {}),
+    elements,
+  };
+}
+
+/** Horizontal KPI stat strip (P1 focus + P7 responsive weighted columns). */
+function kpiStrip(items: Array<{ value: string; label: string; color?: string }>, margin = '0px 0px 12px 0px'): El {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    margin,
+    columns: items.map(it => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [
+        bentoBox([
+          md(`## <font color='${it.color ?? 'blue'}'>${esc(it.value)}</font>`, { text_align: 'center' }),
+          md(`<font color='grey'>${esc(it.label)}</font>`, { text_align: 'center', text_size: 'notation' }),
+        ], { bg: 'grey-50', border: 'grey-200', padding: '10px 6px 10px 6px', spacing: '2px', margin: '0px' }),
+      ],
+    })),
+  };
+}
+
+function card(
+  title: string,
+  template: Template,
+  elements: El[],
+  opts: CardHeaderOpts = {},
+): Record<string, unknown> {
+  const header: Record<string, unknown> = {
+    title: plain(truncate(title, 60)),
+    template,
+    icon: stdIcon(opts.icon ?? 'myai_colorful'),
+  };
+  if (opts.subtitle) header.subtitle = plain(truncate(opts.subtitle, 80));
+  if (opts.tags?.length) {
+    header.text_tag_list = opts.tags.slice(0, 3).map(t => ({
+      tag: 'text_tag',
+      text: plain(t.text),
+      color: t.color,
+    }));
+  }
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'fill' },
-    header: { title: plain(truncate(title, 60)), template },
-    body: { elements },
+    header,
+    body: {
+      padding: '12px 12px 20px 12px',
+      vertical_spacing: '0px',
+      elements,
+    },
   };
 }
 
@@ -135,50 +257,82 @@ function agentBlock(a: AgentView, now: number): El {
 
 export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<string, unknown> {
   const { now, tz, webUrl } = opts;
+  const today = dayKey(now, tz);
+  const doneToday = snapshot.cards.filter(c => c.status === 'done' && c.doneAt && dayKey(Date.parse(c.doneAt), tz) === today).length;
+  const personalCnt = opts.personalActiveCount ?? 0;
   const els: El[] = [];
-  if (snapshot.quip) els.push(md(esc(snapshot.quip)));
 
-  els.push(md('**需要你**'));
+  els.push(kpiStrip([
+    { value: String(personalCnt), label: '会议与飞书', color: personalCnt > 0 ? 'blue' : 'grey' },
+    { value: String(snapshot.counts.doing), label: '进行中', color: 'blue' },
+    { value: String(snapshot.counts.review), label: '等我验收', color: snapshot.counts.review > 0 ? 'violet' : 'grey' },
+    { value: String(doneToday), label: '今日完成', color: 'turquoise' },
+  ]));
+
+  els.push(sectionHeader('bell_outlined', 'blue', '需要你', snapshot.attention.length ? `${snapshot.attention.length} 项` : undefined));
   const attention = snapshot.attention.slice(0, 5);
-  if (!attention.length) els.push(md('现在没有要你处理的事。'));
-  for (const item of attention) {
-    const sev = item.severity === 'high' ? '高' : item.severity === 'medium' ? '中' : '低';
-    const detail = item.detail ? `\n${esc(truncate(oneLine(item.detail), 100))}` : '';
-    els.push(md(`<text_tag color='${item.severity === 'high' ? 'red' : 'neutral'}'>${sev}</text_tag> ${esc(truncate(oneLine(item.title), 100))}${detail}`));
-    if (item.agent && snapshot.agents.some(a => a.key === item.agent)) {
-      els.push(row([button('看屏幕', { action: 'deck.peek', agent: item.agent })]));
+  if (!attention.length) {
+    els.push(bentoBox([md('<font color=\'grey\'>现在没有要你处理的事。</font>')], { bg: 'grey-50', border: 'grey-200' }));
+  } else {
+    for (const item of attention) {
+      const sev = item.severity === 'high' ? '高' : item.severity === 'medium' ? '中' : '低';
+      const detail = item.detail ? `\n<font color='grey'>${esc(truncate(oneLine(item.detail), 90))}</font>` : '';
+      const boxEls: El[] = [
+        md(`<text_tag color='${item.severity === 'high' ? 'red' : 'blue'}'>${sev}</text_tag> **${esc(truncate(oneLine(item.title), 80))}**${detail}`),
+      ];
+      if (item.agent && snapshot.agents.some(a => a.key === item.agent)) {
+        boxEls.push(row([button('看屏幕', { action: 'deck.peek', agent: item.agent }, 'primary', { size: 'small' })], '4px 0px 0px 0px'));
+      }
+      els.push(bentoBox(boxEls, {
+        bg: item.severity === 'high' ? 'blue-50' : 'grey-50',
+        border: item.severity === 'high' ? 'blue-100' : 'grey-200',
+        padding: '10px 12px 10px 12px',
+      }));
     }
   }
 
-  els.push(hr(), md('**进行中**'));
+  els.push(sectionHeader('time_outlined', 'blue', '进行中'));
   const doing = snapshot.cards.filter(c => c.status === 'doing').slice(0, 6);
-  if (!doing.length) els.push(md('没有进行中的卡片。'));
-  for (const c of doing) {
-    const live = snapshot.agents.find(a => a.card === c.id);
-    const where = [c.repo ? c.repo.split('/').filter(Boolean).pop() : '', c.branch ? `@${c.branch}` : ''].join('');
-    const parts = [`${c.id} ${esc(truncate(c.title, 50))}`, where ? esc(where) : '', live ? `${esc(live.cli)} ${STATUS_TEXT[live.status]}` : '']
-      .filter(Boolean);
-    els.push(md(parts.join(' · ')));
+  if (!doing.length) {
+    els.push(bentoBox([md('<font color=\'grey\'>没有进行中的卡片。</font>')], { bg: 'grey-50', border: 'grey-200' }));
+  } else {
+    const doingLines = doing.map(c => {
+      const live = snapshot.agents.find(a => a.card === c.id);
+      const where = [c.repo ? c.repo.split('/').filter(Boolean).pop() : '', c.branch ? `@${c.branch}` : ''].join('');
+      const parts = [`**${c.id}** ${esc(truncate(c.title, 46))}`, where ? `<font color='grey'>${esc(where)}</font>` : '', live ? `${esc(live.cli)} ${STATUS_TEXT[live.status]}` : '']
+        .filter(Boolean);
+      return `- ${parts.join(' · ')}`;
+    });
+    els.push(bentoBox([md(doingLines.join('\n'))], { bg: 'grey-50', border: 'grey-200', padding: '10px 12px 10px 12px' }));
   }
 
-  const today = dayKey(now, tz);
-  const doneToday = snapshot.cards.filter(c => c.status === 'done' && c.doneAt && dayKey(Date.parse(c.doneAt), tz) === today).length;
-  const personalLine = opts.personalActiveCount
-    ? ` · 会议/飞书待处理 ${opts.personalActiveCount}`
-    : '';
-  els.push(hr(), md(`待办 ${snapshot.counts.todo} · 进行中 ${snapshot.counts.doing} · 等我验收 ${snapshot.counts.review} · 今日完成 ${doneToday}${personalLine}`));
+  els.push(bentoBox([
+    md(`<font color='grey'>待办 ${snapshot.counts.todo} · 进行中 ${snapshot.counts.doing} · 等我验收 ${snapshot.counts.review} · 今日完成 ${doneToday}${personalCnt ? ` · 会议/飞书待处理 ${personalCnt}` : ''}</font>`, { text_size: 'notation' }),
+  ], { bg: 'grey-50', border: 'grey-200', padding: '8px 12px 8px 12px', margin: '0px 0px 12px 0px' }));
 
+  els.push(button('查看上班故事线与待处理', { action: 'deck.view', view: 'story' }, 'primary_filled', {
+    icon: 'chat_outlined',
+    width: 'fill',
+    margin: '0px 0px 8px 0px',
+  }));
   const buttons = [
-    button('故事线 & 待办', { action: 'deck.view', view: 'story' }, 'primary'),
-    button('现场 Agent', { action: 'deck.view', view: 'agents', page: 0 }),
-    button('长期记忆', { action: 'deck.view', view: 'memory' }),
-    button('今日战报', { action: 'deck.view', view: 'recap', range: 'today' }),
-    button('分支体检', { action: 'deck.view', view: 'branches' }),
-    button('刷新', { action: 'deck.view', view: 'board' }),
+    button('现场 Agent', { action: 'deck.view', view: 'agents', page: 0 }, 'default', { size: 'small' }),
+    button('长期记忆', { action: 'deck.view', view: 'memory' }, 'default', { size: 'small' }),
+    button('今日战报', { action: 'deck.view', view: 'recap', range: 'today' }, 'default', { size: 'small' }),
+    button('分支体检', { action: 'deck.view', view: 'branches' }, 'default', { size: 'small' }),
+    button('刷新', { action: 'deck.view', view: 'board' }, 'default', { size: 'small' }),
   ];
-  if (webUrl) buttons.push(urlButton('打开网页版', webUrl));
+  if (webUrl) buttons.push(urlButton('网页版', webUrl, 'default', { size: 'small' }));
   els.push(row(buttons));
-  return card('指挥台', snapshot.attention.some(a => a.severity === 'high') ? 'red' : 'blue', els);
+
+  const tags: Array<{ text: string; color: string }> = [];
+  if (personalCnt > 0) tags.push({ text: `待处理 ${personalCnt}`, color: 'blue' });
+  if (snapshot.attention.some(a => a.severity === 'high')) tags.push({ text: '需关注', color: 'red' });
+  return card('Super Agent 指挥台', snapshot.attention.some(a => a.severity === 'high') ? 'red' : 'blue', els, {
+    subtitle: snapshot.quip || '总控中转 · 现场调度',
+    icon: 'myai_colorful',
+    tags,
+  });
 }
 
 // ─── agents ─────────────────────────────────────────────────────────────────
@@ -376,19 +530,43 @@ export function branchesCard(branches: BranchView[], now = Date.now()): Record<s
 
 // ─── personal storyline & actions (/deck story) ─────────────────────────────
 
-const STORY_STATUS_META: Record<StoryStatus, { label: string; color: string }> = {
-  active: { label: '推进中', color: 'blue' },
-  waiting: { label: '待确认', color: 'orange' },
-  done: { label: '已对齐', color: 'green' },
+const STORY_STATUS_META: Record<StoryStatus, { label: string; color: string; icon: string }> = {
+  active: { label: '推进中', color: 'blue', icon: 'chat_outlined' },
+  waiting: { label: '待确认', color: 'violet', icon: 'time_outlined' },
+  done: { label: '已对齐', color: 'turquoise', icon: 'done_outlined' },
 };
 
-const PA_SOURCE_META: Record<PersonalActionSource, { label: string; color: string }> = {
-  meeting: { label: '会议遗留', color: 'red' },
-  approval: { label: '待审批', color: 'red' },
-  at: { label: '群里 @我', color: 'orange' },
-  dm: { label: '私聊找我', color: 'orange' },
-  task: { label: '飞书待办', color: 'blue' },
+const PA_SOURCE_META: Record<PersonalActionSource, { label: string; color: string; icon: string }> = {
+  meeting: { label: '会议遗留', color: 'purple', icon: 'calendar_outlined' },
+  approval: { label: '待审批', color: 'red', icon: 'approval_outlined' },
+  at: { label: '群里 @我', color: 'blue', icon: 'chat_outlined' },
+  dm: { label: '私聊找我', color: 'indigo', icon: 'mail_outlined' },
+  task: { label: '飞书待办', color: 'turquoise', icon: 'done_outlined' },
 };
+
+function storyTile(st: PersonalStoryEntry): El {
+  const sm = STORY_STATUS_META[st.status] ?? STORY_STATUS_META.active;
+  const tileEls: El[] = [
+    iconDiv(sm.icon, sm.color, `**${esc(truncate(oneLine(st.topic), 22))}**`, 1),
+    md(`<text_tag color='${sm.color}'>${sm.label}</text_tag>`),
+    md(esc(truncate(oneLine(st.summary), 72))),
+  ];
+  const latest = (st.timeline ?? []).slice(0, 1)[0];
+  if (latest) {
+    tileEls.push(md(`<font color='grey'>· ${esc(truncate(oneLine(latest), 46))}</font>`, { text_size: 'notation' }));
+  }
+  if (st.nextStep) {
+    tileEls.push(md(`<font color='blue'>**下一步**：${esc(truncate(oneLine(st.nextStep), 40))}</font>`, { text_size: 'notation' }));
+  }
+  return bentoBox(tileEls, {
+    bg: 'grey-50',
+    border: 'grey-200',
+    padding: '12px 12px 12px 12px',
+    spacing: '4px',
+    margin: '0px',
+    url: st.url,
+  });
+}
 
 export function storyCard(
   input: StoryCardInput,
@@ -396,85 +574,126 @@ export function storyCard(
 ): Record<string, unknown> {
   const now = opts.now ?? Date.now();
   const els: El[] = [];
-  const metaParts = [
-    input.engine || 'doubao · 5 (high)',
-    input.updatedAt ? `${ago(input.updatedAt, now)}更新` : '尚未扫描',
-    input.dismissedCount ? `已取消关注 ${input.dismissedCount} 项` : '',
-  ].filter(Boolean);
-  els.push(md(`*${esc(metaParts.join(' · '))}*`));
-
-  // 1. Work storyline
-  els.push(hr(), md('**上班故事线**'));
   const stories = input.storyline.slice(0, 4);
+  const shown = input.active.slice(0, 5);
+  const meetingCount = input.active.filter(x => x.source === 'meeting' || x.source === 'approval').length;
+
+  // 1. Top blue summary banner (like screenshot announcement strip)
+  const metaText = `${input.engine || 'doubao · 5 (high)'} · ${input.updatedAt ? `${ago(input.updatedAt, now)}更新` : '待扫描'}`;
+  els.push(bentoBox([
+    iconDiv('info_outlined', 'blue', `**<font color='blue'>今日工作脉络已更新</font>**`, 1),
+    md(`已聚合近期重点标签群、视频会议纪要、跨群 @我、私聊与仓库只读记忆，共串起 **${stories.length} 条故事线**、筛出 **${input.active.length} 项待处理**${meetingCount ? `（含 **${meetingCount} 项**会议/审批重点）` : ''}。`),
+  ], { bg: 'blue-50', border: 'blue-100', padding: '10px 12px 10px 12px', spacing: '4px', margin: '0px 0px 12px 0px' }));
+
+  // 2. KPI 3-column Bento strip
+  els.push(kpiStrip([
+    { value: String(stories.length), label: '上班故事线', color: 'blue' },
+    { value: String(input.active.length), label: '待我处理', color: input.active.length > 0 ? 'violet' : 'grey' },
+    { value: String(input.dismissedCount), label: '已取消关注', color: 'grey' },
+  ]));
+
+  // 3. 2x2 Bento Grid for Work Storylines (screenshot signature layout!)
+  els.push(sectionHeader('group_outlined', 'blue', '上班故事线', stories.length ? '点击卡片直达飞书原讨论' : undefined));
   if (!stories.length) {
-    els.push(md('暂无故事线，点下方「立即重扫」由豆包 Pro 深度串联会议、标签群与研发进度。'));
+    els.push(bentoBox([
+      md('<font color=\'grey\'>暂无故事线，点下方「立即深度重扫」由豆包 Pro 串联你的会议、标签群与研发进度。</font>'),
+    ], { bg: 'grey-50', border: 'grey-200', margin: '0px 0px 12px 0px' }));
   } else {
-    for (const st of stories) {
-      const sm = STORY_STATUS_META[st.status] ?? STORY_STATUS_META.active;
-      const lines = [
-        `<text_tag color='${sm.color}'>${sm.label}</text_tag> **${esc(truncate(oneLine(st.topic), 28))}**`,
-        esc(truncate(oneLine(st.summary), 100)),
-      ];
-      for (const t of (st.timeline ?? []).slice(0, 2)) {
-        lines.push(`- ${esc(truncate(oneLine(t), 70))}`);
+    for (let i = 0; i < stories.length; i += 2) {
+      const pair = stories.slice(i, i + 2);
+      if (pair.length === 2) {
+        els.push({
+          tag: 'column_set',
+          flex_mode: 'bisect',
+          horizontal_spacing: '8px',
+          margin: '0px 0px 8px 0px',
+          columns: pair.map(st => ({ tag: 'column', width: 'weighted', weight: 1, elements: [storyTile(st)] })),
+        });
+      } else {
+        els.push(bentoBox([
+          iconDiv((STORY_STATUS_META[pair[0].status] ?? STORY_STATUS_META.active).icon, (STORY_STATUS_META[pair[0].status] ?? STORY_STATUS_META.active).color, `**${esc(truncate(oneLine(pair[0].topic), 28))}**`, 1),
+          md(`<text_tag color='${(STORY_STATUS_META[pair[0].status] ?? STORY_STATUS_META.active).color}'>${(STORY_STATUS_META[pair[0].status] ?? STORY_STATUS_META.active).label}</text_tag> ${esc(truncate(oneLine(pair[0].summary), 90))}`),
+          ...(pair[0].nextStep ? [md(`<font color='blue'>**下一步**：${esc(truncate(oneLine(pair[0].nextStep), 60))}</font>`, { text_size: 'notation' })] : []),
+        ], { bg: 'grey-50', border: 'grey-200', padding: '12px 12px 12px 12px', margin: '0px 0px 8px 0px', url: pair[0].url }));
       }
-      if (st.nextStep) lines.push(`👉 **下一步**：${esc(truncate(oneLine(st.nextStep), 60))}`);
-      els.push(md(lines.join('\n')));
-      if (st.url) els.push(row([urlButton('去飞书原讨论 ↗', st.url)]));
     }
   }
 
-  // 2. Action items (interactive: dismiss / mkcard / open in Feishu)
-  els.push(hr(), md(`**需要你处理（${input.active.length} 项）**`));
-  const shown = input.active.slice(0, 6);
+  // 4. Interactive Action Cards (each in its own rounded bordered container)
+  els.push(sectionHeader('bell_outlined', 'blue', `需要你处理（${input.active.length} 项）`, input.active.length > shown.length ? `展示前 ${shown.length} 项` : undefined));
   if (!shown.length) {
-    els.push(md('当前没有待处理的会议遗留或飞书找你事项。'));
+    els.push(bentoBox([
+      md('<font color=\'grey\'>当前没有待处理的会议遗留或飞书找你事项。</font>'),
+    ], { bg: 'grey-50', border: 'grey-200', margin: '0px 0px 12px 0px' }));
   } else {
     for (const item of shown) {
       const src = PA_SOURCE_META[item.source] ?? PA_SOURCE_META.at;
+      const isHighlight = item.priority === 'high' || item.source === 'meeting' || item.source === 'approval';
       const subParts = [item.who, item.due ? `截止 ${item.due}` : ''].filter(Boolean);
-      const lines = [
-        `<text_tag color='${src.color}'>${src.label}</text_tag> **${esc(truncate(oneLine(item.title), 36))}**` +
-          (subParts.length ? ` · ${esc(subParts.join(' · '))}` : ''),
+      const itemEls: El[] = [
+        iconDiv(src.icon, src.color, `<text_tag color='${src.color}'>${src.label}</text_tag> **${esc(truncate(oneLine(item.title), 36))}**`, 2),
       ];
-      if (item.detail) lines.push(esc(truncate(oneLine(item.detail), 90)));
-      els.push(md(lines.join('\n')));
+      if (subParts.length || item.detail) {
+        const desc = [
+          item.detail ? esc(truncate(oneLine(item.detail), 86)) : '',
+          subParts.length ? `<font color='grey'>${esc(subParts.join(' · '))}</font>` : '',
+        ].filter(Boolean).join('\n');
+        itemEls.push(md(desc, { text_size: 'notation' }));
+      }
       const btns: El[] = [];
-      if (item.url) btns.push(urlButton('去飞书 ↗', item.url));
-      btns.push(button('转任务卡', { action: 'deck.pa_mkcard', id: item.id }));
-      btns.push(button('取消关注', { action: 'deck.pa_dismiss', id: item.id }));
-      els.push(row(btns));
-    }
-    if (input.active.length > shown.length) {
-      els.push(md(`*另有 ${input.active.length - shown.length} 项，可在网页指挥台查看全部。*`));
+      if (item.url) btns.push(urlButton('去飞书', item.url, 'primary', { size: 'small' }));
+      btns.push(button('转任务卡', { action: 'deck.pa_mkcard', id: item.id }, 'default', { size: 'small' }));
+      btns.push(button('取消关注', { action: 'deck.pa_dismiss', id: item.id }, 'default', { size: 'small' }));
+      itemEls.push(row(btns, '4px 0px 0px 0px'));
+      els.push(bentoBox(itemEls, {
+        bg: isHighlight ? 'blue-50' : 'grey-50',
+        border: isHighlight ? 'blue-100' : 'grey-200',
+        padding: '10px 12px 10px 12px',
+        spacing: '4px',
+        margin: '0px 0px 8px 0px',
+      }));
     }
   }
 
-  // 3. Memory suggestions from Doubao Pro
+  // 5. Doubao Memory Suggestions (highlighted blue-50 strip)
   const sugs = input.memorySuggestions.slice(0, 2);
   if (sugs.length) {
-    els.push(hr(), md('**💡 豆姐建议记住（一键存入长期热记忆）**'));
+    els.push(sectionHeader('pin_outlined', 'violet', '豆姐建议记住', '一键存入 4000 字热记忆'));
     sugs.forEach((s, i) => {
-      els.push(md(`- ${esc(truncate(oneLine(s), 100))}`));
-      els.push(row([
-        button('记住', { action: 'deck.mem_sug_add', i }, 'primary'),
-        button('忽略', { action: 'deck.mem_sug_drop', i }),
-      ]));
+      els.push(bentoBox([
+        md(esc(truncate(oneLine(s), 100))),
+        row([
+          button('记住', { action: 'deck.mem_sug_add', i }, 'primary_filled', { size: 'small' }),
+          button('忽略', { action: 'deck.mem_sug_drop', i }, 'default', { size: 'small' }),
+        ], '4px 0px 0px 0px'),
+      ], { bg: 'violet-50', border: 'violet-100', padding: '10px 12px 10px 12px', margin: '0px 0px 8px 0px' }));
     });
   }
 
+  // 6. Full-width primary CTA + secondary navigation row (screenshot bottom bar)
+  els.push(button('立即深度重扫（豆包 Pro）', { action: 'deck.story_refresh' }, 'primary_filled', {
+    icon: 'time_outlined',
+    width: 'fill',
+    margin: '4px 0px 8px 0px',
+  }));
   const nav: El[] = [
-    button('立即重扫', { action: 'deck.story_refresh' }, 'primary'),
-    button('长期记忆', { action: 'deck.view', view: 'memory' }),
-    button('刷新卡片', { action: 'deck.view', view: 'story' }),
-    button('返回看板', { action: 'deck.view', view: 'board' }),
+    button('长期记忆', { action: 'deck.view', view: 'memory' }, 'default', { size: 'small' }),
+    button('刷新卡片', { action: 'deck.view', view: 'story' }, 'default', { size: 'small' }),
+    button('返回看板', { action: 'deck.view', view: 'board' }, 'default', { size: 'small' }),
   ];
-  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl));
-  els.push(hr(), row(nav));
+  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl, 'default', { size: 'small' }));
+  els.push(row(nav));
 
-  const hasHigh = input.active.some(x => x.priority === 'high' || x.source === 'meeting' || x.source === 'approval');
-  const title = opts.headline ?? `豆姐故事线 & 待处理（${input.active.length} 项）`;
-  return card(title, hasHigh ? 'red' : 'blue', els);
+  const title = (opts.headline ?? '豆姐故事线与待处理').replace(/^[✨📌✅\s]+/, '');
+  const tags: Array<{ text: string; color: string }> = [
+    { text: `故事线 ${stories.length}`, color: 'blue' },
+    { text: `待处理 ${input.active.length}`, color: input.active.length > 0 ? 'violet' : 'neutral' },
+  ];
+  return card(title, 'blue', els, {
+    subtitle: metaText,
+    icon: 'myai_colorful',
+    tags,
+  });
 }
 
 // ─── two-tier long-term memory + read-only repo memory (/deck mem) ──────────
@@ -485,15 +704,24 @@ export function memoryCard(
 ): Record<string, unknown> {
   const els: El[] = [];
   const pct = Math.min(100, Math.round((input.hot.used / (input.hot.limit || 4000)) * 100));
+  const repoTotal = input.repoMemories.reduce((n, r) => n + r.totalCount, 0);
 
-  // Search form right inside the Feishu card
+  // 1. KPI strip
+  els.push(kpiStrip([
+    { value: `${input.hot.used}/${input.hot.limit}`, label: `热记忆 (${pct}%)`, color: pct >= 85 ? 'violet' : 'blue' },
+    { value: `${input.archives.length} 周`, label: '按周冷归档', color: 'turquoise' },
+    { value: String(repoTotal), label: '仓库只读记忆', color: 'indigo' },
+  ]));
+
+  // 2. Search form (must be top-level inside body.elements)
   els.push({
     tag: 'form',
     name: 'mem_search',
     elements: [
-      { tag: 'input', name: 'query', width: 'fill', max_length: 120, placeholder: plain('跨热记忆、按周归档与跟踪仓库 .memory/ 深度查找…') },
+      { tag: 'input', name: 'query', width: 'fill', max_length: 120, placeholder: plain('输入关键词，跨热记忆、按周归档与跟踪仓库 .memory/ 深度查找…') },
       {
-        tag: 'button', name: 'go_search', type: 'default', text: plain('深度查找'),
+        tag: 'button', name: 'go_search', type: 'primary_filled', text: plain('深度查找'), size: 'small',
+        icon: stdIcon('search_outlined'),
         form_action_type: 'submit', behaviors: [{ type: 'callback', value: { action: 'deck.mem_search' } }],
       },
     ],
@@ -504,70 +732,100 @@ export function memoryCard(
     const archHits = input.searchHits?.archive ?? [];
     const repoHits = input.searchHits?.repo ?? [];
     const total = hotHits.length + archHits.length + repoHits.length;
-    els.push(hr(), md(`**深度回忆「${esc(truncate(input.query, 32))}」— 共找到 ${total} 条**`));
+    els.push(sectionHeader('search_outlined', 'violet', `深度回忆「${truncate(input.query, 24)}」`, `共命中 ${total} 条`));
     if (!total) {
-      els.push(md('没有在热记忆、按周归档或跟踪仓库 `.memory/` 中找到匹配记录。'));
+      els.push(bentoBox([
+        md('<font color=\'grey\'>没有在热记忆、按周归档或跟踪仓库 `.memory/` 中找到匹配记录。</font>'),
+      ], { bg: 'grey-50', border: 'grey-200', margin: '0px 0px 12px 0px' }));
     } else {
       if (hotHits.length) {
-        els.push(md('**热记忆命中**\n' + hotHits.slice(0, 4).map(x => `- ${esc(truncate(oneLine(x), 100))}`).join('\n')));
+        els.push(bentoBox([
+          iconDiv('pin_outlined', 'blue', '**热记忆命中**', 1),
+          md(hotHits.slice(0, 4).map(x => `- ${esc(truncate(oneLine(x), 100))}`).join('\n')),
+        ], { bg: 'blue-50', border: 'blue-100' }));
       }
       if (archHits.length) {
-        els.push(md('**按周冷归档命中**\n' + archHits.slice(0, 5).map(x => `- [${esc(x.week)}${x.date ? ` ${esc(x.date.slice(5))}` : ''}] ${esc(truncate(oneLine(x.text), 90))}`).join('\n')));
+        els.push(bentoBox([
+          iconDiv('calendar_outlined', 'turquoise', '**按周冷归档命中**', 1),
+          md(archHits.slice(0, 5).map(x => `- <font color='grey'>[${esc(x.week)}${x.date ? ` ${esc(x.date.slice(5))}` : ''}]</font> ${esc(truncate(oneLine(x.text), 90))}`).join('\n')),
+        ], { bg: 'grey-50', border: 'grey-200' }));
       }
       if (repoHits.length) {
-        els.push(md('**跟踪仓库 `.memory/` 命中（只读）**\n' + repoHits.slice(0, 5).map(x => `- [${esc(x.repoName)}/${esc(x.file)}] ${esc(truncate(oneLine(x.text), 90))}`).join('\n')));
+        els.push(bentoBox([
+          iconDiv('attachment_outlined', 'indigo', '**跟踪仓库 `.memory/` 命中（只读）**', 1),
+          md(repoHits.slice(0, 5).map(x => `- <font color='grey'>[${esc(x.repoName)}/${esc(x.file)}]</font> ${esc(truncate(oneLine(x.text), 90))}`).join('\n')),
+        ], { bg: 'grey-50', border: 'grey-200' }));
       }
     }
   } else {
-    // Quick-add hot memory form
+    // Quick-add hot memory form (top-level)
     els.push({
       tag: 'form',
       name: 'mem_add',
       elements: [
-        { tag: 'input', name: 'text', width: 'fill', max_length: 400, placeholder: plain('新增一条长期热记忆（核心对接人、敲定口径、长期约束…）') },
+        { tag: 'input', name: 'text', width: 'fill', max_length: 400, placeholder: plain('随手新增一条长期热记忆（核心对接人、敲定口径、长期约束…）') },
         {
-          tag: 'button', name: 'go_add', type: 'primary', text: plain('记住'),
+          tag: 'button', name: 'go_add', type: 'primary', text: plain('存入热记忆'), size: 'small',
+          icon: stdIcon('add_outlined'),
           form_action_type: 'submit', behaviors: [{ type: 'callback', value: { action: 'deck.mem_add' } }],
         },
       ],
     });
 
-    els.push(hr(), md(`**热记忆（${input.hot.used} / ${input.hot.limit} 字 · ${pct}% · 共 ${input.hot.entries.length} 条）**`));
+    els.push(sectionHeader('pin_outlined', 'blue', `热记忆（${input.hot.entries.length} 条）`, '每次串故事线自动带入'));
     if (!input.hot.entries.length) {
-      els.push(md('热记忆还是空的。在上方直接输入记住，或在 `/deck story` 里一键收录豆姐建议。'));
+      els.push(bentoBox([
+        md('<font color=\'grey\'>热记忆还是空的。在上方直接输入记住，或在 `/deck story` 里一键收录豆姐建议。</font>'),
+      ], { bg: 'grey-50', border: 'grey-200' }));
     } else {
       input.hot.entries.slice(0, 6).forEach((entry, idx) => {
-        els.push(md(`${idx + 1}. ${esc(truncate(oneLine(entry), 120))}`));
-        els.push(row([button('归档到本周', { action: 'deck.mem_archive', i: idx })]));
+        els.push(bentoBox([
+          md(`**${idx + 1}.** ${esc(truncate(oneLine(entry), 120))}`),
+          row([button('归档到本周', { action: 'deck.mem_archive', i: idx }, 'default', { size: 'small' })], '4px 0px 0px 0px'),
+        ], { bg: 'grey-50', border: 'grey-200', padding: '10px 12px 10px 12px' }));
       });
       if (input.hot.entries.length > 6) {
-        els.push(md(`*另有 ${input.hot.entries.length - 6} 条热记忆，可在网页版或搜索查看。*`));
+        els.push(md(`<font color='grey'>另有 ${input.hot.entries.length - 6} 条热记忆，可用上方搜索或在网页版查看。</font>`, { text_size: 'notation', margin: '0px 0px 8px 0px' }));
       }
     }
 
     if (input.archives.length) {
-      const weekStr = input.archives.slice(0, 6).map(w => `\`${w.week}\`(${w.count})`).join(' · ');
-      els.push(hr(), md(`**按周冷归档（共 ${input.archives.length} 周）**\n${weekStr}`));
+      const weekStr = input.archives.slice(0, 6).map(w => `\`${w.week}\` (${w.count})`).join(' · ');
+      els.push(bentoBox([
+        iconDiv('calendar_outlined', 'turquoise', `**按周冷归档（共 ${input.archives.length} 周）**`, 1),
+        md(weekStr, { text_size: 'notation' }),
+      ], { bg: 'grey-50', border: 'grey-200', padding: '10px 12px 10px 12px' }));
     }
 
     if (input.repoMemories.length) {
       const lines = input.repoMemories.slice(0, 4).map(r =>
-        `- **${esc(r.repoName)}**（${r.totalCount} 条索引，只读联动）`,
+        `- **${esc(r.repoName)}**（${r.totalCount} 条项目索引，只读联动）`,
       );
-      els.push(hr(), md(`**关联跟踪仓库记忆（只读，不反写仓库）**\n${lines.join('\n')}`));
+      els.push(bentoBox([
+        iconDiv('attachment_outlined', 'blue', '**关联跟踪仓库记忆（只读，绝不反写仓库）**', 1),
+        md(lines.join('\n')),
+      ], { bg: 'blue-50', border: 'blue-100', padding: '10px 12px 10px 12px' }));
     }
   }
 
+  els.push(button('返回故事线与待处理', { action: 'deck.view', view: 'story' }, 'primary_filled', {
+    icon: 'chat_outlined',
+    width: 'fill',
+    margin: '4px 0px 8px 0px',
+  }));
   const nav: El[] = [
-    button('故事线 & 待办', { action: 'deck.view', view: 'story' }, 'primary'),
-    ...(input.query ? [button('返回全部记忆', { action: 'deck.view', view: 'memory' })] : [button('刷新', { action: 'deck.view', view: 'memory' })]),
-    button('返回看板', { action: 'deck.view', view: 'board' }),
+    ...(input.query ? [button('查看全部记忆', { action: 'deck.view', view: 'memory' }, 'default', { size: 'small' })] : [button('刷新', { action: 'deck.view', view: 'memory' }, 'default', { size: 'small' })]),
+    button('返回看板', { action: 'deck.view', view: 'board' }, 'default', { size: 'small' }),
   ];
-  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl));
-  els.push(hr(), row(nav));
+  if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl, 'default', { size: 'small' }));
+  els.push(row(nav));
 
   const title = input.query
     ? `深度回忆 · ${truncate(input.query, 24)}`
-    : `长期记忆（${input.hot.used}/${input.hot.limit} 字）`;
-  return card(title, input.query ? 'purple' : 'turquoise', els);
+    : '长期记忆与深度回忆';
+  return card(title, input.query ? 'purple' : 'turquoise', els, {
+    subtitle: '4000 字热记忆 · 按周冷归档 · 跟踪仓库只读联动',
+    icon: 'todo_colorful',
+    tags: [{ text: `${input.hot.used}/${input.hot.limit} 字`, color: 'turquoise' }],
+  });
 }
