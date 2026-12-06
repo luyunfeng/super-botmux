@@ -1,4 +1,4 @@
-// One-shot default assistant prompt runner (agy / claude / codex) for context summaries.
+// One-shot assistant prompt runner (agy / doubao / claude / codex) for context summaries and Feishu digests.
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ export interface ResolvedAssistant {
 
 export const DEFAULT_ASSISTANT_MODEL: Record<Exclude<AssistantCli, 'off'>, string | undefined> = {
   agy: 'gemini-4-hydrogen-low',
+  doubao: '5',
   claude: undefined,
   codex: undefined,
 };
@@ -28,23 +29,40 @@ export function resolveAssistantSpec(cfg: DeckConfig): ResolvedAssistant | undef
   return { cli, ...(rawModel ? { model: rawModel } : {}) };
 }
 
+/** Resolve dedicated assistant for Feishu personal message AI digest (defaults to doubao / model 5). */
+export function resolveFeishuDigestSpec(cfg: DeckConfig): ResolvedAssistant | undefined {
+  const cli: AssistantCli = cfg.feishuDigest?.cli ?? 'doubao';
+  if (cli === 'off') return undefined;
+  const rawModel = cfg.feishuDigest?.model !== undefined
+    ? cfg.feishuDigest.model.trim()
+    : DEFAULT_ASSISTANT_MODEL[cli];
+  if (rawModel === 'off') return undefined;
+  return { cli, ...(rawModel ? { model: rawModel } : {}) };
+}
+
 function defaultResolveBin(name: string): string {
   const local = join(homedir(), '.local', 'bin', name);
   return existsSync(local) ? local : name;
 }
 
-/** Build the non-interactive CLI invocation for the configured default assistant. */
+/** Build the non-interactive CLI invocation for an assistant spec. */
 export function buildAssistantCommand(
   spec: ResolvedAssistant,
   prompt: string,
   resolveBin: (name: string) => string = defaultResolveBin,
-): { bin: string; args: string[] } {
+): { bin: string; args: string[]; env?: Record<string, string> } {
   const bin = resolveBin(spec.cli);
   if (spec.cli === 'agy') {
     const args = ['-p', prompt];
     if (spec.model) args.push('--model', spec.model);
     args.push('--disable-slash-commands', '--print-timeout', '25s', '--output-format', 'text');
     return { bin, args };
+  }
+  if (spec.cli === 'doubao') {
+    const args = ['-p', prompt];
+    if (spec.model) args.push('--model', spec.model);
+    args.push('--effort', 'low', '-C', '/tmp');
+    return { bin, args, env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' } };
   }
   if (spec.cli === 'claude') {
     const args = ['-p', prompt, '--no-session-persistence', '--output-format', 'text'];
@@ -58,6 +76,32 @@ export function buildAssistantCommand(
   return { bin, args };
 }
 
+/** Clean CLI-specific preamble lines (e.g. doubao's leading `{"type":"session",...}` JSON line). */
+export function cleanAssistantOutput(cli: Exclude<AssistantCli, 'off'>, raw: string): string {
+  let out = raw.trim();
+  if (cli === 'doubao') {
+    const lines = out.split(/\r?\n/);
+    while (lines.length && /^\s*\{"type"\s*:\s*"session"/.test(lines[0])) {
+      lines.shift();
+    }
+    out = lines.join('\n').trim();
+  }
+  return out;
+}
+
+async function runSpec(
+  exec: Exec,
+  spec: ResolvedAssistant | undefined,
+  prompt: string,
+  opts: { resolveBin?: (name: string) => string; timeoutMs?: number } = {},
+): Promise<string | undefined> {
+  if (!spec) return undefined;
+  const { bin, args, env } = buildAssistantCommand(spec, prompt, opts.resolveBin);
+  const res = await exec(bin, args, { cwd: '/tmp', timeoutMs: opts.timeoutMs ?? 30_000, ...(env ? { env } : {}) });
+  const out = cleanAssistantOutput(spec.cli, res.stdout);
+  return res.code === 0 && out ? out : undefined;
+}
+
 /** Execute a one-shot prompt via the configured default assistant. Never throws; returns undefined on failure or disabled. */
 export async function runAssistantPrompt(
   exec: Exec,
@@ -65,10 +109,15 @@ export async function runAssistantPrompt(
   prompt: string,
   opts: { resolveBin?: (name: string) => string; timeoutMs?: number } = {},
 ): Promise<string | undefined> {
-  const spec = resolveAssistantSpec(cfg);
-  if (!spec) return undefined;
-  const { bin, args } = buildAssistantCommand(spec, prompt, opts.resolveBin);
-  const res = await exec(bin, args, { cwd: '/tmp', timeoutMs: opts.timeoutMs ?? 30_000 });
-  const out = res.stdout.trim();
-  return res.code === 0 && out ? out : undefined;
+  return runSpec(exec, resolveAssistantSpec(cfg), prompt, opts);
+}
+
+/** Execute a one-shot prompt via the dedicated Feishu digest assistant (defaults to doubao). */
+export async function runFeishuDigestPrompt(
+  exec: Exec,
+  cfg: DeckConfig,
+  prompt: string,
+  opts: { resolveBin?: (name: string) => string; timeoutMs?: number } = {},
+): Promise<string | undefined> {
+  return runSpec(exec, resolveFeishuDigestSpec(cfg), prompt, { timeoutMs: 45_000, ...opts });
 }

@@ -181,8 +181,8 @@ export interface Store {
 
 export type Tone = 'snark' | 'plain';
 
-export type AssistantCli = 'agy' | 'claude' | 'codex' | 'off';
-export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'claude', 'codex', 'off'];
+export type AssistantCli = 'agy' | 'doubao' | 'claude' | 'codex' | 'off';
+export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'doubao', 'claude', 'codex', 'off'];
 
 /** `~/deck/config.json`. Every field has a default; see core/config.ts. */
 export interface DeckConfig {
@@ -201,6 +201,11 @@ export interface DeckConfig {
   assistant?: {
     cli: AssistantCli;
     /** Optional model override (e.g. `gemini-4-hydrogen-low` for agy). Empty/absent uses CLI default. */
+    model?: string;
+  };
+  /** Dedicated assistant for Feishu personal message AI digest (defaults to doubao / model 5). */
+  feishuDigest?: {
+    cli: AssistantCli;
     model?: string;
   };
   notify: {

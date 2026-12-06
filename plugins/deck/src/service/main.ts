@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { runAssistantPrompt } from '../core/assistant.js';
+import { runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
 import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig } from '../core/config.js';
 import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
@@ -127,7 +127,7 @@ async function main(): Promise<void> {
       '',
       body,
     ].join('\n');
-    const out = await runFlashPrompt(prompt);
+    const out = await runFeishuDigestPrompt(exec, config(), prompt);
     return out ? out.trim().slice(0, 600) : undefined;
   };
 

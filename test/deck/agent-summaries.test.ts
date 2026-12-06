@@ -4,8 +4,11 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildAssistantCommand,
+  cleanAssistantOutput,
   resolveAssistantSpec,
+  resolveFeishuDigestSpec,
   runAssistantPrompt,
+  runFeishuDigestPrompt,
 } from '../../plugins/deck/src/core/assistant.js';
 import { DEFAULT_CONFIG, setConfigValue } from '../../plugins/deck/src/core/config.js';
 import {
@@ -112,21 +115,42 @@ describe('default assistant config & runner', () => {
       args: ['exec', '--skip-git-repo-check', '-s', 'read-only', '-C', '/tmp', '总结一下'],
     });
 
+    expect(resolveFeishuDigestSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5' });
+    expect(buildAssistantCommand({ cli: 'doubao', model: '5' }, '归纳飞书消息', n => `/bin/${n}`)).toEqual({
+      bin: '/bin/doubao',
+      args: ['-p', '归纳飞书消息', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+      env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+    });
+    expect(cleanAssistantOutput('doubao', '{"type":"session","session_id":"123"}\n- 要点1\n- 要点2')).toBe('- 要点1\n- 要点2');
+
     expect(() => setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'vim')).toThrow();
+    expect(() => setConfigValue(DEFAULT_CONFIG, 'feishuDigest.cli', 'vim')).toThrow();
   });
 
   it('invokes exec with the configured default assistant and returns trimmed stdout', async () => {
-    const seen: Array<{ cmd: string; args: string[] }> = [];
-    const exec: Exec = async (cmd, args) => {
-      seen.push({ cmd, args });
+    const seen: Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined> }> = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      seen.push({ cmd, args, ...(opts?.env ? { env: opts.env } : {}) });
+      if (cmd.endsWith('/doubao')) {
+        return { code: 0, stdout: '{"type":"session","session_id":"99"}\n- 飞书要点\n', stderr: '' };
+      }
       return { code: 0, stdout: '  总结结果  \n', stderr: '' };
     };
     const out = await runAssistantPrompt(exec, DEFAULT_CONFIG, 'hello', { resolveBin: n => `/opt/${n}` });
     expect(out).toBe('总结结果');
-    expect(seen).toEqual([{
-      cmd: '/opt/agy',
-      args: ['-p', 'hello', '--model', 'gemini-4-hydrogen-low', '--disable-slash-commands', '--print-timeout', '25s', '--output-format', 'text'],
-    }]);
+    const fdOut = await runFeishuDigestPrompt(exec, DEFAULT_CONFIG, '归纳', { resolveBin: n => `/opt/${n}` });
+    expect(fdOut).toBe('- 飞书要点');
+    expect(seen).toEqual([
+      {
+        cmd: '/opt/agy',
+        args: ['-p', 'hello', '--model', 'gemini-4-hydrogen-low', '--disable-slash-commands', '--print-timeout', '25s', '--output-format', 'text'],
+      },
+      {
+        cmd: '/opt/doubao',
+        args: ['-p', '归纳', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+        env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+      },
+    ]);
   });
 
   it('ranks dev bots ahead of ops bots for dev repos and prefers ops bots for ops dirs', () => {

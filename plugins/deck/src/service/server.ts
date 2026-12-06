@@ -235,25 +235,25 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
       next.repos = absPaths(value, 'repos');
     } else if (key === 'ignoreRepos') {
       next.ignoreRepos = absPaths(value, 'ignoreRepos');
-    } else if (key === 'assistant') {
-      if (!isObj(value)) bad('assistant 必须是对象');
-      const cur = next.assistant ?? { cli: 'agy' as AssistantCli };
+    } else if (key === 'assistant' || key === 'feishuDigest') {
+      if (!isObj(value)) bad(`${key} 必须是对象`);
+      const cur = next[key] ?? { cli: (key === 'feishuDigest' ? 'doubao' : 'agy') as AssistantCli };
       const updated = { ...cur };
       for (const [ak, av] of Object.entries(value as Record<string, unknown>)) {
         if (ak === 'cli') {
           if (!isStr(av) || !(ASSISTANT_CLIS as readonly string[]).includes(av)) {
-            bad(`assistant.cli 只能是 ${ASSISTANT_CLIS.join('、')}`);
+            bad(`${key}.cli 只能是 ${ASSISTANT_CLIS.join('、')}`);
           }
           updated.cli = av as AssistantCli;
         } else if (ak === 'model') {
           if (av === null || av === '') delete updated.model;
           else if (isStr(av) && av.trim().length <= 80 && !/[\s\r\n\0]/.test(av.trim())) updated.model = av.trim();
-          else bad('assistant.model 格式不对（不能包含空白，长度不超过 80）');
+          else bad(`${key}.model 格式不对（不能包含空白，长度不超过 80）`);
         } else {
-          bad(`不允许修改 assistant.${ak}`);
+          bad(`不允许修改 ${key}.${ak}`);
         }
       }
-      next.assistant = updated;
+      next[key] = updated;
     } else if (key === 'notify') {
       if (!isObj(value)) bad('notify 必须是对象');
       for (const [nk, nv] of Object.entries(value as Record<string, unknown>)) {

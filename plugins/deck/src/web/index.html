@@ -557,11 +557,17 @@ function toast(msg, kind) {
 function showFatal() { S.fatal = true; $('#fatal').hidden = false; }
 const kindChip = k => '<span class="chip kind">' + esc(KIND_LABEL[k] || k || '其他') + '</span>';
 function kindOptions(sel) { return KINDS.map(k => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + KIND_LABEL[k] + '</option>').join(''); }
-const ASSISTANT_DEFAULT_MODEL = { agy: 'gemini-4-hydrogen-low', claude: '', codex: '', off: '' };
+const ASSISTANT_DEFAULT_MODEL = { agy: 'gemini-4-hydrogen-low', doubao: '5', claude: '', codex: '', off: '' };
 function assistantConfig() {
   const a = (S.config && S.config.assistant) || {};
   const cli = a.cli || 'agy';
-  const model = a.model !== undefined ? a.model : (cli === 'agy' ? ((S.config && S.config.notify && S.config.notify.summaryModel) || 'gemini-4-hydrogen-low') : '');
+  const model = a.model !== undefined ? a.model : (cli === 'agy' ? ((S.config && S.config.notify && S.config.notify.summaryModel) || 'gemini-4-hydrogen-low') : (ASSISTANT_DEFAULT_MODEL[cli] || ''));
+  return { cli, model: model || '' };
+}
+function feishuDigestConfig() {
+  const f = (S.config && S.config.feishuDigest) || {};
+  const cli = f.cli || 'doubao';
+  const model = f.model !== undefined ? f.model : (ASSISTANT_DEFAULT_MODEL[cli] || '');
   return { cli, model: model || '' };
 }
 function assistantLabel() {
@@ -1050,11 +1056,17 @@ function viewBots() {
   const dirs = (R.directories || []).filter(d => matchQ(q, d.name, d.path, d.note, d.bots.map(x => x.name).join(' ')));
 
   const asst = assistantConfig();
+  const fd = feishuDigestConfig();
   const cfg = S.config || {};
   const nCfg = cfg.notify || {};
   const feishuProf = nCfg.larkProfile || R.feishuChannelProfile || '未配置';
   const feishuGaps = (S.personal && S.personal.gaps) || [];
   const channelBot = (R.bots || []).find(b => b.isFeishuChannel);
+  const fdWho = fd.cli === 'off'
+    ? '已关闭（仅统计条数）'
+    : fd.cli === 'doubao'
+      ? ((channelBot ? channelBot.name + ' 引擎' : '飞书主通道引擎') + ' (doubao)')
+      : ('自定义引擎 (' + fd.cli + ')');
   const dutyRows = [
     {
       task: 'Agent 卡片「总结 / 批量总结」',
@@ -1065,10 +1077,13 @@ function viewBots() {
     },
     {
       task: '飞书消息「AI 归纳」',
-      who: asst.cli === 'off' ? '已关闭（仅统计条数）' : '指挥台默认总结助手（同上）',
-      engine: asst.cli === 'off' ? 'off' : (asst.cli + (asst.model ? ' · ' + asst.model : ' · 默认模型')),
-      scope: '把近期 @我 / 私聊 / 待办 / 审批浓缩成 3~5 条人话要点',
-      ctl: '<span class="chip kind">跟随上方默认引擎</span>',
+      who: fdWho,
+      engine: fd.cli === 'off' ? 'off' : (fd.cli + (fd.model ? ' · ' + fd.model : ' · 默认模型')),
+      scope: '把近期 @我 / 私聊 / 待办 / 审批浓缩成 3~5 条人话要点（独立配置，不占代码总结引擎）',
+      ctl: '<select data-change="fd-cli" style="width:auto;padding:3px 8px;font-size:12px">' +
+        [['doubao', '豆包 (doubao · 5)'], ['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭']]
+          .map(([k, l]) => '<option value="' + k + '"' + (fd.cli === k ? ' selected' : '') + '>' + l + '</option>').join('') +
+        '</select>',
     },
     {
       task: 'Agent 完成 / 卡住私聊提醒',
@@ -2058,6 +2073,11 @@ document.addEventListener('change', e => {
   const ch = t.dataset.change;
   if (!ch) return;
   if (ch === 'issues') { S.onlyIssues = t.checked; try { localStorage.setItem('deck.onlyIssues', t.checked ? '1' : '0'); } catch (x) { /* ignore */ } renderView(); }
+  else if (ch === 'fd-cli') {
+    const cli = t.value;
+    const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
+    patchConfig({ feishuDigest: { cli, model: defModel } }, { toast: cli === 'off' ? '已关闭飞书 AI 归纳' : '飞书 AI 归纳已切换为 ' + cli });
+  }
   else if (ch === 'ev-source') { S.events.source = t.value; renderView(); }
   else if (ch === 'ev-group') { S.events.group = t.value; loadEvents(false); }
   else if (ch === 'ev-card') { S.events.card = t.value; loadEvents(false); }
