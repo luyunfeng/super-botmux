@@ -497,7 +497,7 @@ const S = {
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
   openDetails: new Set(), draftDirty: false, screenBusy: false, opener: null,
-  sumBusy: new Set(), sumAllBusy: false,
+  sumBusy: new Set(), sumAllBusy: false, restartConfirm: '', restartBusy: false,
   watchDraft: '', watchBusy: false,
   theme: 'light', accent: 'indigo', screenWrap: true, screenLines: 120, screenTall: false,
 };
@@ -899,7 +899,7 @@ function viewOverview() {
   const afOpts = [['all', '全部 ' + allAgs.length], ['need', '需关注'], ['working', '工作中'], ['herdr', 'Herdr'], ['botmux', '飞书话题']];
   const agentsPanel = '<section class="panel" aria-label="现场 Agent">' +
     '<div class="ph"><h2>现场 Agent</h2><span class="src">悬浮卡片看前几轮总结 · 按活跃度排序</span>' +
-    '<div class="right"><button class="btn sm" data-act="ag-summarize-all"' + (S.sumAllBusy ? ' disabled' : '') + '>' + (S.sumAllBusy ? '正在批量总结…' : '一键总结全部') + '</button><div class="seg" role="group" aria-label="筛选 Agent">' +
+    '<div class="right"><button class="chip kind" type="button" data-act="settings-toggle" title="当前总结引擎，点击可在设置中切换（飞书机器人仅负责消息通道，不跑总结模型）">总结引擎：' + esc(assistantLabel()) + '</button><button class="btn sm" data-act="ag-summarize-all"' + (S.sumAllBusy ? ' disabled' : '') + '>' + (S.sumAllBusy ? '正在批量总结…' : '一键总结全部') + '</button><div class="seg" role="group" aria-label="筛选 Agent">' +
     afOpts.map(([k, l]) => '<button data-act="ag-filter" data-f="' + k + '" aria-pressed="' + (S.agentFilter === k) + '">' + l + '</button>').join('') +
     '</div></div></div>' +
     '<div class="pb">' + (agCards ? '<div class="agents">' + agCards + '</div>' : '<div class="empty">当前筛选下没有运行中的 Agent。</div>') + '</div></section>';
@@ -1549,7 +1549,14 @@ function renderSettings() {
     '<h3 class="sec-title">飞书提醒</h3>' + tog('notify.enabled', '开启私聊提醒', n.enabled) + tog('notify.onBlocked', 'Agent 卡住时提醒', n.onBlocked) + tog('notify.onTurnDone', 'Agent 完成一轮时提醒', n.onTurnDone) +
     '<label class="line"><span>每日战报时间</span><input type="time" data-cfg="notify.dailyRecapAt" value="' + esc(n.dailyRecapAt || '') + '"></label>' +
     '<h3 class="sec-title">关注目录 / 仓库</h3><div class="faint" style="font-size:11.5px;margin:-2px 0 6px">支持单个 git 仓库或父目录（自动递归扫描子仓库）</div>' + ((c.repos || []).length ? c.repos.map((r, i) => '<div class="line"><span class="mono ell" style="font-size:12px" title="' + esc(r) + '">' + esc(r) + '</span><button class="btn sm" data-act="cfg-repo-rm" data-i="' + i + '"' + (S.watchBusy ? ' disabled' : '') + '>移除</button></div>').join('') : '<div class="muted" style="font-size:12.5px">还没有手动添加的目录。</div>') +
-    '<div class="inline-confirm"><input id="cfg-repo" placeholder="/绝对路径/仓库或父目录"' + (S.watchBusy ? ' disabled' : '') + '><button class="btn" data-act="cfg-repo-add"' + (S.watchBusy ? ' disabled' : '') + '>添加</button></div>'
+    '<div class="inline-confirm"><input id="cfg-repo" placeholder="/绝对路径/仓库或父目录"' + (S.watchBusy ? ' disabled' : '') + '><button class="btn" data-act="cfg-repo-add"' + (S.watchBusy ? ' disabled' : '') + '>添加</button></div>' +
+    '<h3 class="sec-title">服务重启与客户端运维</h3><div class="faint" style="font-size:11.5px;margin:-2px 0 6px">支持网页端一键重启指挥台或全部机器人（保留活动会话），Herdr 仅安全重载配置不中断窗格</div>' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+      [['deck', '重启指挥台'], ['botmux', '重启全部机器人'], ['herdr-reload', '重载 Herdr 配置']].map(([k, l]) =>
+        '<button class="btn sm' + (S.restartConfirm === k ? ' danger' : '') + '" data-act="svc-restart" data-target="' + k + '"' + (S.restartBusy ? ' disabled' : '') + '>' +
+        (S.restartConfirm === k ? '再点一次确认' + l : l) + '</button>'
+      ).join('') +
+    '</div>'
     : '<div class="empty">正在读取配置…</div>');
 }
 async function patchConfig(patch, opts) {
@@ -1841,6 +1848,27 @@ const ACT = {
   },
   'cfg-repo-add'() { const inp = $('#cfg-repo'); return addWatchDir(inp ? inp.value : ''); },
   'cfg-repo-rm'(el) { const cur = (S.config && S.config.repos) || []; const target = cur[Number(el.dataset.i)]; if (target !== undefined) return removeWatchDir(target); },
+  async 'svc-restart'(el) {
+    const target = el.dataset.target;
+    if (!target || S.restartBusy) return;
+    if (target !== 'herdr-reload' && S.restartConfirm !== target) {
+      S.restartConfirm = target;
+      renderSettings();
+      return;
+    }
+    S.restartConfirm = '';
+    S.restartBusy = true;
+    renderSettings();
+    const r = await api('POST', '/api/service/restart', { target });
+    S.restartBusy = false;
+    renderSettings();
+    if (r) {
+      toast(r.message || '已触发重启');
+      if (target === 'deck') {
+        setTimeout(() => { refreshSnapshot(true); }, 3500);
+      }
+    }
+  },
   'watch-add'() { const inp = $('#br-watch-dir'); return addWatchDir(inp ? inp.value : S.watchDraft); },
   'watch-rm'(el) { return removeWatchDir(el.dataset.path); },
 };

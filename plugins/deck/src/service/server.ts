@@ -51,6 +51,7 @@ export interface DeckServerOptions {
   summarizeAgent?: (input: { agent: AgentView; screen?: string; events: DeckEvent[] }) => Promise<AgentSummary | undefined>;
   fetchPersonal?: () => Promise<PersonalFeishuSnapshot>;
   digestPersonal?: (snap: PersonalFeishuSnapshot) => Promise<string | undefined>;
+  restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   now?: () => number;
   tickMs?: number;
   disableLoop?: boolean;
@@ -611,6 +612,17 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       personal.digest = { text, updatedAt: now() };
       personalCache = personal;
       return sendJson(res, 200, { ok: true, digest: personal.digest, personal });
+    }
+
+    if (method === 'POST' && path === '/api/service/restart') {
+      if (!opts.restartService) throw new HttpError(503, 'restart_unavailable', '当前环境不支持网页端重启服务');
+      const body = await readJson(req);
+      const target = body.target;
+      if (target !== 'deck' && target !== 'botmux' && target !== 'herdr-reload') {
+        throw new HttpError(400, 'bad_target', 'target 只能是 deck、botmux 或 herdr-reload');
+      }
+      const out = await opts.restartService(target);
+      return sendJson(res, 202, { ok: true, target, message: out.message });
     }
 
     if (method === 'GET' && path === '/api/snapshot') return sendJson(res, 200, await snapshot());

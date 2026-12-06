@@ -343,3 +343,20 @@ describe('agent remote routes journal only on success', () => {
     expect(herdrCalls).toContainEqual(['keys', 'w1:p1', ['Enter']]);
   });
 });
+
+describe('service restart route', () => {
+  it('validates target and invokes injected restartService callback', async () => {
+    const seen: string[] = [];
+    const { call } = await boot({
+      restartService: async target => {
+        seen.push(target);
+        return { message: `restarting ${target}` };
+      },
+    });
+    expect((await call('/api/service/restart', { method: 'POST', body: { target: 'unknown' } })).status).toBe(400);
+    const ok = await call('/api/service/restart', { method: 'POST', body: { target: 'deck' } });
+    expect(ok.status).toBe(202);
+    expect(await ok.json()).toEqual({ ok: true, target: 'deck', message: 'restarting deck' });
+    expect(seen).toEqual(['deck']);
+  });
+});

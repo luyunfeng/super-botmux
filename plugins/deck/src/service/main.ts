@@ -1,4 +1,6 @@
 // Process entry of the deck plugin service. Wires real modules into startDeckServer.
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runAssistantPrompt } from '../core/assistant.js';
@@ -129,6 +131,39 @@ async function main(): Promise<void> {
     return out ? out.trim().slice(0, 600) : undefined;
   };
 
+  const restartService = async (target: 'deck' | 'botmux' | 'herdr-reload'): Promise<{ message: string }> => {
+    if (target === 'herdr-reload') {
+      const r = await exec('herdr', ['server', 'reload-config'], { timeoutMs: 8_000 });
+      if (r.code !== 0) {
+        const reason = (r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`;
+        throw new Error(`Herdr 重载配置失败：${reason}`);
+      }
+      return { message: '已重载 Herdr 客户端配置（不影响运行中窗格）' };
+    }
+    const localWrapper = join(homedir(), '.botmux', 'bin', 'botmux');
+    const botmuxBin = existsSync(localWrapper) ? localWrapper : (process.env.BOTMUX_BIN || 'botmux');
+    const args = target === 'deck' ? ['plugin', 'service', 'restart', 'deck'] : ['restart'];
+    // Delay slightly so the 202 HTTP response flushes before the service restarts itself.
+    const t = setTimeout(() => {
+      try {
+        const child = spawn(botmuxBin, args, {
+          detached: true,
+          stdio: 'ignore',
+          env: process.env,
+        });
+        child.unref();
+      } catch (err) {
+        console.error('[deck] service restart spawn failed:', (err as Error).message);
+      }
+    }, 350);
+    t.unref();
+    return {
+      message: target === 'deck'
+        ? '正在重启指挥台服务，约 3 秒后页面自动恢复…'
+        : '正在重启全部 botmux 机器人，活动会话会自动恢复…',
+    };
+  };
+
   server = await startDeckServer({
     port,
     host,
@@ -144,6 +179,7 @@ async function main(): Promise<void> {
     summarizeAgent,
     fetchPersonal,
     digestPersonal,
+    restartService,
     exec,
     loadConfig: config,
     saveConfig: cfg => saveConfig(deckHome, cfg),
