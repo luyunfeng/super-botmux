@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG: DeckConfig = {
     cli: 'doubao',
     model: '5',
   },
+  feishuWatchTags: ['on track'],
   botRoles: {},
   notify: {
     enabled: false,

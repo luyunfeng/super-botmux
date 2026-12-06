@@ -199,6 +199,45 @@ describe('fetchPersonalFeishu', () => {
           stderr: '',
         };
       }
+      if (args.includes('+feed-group-list')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { groups: [{ group_id: 'ofg_1', name: 'on track' }] },
+          }),
+          stderr: '',
+        };
+      }
+      if (args.includes('+feed-group-list-item')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { items: [{ feed_id: 'oc_proj1', chat_name: '产研干活群' }] },
+          }),
+          stderr: '',
+        };
+      }
+      if (args.includes('+chat-messages-list')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              messages: [
+                {
+                  message_id: 'm_tag1',
+                  sender: { name: 'Bob' },
+                  content: JSON.stringify({ text: '清单里再加一个上线日期' }),
+                  create_time: String(now - 600_000),
+                },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      }
       return { code: 0, stdout: '{}', stderr: '' };
     };
 
@@ -233,16 +272,31 @@ describe('fetchPersonalFeishu', () => {
     expect(snap.meetings).toHaveLength(1);
     expect(snap.meetings[0].topic).toBe('编辑锁评审会');
     expect(snap.meetings[0].todos).toEqual(['确认任务级编辑锁边界并同步前端']);
+    expect(snap.tagGroups).toHaveLength(1);
+    expect(snap.tagGroups[0].chatName).toBe('产研干活群');
+    expect(snap.tagGroups[0].messages[0].text).toBe('清单里再加一个上线日期');
     expect(snap.gaps).toEqual([
       { area: '个人待办', reason: 'missing scope', missingScope: 'task:task:read' },
     ]);
 
-    // Triage parsing, persistent dismiss across future scans, and restore
+    // Triage parsing (storyline + actions), persistent dismiss across future scans, and restore
     const tmp = mkdtempSync(join(tmpdir(), 'deck-pa-'));
     try {
       const parsed = parsePersonalTriageOutput(
         JSON.stringify({
           digest: '- 会议遗留：确认编辑锁边界',
+          storyline: [
+            {
+              id: 'story:lock',
+              topic: '任务级编辑锁方案',
+              status: 'waiting',
+              summary: '评审会敲定只锁任务级，待补齐未保存覆盖策略',
+              timeline: ['12-03 评审会确认不做节点级锁', '12-04 产研群讨论上线日期'],
+              nextStep: '同步前端并确认未保存处理逻辑',
+              sources: ['on track · 产研干活群', '编辑锁评审会'],
+              url: 'https://feishu.cn/docx/doc_note_1',
+            },
+          ],
           items: [
             { id: 'meeting:mtg_1:0', source: 'meeting', title: '确认任务级编辑锁边界', who: '编辑锁评审会', priority: 'high' },
             { id: 'at:m_at1', source: 'at', title: '回复发版时间确认', who: 'Alice', priority: 'medium' },
@@ -252,14 +306,18 @@ describe('fetchPersonalFeishu', () => {
         now,
       );
       expect(parsed?.items).toHaveLength(2);
+      expect(parsed?.storyline).toHaveLength(1);
+      expect(parsed?.storyline[0].topic).toBe('任务级编辑锁方案');
       expect(parsed?.items[0].url).toBe('https://feishu.cn/docx/doc_note_1');
       expect(parsed?.items[1].url).toContain('m_at1');
 
-      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now);
+      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now, parsed!.storyline);
       dismissPersonalAction(tmp, 'at:m_at1', now + 1000);
-      // Re-scanning later must keep dismissed item hidden
-      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now + 2000);
-      let vis = visiblePersonalActions(loadPersonalActionsState(tmp));
+      // Re-scanning later must keep dismissed item hidden while preserving storyline
+      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now + 2000, parsed!.storyline);
+      let st = loadPersonalActionsState(tmp);
+      let vis = visiblePersonalActions(st);
+      expect(st.storyline).toHaveLength(1);
       expect(vis.active.map(x => x.id)).toEqual(['meeting:mtg_1:0']);
       expect(vis.dismissed.map(x => x.id)).toEqual(['at:m_at1']);
 

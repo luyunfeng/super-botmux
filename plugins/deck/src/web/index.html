@@ -236,6 +236,14 @@ button.chip:hover { border-color: var(--border-strong); color: var(--fg); }
 .bot-card .bsum { font-size: 12.5px; color: var(--fg); line-height: 1.5; }
 .bot-card .bf { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 .bot-edit { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
+.story-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 10px; padding-top: 8px; }
+.story-card { border: 1px solid var(--border); border-radius: 9px; padding: 12px 13px; background: var(--surface-muted); display: grid; gap: 6px; align-content: start; min-width: 0; }
+.story-card .sh { display: flex; gap: 8px; align-items: center; justify-content: space-between; min-width: 0; }
+.story-card .st { font-weight: 650; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.story-card .ss { font-size: 12.5px; color: var(--fg); line-height: 1.5; }
+.story-card ul { margin: 2px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; display: grid; gap: 2px; }
+.story-card .sn { font-size: 12px; color: var(--st-need); background: var(--st-need-soft); border-radius: 6px; padding: 4px 8px; }
+.story-card .sf { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
 @media (max-width: 960px) { .hub-flow { grid-template-columns: minmax(0, 1fr); } .hub-arrow { transform: rotate(90deg); } }
 
 /* agent cards grid ("现场 Agent") */
@@ -493,7 +501,7 @@ const S = {
   recap7d: null,
   links: null,
   roster: null, editBotId: '', showCfgJson: false,
-  personal: null, personalActions: { active: [], dismissed: [], updatedAt: 0, engine: '', running: false },
+  personal: null, personalActions: { active: [], dismissed: [], storyline: [], updatedAt: 0, engine: '', running: false },
   personalBusy: false, digestBusy: false, triageBusy: false, showDismissed: false, inboxTab: 'all',
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
@@ -1009,8 +1017,18 @@ function viewOverview() {
     : '';
 
   let digestBody = '';
+  const tagGroups = ((P && P.tagGroups) || []).filter(g => matchQ(q, g.tagName, g.chatName, (g.messages || []).map(x => x.text).join(' ')));
   const meetList = ((P && P.meetings) || []).filter(m => matchQ(q, m.topic, m.excerpt, (m.todos || []).join(' ')));
-  if (S.digestTab === 'meeting') {
+  if (S.digestTab === 'tags') {
+    digestBody = tagGroups.length
+      ? tagGroups.slice(0, 8).map(g =>
+          '<div class="dg"><div class="h"><span class="pill p-work">' + esc(g.tagName) + '</span><b>' + esc(g.chatName) + '</b><span class="chip num">' + (g.messages || []).length + ' 条</span></div>' +
+          ((g.messages && g.messages.length)
+            ? g.messages.slice(0, 3).map(m => '<p>• <b>' + esc(m.sender || '群成员') + '</b>：' + esc(m.text) + '</p>').join('')
+            : '<p class="faint">近 72 小时暂无新发言</p>') +
+          '<div class="foot">' + (g.messages && g.messages[0] && g.messages[0].url ? '<a class="btn sm" href="' + esc(g.messages[0].url) + '" target="_blank" rel="noopener">打开群消息 ↗</a>' : '') + '</div></div>').join('')
+      : '<div class="empty">' + (P ? '暂未匹配到飞书标签群（可在「机器人分工」页设置盯防标签名，默认 on track）。' : '正在拉取飞书标签群…') + '</div>';
+  } else if (S.digestTab === 'meeting') {
     digestBody = meetList.length
       ? meetList.slice(0, 6).map(m =>
           '<div class="dg"><div class="h"><span class="pill p-work">会议</span><b>' + esc(m.topic) + '</b>' +
@@ -1070,12 +1088,36 @@ function viewOverview() {
     '<button class="btn sm" data-act="personal-digest"' + (S.digestBusy ? ' disabled' : '') + '>' + (S.digestBusy ? '归纳中…' : 'AI 归纳') + '</button>' +
     '<button class="btn sm" data-act="personal-refresh"' + (S.personalBusy ? ' disabled' : '') + '>' + (S.personalBusy ? '刷新中…' : '刷新') + '</button>' +
     '<div class="seg" role="tablist">' +
+    '<button role="tab" data-act="dg-tab" data-d="tags" aria-selected="' + (S.digestTab === 'tags') + '">标签群 ' + tagGroups.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="meeting" aria-selected="' + (S.digestTab === 'meeting') + '">会议 ' + meetList.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="at" aria-selected="' + (S.digestTab === 'at') + '">@我 ' + atList.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="dm" aria-selected="' + (S.digestTab === 'dm') + '">私聊 ' + dmList.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="todo" aria-selected="' + (S.digestTab === 'todo') + '">待办 ' + todoItems.length + '</button>' +
     '<button role="tab" data-act="dg-tab" data-d="feishu" aria-selected="' + (S.digestTab === 'feishu') + '">话题 ' + feishuAgs.length + '</button>' +
     '</div></div></div><div class="pb">' + aiDigestBox + digestBody + gapNotice + '</div></section>';
+
+  const stories = ((PA && PA.storyline) || []).filter(st => matchQ(q, st.topic, st.summary, (st.timeline || []).join(' '), (st.sources || []).join(' ')));
+  const ST_LABEL = { active: '推进中', waiting: '待确认', done: '已对齐' };
+  const ST_PILL = { active: 'p-work', waiting: 'p-need', done: 'p-ok' };
+  const watchTagsText = (((S.config && S.config.feishuWatchTags) || (P && P.watchTags) || ['on track'])).join(' / ');
+  const storyPanel = '<section class="panel" aria-label="上班故事线">' +
+    '<div class="ph"><h2>上班故事线</h2><span class="src">把标签群（' + esc(watchTagsText) + '）、会议纪要、私聊、@我与本地代码按事件串成脉络</span>' +
+    '<div class="right">' +
+    (PA.updatedAt ? '<span class="faint" style="font-size:12px">' + esc((PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)) + '</span>' : '') +
+    '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在串故事线…' : '刷新故事线') + '</button></div></div>' +
+    '<div class="pb">' + (stories.length
+      ? '<div class="story-grid">' + stories.map(st =>
+          '<article class="story-card">' +
+          '<div class="sh"><span class="st" title="' + esc(st.topic) + '">' + esc(st.topic) + '</span><span class="pill ' + (ST_PILL[st.status] || 'p-work') + '">' + esc(ST_LABEL[st.status] || '推进中') + '</span></div>' +
+          '<div class="ss">' + esc(st.summary) + '</div>' +
+          (st.timeline && st.timeline.length ? '<ul>' + st.timeline.map(line => '<li>' + esc(line) + '</li>').join('') + '</ul>' : '') +
+          (st.nextStep ? '<div class="sn">👉 下一步：' + esc(st.nextStep) + '</div>' : '') +
+          '<div class="sf">' + (st.sources || []).map(src => '<span class="chip">' + esc(src) + '</span>').join('') +
+          (st.url ? '<a class="btn sm" style="margin-left:auto" href="' + esc(st.url) + '" target="_blank" rel="noopener">去飞书 ↗</a>' : '') +
+          '</div></article>'
+        ).join('') + '</div>'
+      : '<div class="empty">' + (S.triageBusy || PA.running ? '正在串起你的标签群、会议纪要、私聊与本地研发故事线…' : '点右上角「刷新故事线」即可让豆包引擎把你最近的会议、标签群和开发进展串成脉络。') + '</div>') +
+    '</div></section>';
 
   const primaryBots = ((S.roster && S.roster.bots) || []).filter(b => b.tier !== 'legacy');
   const rosterStrip = primaryBots.length
@@ -1095,7 +1137,7 @@ function viewOverview() {
       '</div></div></section>'
     : '';
 
-  return '<div class="cockpit">' + briefHTML + '<div class="row">' + inboxPanel + tlPanel + '</div>' + agentsPanel + rosterStrip + '<div class="row">' + progressPanel + digestPanel + '</div></div>';
+  return '<div class="cockpit">' + briefHTML + '<div class="row">' + inboxPanel + tlPanel + '</div>' + storyPanel + agentsPanel + rosterStrip + '<div class="row">' + progressPanel + digestPanel + '</div></div>';
 }
 
 /* ───────────── render: bot roster & directory mapping ───────────── */
@@ -1149,11 +1191,11 @@ function viewBots() {
            '<label style="display:inline-flex;gap:5px;align-items:center;font-size:12px"><input type="checkbox" data-cfg="notify.onBlocked"' + (nCfg.onBlocked ? ' checked' : '') + '>卡住</label>',
     },
     {
-      task: '个人飞书数据聚合（日历 / @我 / 私聊 / 待办 / 审批）',
+      task: '个人飞书数据聚合（标签群 / 会议 / 日历 / @我 / 私聊 / 待办 / 审批）',
       who: (channelBot ? channelBot.name : feishuProf) + ' 应用通道（你的个人身份）',
       engine: 'lark-cli --profile ' + feishuProf + ' --as user',
-      scope: feishuGaps.length ? ('待补权限：' + feishuGaps.map(g => g.area).join('、')) : '6 项数据源全部联通，每 5 分钟后台缓存刷新',
-      ctl: '<span class="pill ' + (feishuGaps.length ? 'p-need' : 'p-ok') + '">' + (feishuGaps.length ? feishuGaps.length + ' 项待授权' : '全部联通') + '</span>',
+      scope: feishuGaps.length ? ('待补权限：' + feishuGaps.map(g => g.area).join('、')) : '全部联通，重点盯防飞书标签：' + ((cfg.feishuWatchTags || ['on track']).join('、')),
+      ctl: '<div style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap"><input id="bots-watch-tags" style="width:140px;padding:3px 7px;font-size:12px" value="' + esc((cfg.feishuWatchTags || ['on track']).join(', ')) + '" placeholder="on track"><button class="btn sm" data-act="bots-tags-save">保存标签</button></div>',
     },
     {
       task: '卡片一键派活（Herdr 新开窗格）',
@@ -2056,6 +2098,12 @@ const ACT = {
     await patchConfig({ assistant: { model: model || null } }, { toast: model ? '已设置默认模型：' + model : '已恢复助手默认模型' });
     renderView();
     if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
+  },
+  async 'bots-tags-save'() {
+    const inp = $('#bots-watch-tags');
+    const tags = (inp ? inp.value : '').split(/[,，]/).map(x => x.trim()).filter(Boolean);
+    await patchConfig({ feishuWatchTags: tags }, { toast: tags.length ? '已更新盯防标签：' + tags.join('、') : '已清空盯防标签' });
+    renderView();
   },
   'cfg-repo-add'() { const inp = $('#cfg-repo'); return addWatchDir(inp ? inp.value : ''); },
   'cfg-repo-rm'(el) { const cur = (S.config && S.config.repos) || []; const target = cur[Number(el.dataset.i)]; if (target !== undefined) return removeWatchDir(target); },

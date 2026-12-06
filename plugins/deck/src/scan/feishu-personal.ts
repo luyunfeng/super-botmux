@@ -39,10 +39,18 @@ export interface PersonalMeetingItem {
   todos?: string[];
 }
 
+export interface PersonalTagGroup {
+  tagName: string;
+  chatId: string;
+  chatName: string;
+  messages: PersonalMessageItem[];
+}
+
 export interface PersonalFeishuSnapshot {
   at: number;
   profile: string;
   ownerName?: string;
+  watchTags?: string[];
   timeline: PersonalTimelineItem[];
   atMe: PersonalMessageItem[];
   dms: PersonalMessageItem[];
@@ -50,6 +58,7 @@ export interface PersonalFeishuSnapshot {
   tasks: PersonalTimelineItem[];
   approvals: PersonalTimelineItem[];
   meetings: PersonalMeetingItem[];
+  tagGroups: PersonalTagGroup[];
   gaps: Array<{ area: string; reason: string; missingScope?: string }>;
   digest?: { text: string; updatedAt: number };
 }
@@ -145,6 +154,7 @@ export async function fetchPersonalFeishu(
   exec: Exec,
   profile: string,
   now = Date.now(),
+  watchTags: string[] = ['on track'],
 ): Promise<PersonalFeishuSnapshot> {
   const gaps: PersonalFeishuSnapshot['gaps'] = [];
   const timeline: PersonalTimelineItem[] = [];
@@ -154,6 +164,7 @@ export async function fetchPersonalFeishu(
   const tasks: PersonalTimelineItem[] = [];
   const approvals: PersonalTimelineItem[] = [];
   const meetings: PersonalMeetingItem[] = [];
+  const tagGroups: PersonalTagGroup[] = [];
 
   const env = {
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
@@ -190,8 +201,10 @@ export async function fetchPersonalFeishu(
   const calStart = bjIsoNoMs(dayStart);
   const calEnd = bjIsoNoMs(dayStart + 48 * HOUR);
   const msgSince = bjIsoNoMs(now - 48 * HOUR);
+  const tagMsgSince = bjIsoNoMs(now - 72 * HOUR);
   const vcSince = bjIsoNoMs(now - 7 * 24 * HOUR);
   const vcEnd = bjIsoNoMs(now);
+  const normalizedTags = watchTags.map(t => t.trim()).filter(Boolean);
 
   await Promise.all([
     // 1. Calendar (today + tomorrow)
@@ -428,6 +441,60 @@ export async function fetchPersonalFeishu(
       }
       for (const m of byId.values()) meetings.push(m);
     })(),
+
+    // 8. Tagged high-signal groups (e.g. Feishu sidebar tag "on track") — captures full context even without @me
+    (async () => {
+      if (!normalizedTags.length) return;
+      const listReply = await callLark('飞书标签群', ['im', '+feed-group-list']);
+      if (!listReply) return;
+      const wanted = new Set(normalizedTags.map(t => t.toLowerCase()));
+      const matched = rowsOf(listReply, ['groups', 'feed_groups', 'items']).filter(g => {
+        const name = String(g.name ?? '').trim().toLowerCase();
+        return name && wanted.has(name);
+      });
+      for (const grp of matched.slice(0, 4)) {
+        const gid = String(grp.group_id ?? grp.id ?? '').trim();
+        const tagName = String(grp.name ?? '').trim();
+        if (!gid) continue;
+        const itemsReply = await callLark(`标签「${tagName}」`, ['im', '+feed-group-list-item', '--feed-group-id', gid]);
+        if (!itemsReply) continue;
+        const chats = rowsOf(itemsReply, ['items', 'feed_group_items']).slice(0, 8);
+        for (const ch of chats) {
+          const chatId = String(ch.feed_id ?? ch.chat_id ?? '').trim();
+          const chatName = truncate(oneLine(String(ch.chat_name ?? ch.name ?? chatId)), 50);
+          if (!chatId) continue;
+          const msgReply = await callLark(`群消息(${chatName})`, [
+            'im', '+chat-messages-list',
+            '--chat-id', chatId,
+            '--start', tagMsgSince,
+            '--page-size', '15',
+            '--no-reactions',
+          ], 15_000);
+          const msgs: PersonalMessageItem[] = [];
+          if (msgReply) {
+            for (const r of rowsOf(msgReply, ['messages', 'items'])) {
+              if (!r.message_id || r.deleted) continue;
+              const text = extractText(r.content ?? r.body?.content);
+              if (!text) continue;
+              const ts = parseTs(r.create_time) ?? now;
+              msgs.push({
+                id: String(r.message_id),
+                bucket: 'at',
+                chatId,
+                sender: senderName(r) || '群成员',
+                text: truncate(text, 180),
+                ts,
+                deadlineAt: inferDeadline(text, ts),
+                needsReply: NEEDS_REPLY_RE.test(text),
+                url: messageUrl(r),
+              });
+            }
+          }
+          msgs.sort((a, b) => b.ts - a.ts);
+          tagGroups.push({ tagName, chatId, chatName, messages: msgs });
+        }
+      }
+    })(),
   ]);
 
   timeline.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
@@ -436,5 +503,19 @@ export async function fetchPersonalFeishu(
   flags.sort((a, b) => b.ts - a.ts);
   meetings.sort((a, b) => (b.startAt ?? 0) - (a.startAt ?? 0));
 
-  return { at: now, profile, ...(ownerName ? { ownerName } : {}), timeline, atMe, dms, flags, tasks, approvals, meetings, gaps };
+  return {
+    at: now,
+    profile,
+    ...(ownerName ? { ownerName } : {}),
+    watchTags: normalizedTags,
+    timeline,
+    atMe,
+    dms,
+    flags,
+    tasks,
+    approvals,
+    meetings,
+    tagGroups,
+    gaps,
+  };
 }

@@ -8,6 +8,23 @@ import { oneLine, truncate } from './text.js';
 
 export type PersonalActionSource = 'meeting' | 'at' | 'dm' | 'task' | 'approval';
 export type PersonalActionPriority = 'high' | 'medium' | 'low';
+export type StoryStatus = 'active' | 'waiting' | 'done';
+
+export interface PersonalStoryEntry {
+  id: string;
+  topic: string;
+  status: StoryStatus;
+  summary: string;
+  timeline: string[];
+  nextStep?: string;
+  sources: string[];
+  url?: string;
+}
+
+export interface DevStoryContext {
+  agents: Array<{ title: string; brief?: string; repo?: string; branch?: string; status: string }>;
+  recentCommits: string[];
+}
 
 export interface PersonalActionItem {
   id: string;
@@ -33,11 +50,13 @@ export interface PersonalActionsState {
   updatedAt: number;
   engine?: string;
   items: PersonalActionItem[];
+  storyline: PersonalStoryEntry[];
   dismissed: Record<string, DismissedActionMeta>;
 }
 
 const VALID_SOURCES = new Set<PersonalActionSource>(['meeting', 'at', 'dm', 'task', 'approval']);
 const VALID_PRIOS = new Set<PersonalActionPriority>(['high', 'medium', 'low']);
+const VALID_STORY_STATUS = new Set<StoryStatus>(['active', 'waiting', 'done']);
 const MAX_DISMISSED = 400;
 
 export function personalActionsPath(deckHome: string): string {
@@ -46,10 +65,11 @@ export function personalActionsPath(deckHome: string): string {
 
 export function loadPersonalActionsState(deckHome: string): PersonalActionsState {
   const path = personalActionsPath(deckHome);
-  if (!existsSync(path)) return { updatedAt: 0, items: [], dismissed: {} };
+  if (!existsSync(path)) return { updatedAt: 0, items: [], storyline: [], dismissed: {} };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<PersonalActionsState>;
     const items = Array.isArray(raw.items) ? raw.items.filter(x => x && typeof x.id === 'string' && typeof x.title === 'string') : [];
+    const storyline = Array.isArray(raw.storyline) ? raw.storyline.filter(x => x && typeof x.topic === 'string') : [];
     const dismissed = raw.dismissed && typeof raw.dismissed === 'object' && !Array.isArray(raw.dismissed)
       ? raw.dismissed
       : {};
@@ -57,10 +77,11 @@ export function loadPersonalActionsState(deckHome: string): PersonalActionsState
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
       ...(typeof raw.engine === 'string' ? { engine: raw.engine } : {}),
       items,
+      storyline,
       dismissed,
     };
   } catch {
-    return { updatedAt: 0, items: [], dismissed: {} };
+    return { updatedAt: 0, items: [], storyline: [], dismissed: {} };
   }
 }
 
@@ -157,13 +178,23 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
   return out;
 }
 
-/** Build the structured prompt sent to the Feishu triage engine (doubao CLI). */
-export function buildPersonalTriagePrompt(snap: PersonalFeishuSnapshot): string {
+/** Build the structured prompt sent to the Feishu triage engine (doubao CLI) — fuses tagged groups, meetings, @me, DMs, tasks, approvals & local dev progress into a work storyline + action inbox. */
+export function buildPersonalTriagePrompt(snap: PersonalFeishuSnapshot, dev?: DevStoryContext): string {
   const owner = snap.ownerName || '我';
   const sections: string[] = [];
 
+  if (snap.tagGroups?.length) {
+    sections.push(`【飞书重点标签群（${(snap.watchTags || ['on track']).join(' / ')}）近期讨论】`);
+    for (const g of snap.tagGroups.slice(0, 8)) {
+      const msgLines = g.messages.slice(0, 10).map(m => {
+        const tm = new Date(m.ts + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ');
+        return `    · [at:${m.id}] ${tm} ${m.sender || '群成员'}: ${m.text} url=${m.url ?? ''}`;
+      });
+      sections.push(`- [标签:${g.tagName}] 群《${g.chatName}》(${g.messages.length}条近72h消息)${msgLines.length ? '\n' + msgLines.join('\n') : ''}`);
+    }
+  }
   if (snap.meetings.length) {
-    sections.push('【近期视频会议与纪要/妙记】');
+    sections.push('\n【近期视频会议与纪要/妙记】');
     for (const m of snap.meetings.slice(0, 6)) {
       const dateStr = m.startAt ? new Date(m.startAt + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ') : '';
       const todoText = m.todos?.length ? `\n  纪要待办: ${m.todos.join(' | ')}` : '';
@@ -195,15 +226,22 @@ export function buildPersonalTriagePrompt(snap: PersonalFeishuSnapshot): string 
       sections.push(`- [${a.id}] ${a.title} url=${a.url ?? ''}`);
     }
   }
+  if (dev && (dev.agents.length || dev.recentCommits.length)) {
+    sections.push('\n【本机近期研发与 Agent 进展】');
+    for (const a of dev.agents.slice(0, 8)) {
+      sections.push(`- [Herdr/${a.status}] ${a.title}${a.repo ? ` (${a.repo}${a.branch ? '@' + a.branch : ''})` : ''}${a.brief ? `：${a.brief}` : ''}`);
+    }
+    for (const c of dev.recentCommits.slice(0, 8)) {
+      sections.push(`- [git] ${c}`);
+    }
+  }
 
   return [
-    `你是 ${owner} 的专属个人飞书与会议待办管家（豆姐）。不要调用任何外部工具，直接根据下方原始飞书消息和会议纪要，帮 ${owner} 提炼真正需要处理/回复/跟进的待办清单（最多 15 条，按重要紧急程度排序）。`,
-    '严格过滤纯闲聊、机器人自动播报、已完结或不需要本人干活的消息；重点保留：',
-    `1. 会议里明确留给 ${owner} 的事情、要拍板的方案、要改的逻辑（source="meeting"）；`,
-    '2. 群里 @我 或私聊里别人找我确认、帮忙、评审、催进度的事（source="at" 或 "dm"）；',
-    '3. 待审批（source="approval"）与未完成飞书待办（source="task"）。',
+    `你是 ${owner} 的专属个人工作管家（豆姐）。不要调用任何外部工具，直接结合下方「重点标签群讨论、近期视频会议纪要、跨群@我、私聊、待办/审批、本机研发进展」，输出两件事：`,
+    `一、上班故事线（storyline，3~6条）：把分散在会议、标签群、私聊和本地代码里的同一件事/同一条项目线索串起来，讲清来龙去脉、当前卡在哪、下一步是什么；`,
+    `二、待处理事项清单（items，最多15条，按重要紧急排序）：严格过滤纯闲聊与机器人播报，重点保留会议里留给 ${owner} 的事（source="meeting"）、别人找我确认/催进度的事（source="at"|"dm"）、待审批（source="approval"）与飞书待办（source="task"）。`,
     '严格只输出一个合法 JSON 对象，不要 markdown 代码块，不要开场白：',
-    '{"digest":"3~5条人话总览，用\\n分隔，每条-开头","items":[{"id":"沿用方括号里的原始ID如 at:om_xxx 或 meeting:xxx:1","source":"meeting|at|dm|task|approval","title":"<=24字动词开头说清要干嘛","who":"谁找我或哪场会议","detail":"一句话补充原话背景或具体要求","due":"截止时间没有就留空","priority":"high|medium|low","url":"原样保留对应的url没有就留空"}]}',
+    '{"digest":"3~5条人话总览，用\\n分隔，每条-开头","storyline":[{"id":"story:简短英文slug","topic":"<=18字项目或事件线索名","status":"active|waiting|done","summary":"1~2句人话讲清整件事的来龙去脉与现状","timeline":["MM-DD 会议/群里定了什么","MM-DD 谁私聊或代码推进到哪"],"nextStep":"下一步要干嘛，没有就留空","sources":["标签群名或会议名或Herdr"],"url":"最相关的飞书链接没有就留空"}],"items":[{"id":"沿用方括号里的原始ID如 at:om_xxx 或 meeting:xxx:1","source":"meeting|at|dm|task|approval","title":"<=24字动词开头说清要干嘛","who":"谁找我或哪场会议","detail":"一句话补充原话背景或具体要求","due":"截止时间没有就留空","priority":"high|medium|low","url":"原样保留对应的url没有就留空"}]}',
     '',
     sections.join('\n'),
   ].join('\n');
@@ -214,7 +252,7 @@ export function parsePersonalTriageOutput(
   raw: string,
   snap: PersonalFeishuSnapshot,
   now = Date.now(),
-): { digest?: string; items: PersonalActionItem[] } | undefined {
+): { digest?: string; items: PersonalActionItem[]; storyline: PersonalStoryEntry[] } | undefined {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const s = cleaned.indexOf('{');
   const e = cleaned.lastIndexOf('}');
@@ -231,6 +269,9 @@ export function parsePersonalTriageOutput(
   for (const m of snap.meetings) if (m.url) urlById.set(`meeting:${m.id}`, m.url);
   for (const m of snap.atMe) if (m.url) urlById.set(`at:${m.id}`, m.url);
   for (const m of snap.dms) if (m.url) urlById.set(`dm:${m.id}`, m.url);
+  for (const g of snap.tagGroups ?? []) {
+    for (const m of g.messages) if (m.url) urlById.set(`at:${m.id}`, m.url);
+  }
   for (const t of snap.tasks) if (t.url) urlById.set(t.id, t.url);
   for (const a of snap.approvals) if (a.url) urlById.set(a.id, a.url);
 
@@ -265,8 +306,36 @@ export function parsePersonalTriageOutput(
     });
   }
 
+  const rawStories = Array.isArray(parsed.storyline) ? parsed.storyline : [];
+  const storyline: PersonalStoryEntry[] = [];
+  for (const r of rawStories.slice(0, 8)) {
+    if (!r || typeof r !== 'object') continue;
+    const row = r as Record<string, unknown>;
+    const topic = typeof row.topic === 'string' ? truncate(oneLine(row.topic), 36) : '';
+    const summary = typeof row.summary === 'string' ? truncate(oneLine(row.summary), 220) : '';
+    if (!topic || !summary) continue;
+    const status = VALID_STORY_STATUS.has(row.status as StoryStatus) ? (row.status as StoryStatus) : 'active';
+    const timeline = Array.isArray(row.timeline)
+      ? row.timeline.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())).map(x => truncate(oneLine(x), 120)).slice(0, 5)
+      : [];
+    const sources = Array.isArray(row.sources)
+      ? row.sources.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())).map(x => truncate(oneLine(x), 36)).slice(0, 4)
+      : [];
+    const url = typeof row.url === 'string' && /^https?:\/\//.test(row.url.trim()) ? row.url.trim() : undefined;
+    storyline.push({
+      id: typeof row.id === 'string' && row.id.trim() ? truncate(row.id.trim(), 48) : stableId('meeting', topic),
+      topic,
+      status,
+      summary,
+      timeline,
+      ...(typeof row.nextStep === 'string' && row.nextStep.trim() ? { nextStep: truncate(oneLine(row.nextStep), 120) } : {}),
+      sources,
+      ...(url ? { url } : {}),
+    });
+  }
+
   const digest = typeof parsed.digest === 'string' && parsed.digest.trim() ? parsed.digest.trim().slice(0, 600) : undefined;
-  return { ...(digest ? { digest } : {}), items };
+  return { ...(digest ? { digest } : {}), items, storyline };
 }
 
 export function saveTriagedPersonalActions(
@@ -274,12 +343,14 @@ export function saveTriagedPersonalActions(
   items: PersonalActionItem[],
   engine: string | undefined,
   now = Date.now(),
+  storyline?: PersonalStoryEntry[],
 ): PersonalActionsState {
   const prev = loadPersonalActionsState(deckHome);
   const next: PersonalActionsState = {
     updatedAt: now,
     ...(engine ? { engine } : {}),
     items,
+    storyline: storyline !== undefined ? storyline : prev.storyline,
     dismissed: prev.dismissed,
   };
   return savePersonalActionsState(deckHome, next);

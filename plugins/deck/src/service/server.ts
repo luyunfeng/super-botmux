@@ -23,7 +23,9 @@ import {
   restorePersonalAction,
   saveTriagedPersonalActions,
   visiblePersonalActions,
+  type DevStoryContext,
   type PersonalActionItem,
+  type PersonalStoryEntry,
 } from '../core/personal-actions.js';
 import { configPath } from '../core/config.js';
 import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
@@ -61,7 +63,10 @@ export interface DeckServerOptions {
   summarizeAgent?: (input: { agent: AgentView; screen?: string; events: DeckEvent[] }) => Promise<AgentSummary | undefined>;
   fetchPersonal?: () => Promise<PersonalFeishuSnapshot>;
   digestPersonal?: (snap: PersonalFeishuSnapshot) => Promise<string | undefined>;
-  triagePersonal?: (snap: PersonalFeishuSnapshot) => Promise<{ digest?: string; items: PersonalActionItem[]; engine?: string } | undefined>;
+  triagePersonal?: (
+    snap: PersonalFeishuSnapshot,
+    dev?: DevStoryContext,
+  ) => Promise<{ digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; engine?: string } | undefined>;
   restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   now?: () => number;
   tickMs?: number;
@@ -246,6 +251,9 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
       next.repos = absPaths(value, 'repos');
     } else if (key === 'ignoreRepos') {
       next.ignoreRepos = absPaths(value, 'ignoreRepos');
+    } else if (key === 'feishuWatchTags') {
+      if (!isStrArr(value) || value.length > 20) bad('feishuWatchTags 必须是标签名字符串数组（最多 20 个）');
+      next.feishuWatchTags = (value as string[]).map(x => oneLine(x).trim().slice(0, 40)).filter(Boolean);
     } else if (key === 'assistant' || key === 'feishuDigest') {
       if (!isObj(value)) bad(`${key} 必须是对象`);
       const cur = next[key] ?? { cli: (key === 'feishuDigest' ? 'doubao' : 'agy') as AssistantCli };
@@ -324,6 +332,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     return {
       active,
       dismissed,
+      storyline: st.storyline ?? [],
       updatedAt: st.updatedAt,
       engine: st.engine,
       running: Boolean(triageInflight),
@@ -363,9 +372,29 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     triageInflight = (async () => {
       const snap = await loadPersonal(forceFetch);
       if (!snap) return;
-      let triaged: { digest?: string; items: PersonalActionItem[]; engine?: string } | undefined;
+      let devCtx: DevStoryContext | undefined;
+      try {
+        const deckSnap = opts.engine.current();
+        if (deckSnap) {
+          devCtx = {
+            agents: deckSnap.agents.slice(0, 8).map(a => ({
+              title: a.summary?.title || a.name || a.title,
+              ...(a.summary?.brief ? { brief: a.summary.brief } : {}),
+              ...(a.repo ? { repo: a.repo.split('/').pop() } : {}),
+              ...(a.branch ? { branch: a.branch } : {}),
+              status: a.status,
+            })),
+            recentCommits: deckSnap.branches
+              .filter(b => b.subject)
+              .sort((a, b) => b.lastCommitAt - a.lastCommitAt)
+              .slice(0, 8)
+              .map(b => `${b.repoName}@${b.name}: ${b.subject}`),
+          };
+        }
+      } catch { /* best effort dev context */ }
+      let triaged: { digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; engine?: string } | undefined;
       if (opts.triagePersonal) {
-        try { triaged = await opts.triagePersonal(snap); } catch (err) {
+        try { triaged = await opts.triagePersonal(snap, devCtx); } catch (err) {
           console.error('[deck] personal triage failed:', (err as Error).message);
         }
       }
@@ -373,7 +402,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
         ? triaged.items
         : buildFallbackPersonalActions(snap, now());
       const engine = triaged?.engine ?? '规则兜底';
-      saveTriagedPersonalActions(opts.deckHome, items, engine, now());
+      saveTriagedPersonalActions(opts.deckHome, items, engine, now(), triaged?.storyline);
       if (triaged?.digest && personalCache) {
         personalCache.digest = { text: triaged.digest, updatedAt: now() };
       }

@@ -218,6 +218,8 @@ export interface DeckConfig {
     cli: AssistantCli;
     model?: string;
   };
+  /** Feishu sidebar feed-group tag names watched proactively by the personal triage engine (e.g. `['on track']`). */
+  feishuWatchTags?: string[];
   /** Division-of-labor metadata keyed by bot larkAppId (single source of truth in ~/deck/config.json). */
   botRoles?: Record<string, BotRoleNote>;
   notify: {

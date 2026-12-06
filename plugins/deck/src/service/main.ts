@@ -7,7 +7,7 @@ import { resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } fr
 import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig } from '../core/config.js';
 import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
-import { buildPersonalTriagePrompt, parsePersonalTriageOutput } from '../core/personal-actions.js';
+import { buildPersonalTriagePrompt, parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
@@ -112,8 +112,10 @@ async function main(): Promise<void> {
   const feishu = createFeishuHandlers({ store, engine, herdr, config, webUrl });
   const notifier = createNotifier({ exec, config, store, statePath: join(deckHome, 'state', 'notify.json'), webUrl, summarize });
   const fetchPersonal = (): Promise<PersonalFeishuSnapshot> => {
-    const profile = config().notify.larkProfile || 'default';
-    return fetchPersonalFeishu(exec, profile);
+    const cfg = config();
+    const profile = cfg.notify.larkProfile || 'default';
+    const watchTags = cfg.feishuWatchTags ?? ['on track'];
+    return fetchPersonalFeishu(exec, profile, Date.now(), watchTags);
   };
   const digestPersonal = async (snap: PersonalFeishuSnapshot): Promise<string | undefined> => {
     const atLines = snap.atMe.slice(0, 12).map(m => `- [@我] ${m.sender || '群成员'}: ${m.text}`);
@@ -132,15 +134,15 @@ async function main(): Promise<void> {
     return out ? out.trim().slice(0, 600) : undefined;
   };
 
-  const triagePersonal = async (snap: PersonalFeishuSnapshot) => {
+  const triagePersonal = async (snap: PersonalFeishuSnapshot, dev?: DevStoryContext) => {
     const cfg = config();
     const spec = resolveFeishuDigestSpec(cfg);
     if (!spec) return undefined;
-    const hasData = snap.meetings.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length;
+    const hasData = snap.meetings.length || snap.tagGroups.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length;
     const engine = `${spec.cli}${spec.model ? ` · ${spec.model}` : ''}`;
-    if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], engine };
-    const prompt = buildPersonalTriagePrompt(snap);
-    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 65_000 });
+    if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], engine };
+    const prompt = buildPersonalTriagePrompt(snap, dev);
+    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 75_000 });
     if (!out) return undefined;
     const parsed = parsePersonalTriageOutput(out, snap);
     if (!parsed) return undefined;
