@@ -50,7 +50,7 @@ export function buildAssistantCommand(
   spec: ResolvedAssistant,
   prompt: string,
   resolveBin: (name: string) => string = defaultResolveBin,
-): { bin: string; args: string[]; env?: Record<string, string> } {
+): { bin: string; args: string[]; env?: Record<string, string>; input?: string } {
   const bin = resolveBin(spec.cli);
   if (spec.cli === 'agy') {
     const args = ['-p', prompt];
@@ -59,10 +59,10 @@ export function buildAssistantCommand(
     return { bin, args };
   }
   if (spec.cli === 'doubao') {
-    const args = ['-p', prompt];
+    const args = ['-p', '-'];
     if (spec.model) args.push('--model', spec.model);
     args.push('--effort', 'low', '-C', '/tmp');
-    return { bin, args, env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' } };
+    return { bin, args, env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' }, input: prompt };
   }
   if (spec.cli === 'claude') {
     const args = ['-p', prompt, '--no-session-persistence', '--output-format', 'text'];
@@ -96,10 +96,19 @@ async function runSpec(
   opts: { resolveBin?: (name: string) => string; timeoutMs?: number } = {},
 ): Promise<string | undefined> {
   if (!spec) return undefined;
-  const { bin, args, env } = buildAssistantCommand(spec, prompt, opts.resolveBin);
-  const res = await exec(bin, args, { cwd: '/tmp', timeoutMs: opts.timeoutMs ?? 30_000, ...(env ? { env } : {}) });
+  const { bin, args, env, input } = buildAssistantCommand(spec, prompt, opts.resolveBin);
+  const res = await exec(bin, args, {
+    cwd: '/tmp',
+    timeoutMs: opts.timeoutMs ?? 30_000,
+    ...(env ? { env } : {}),
+    ...(input !== undefined ? { input } : {}),
+  });
   const out = cleanAssistantOutput(spec.cli, res.stdout);
-  return res.code === 0 && out ? out : undefined;
+  if (res.code !== 0 || !out) {
+    console.error(`[deck] assistant(${spec.cli}) failed: code=${res.code} outLen=${out.length} err=${res.stderr.trim().slice(0, 140)}`);
+    return undefined;
+  }
+  return out;
 }
 
 /** Execute a one-shot prompt via the configured default assistant. Never throws; returns undefined on failure or disabled. */

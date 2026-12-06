@@ -118,8 +118,9 @@ describe('default assistant config & runner', () => {
     expect(resolveFeishuDigestSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5' });
     expect(buildAssistantCommand({ cli: 'doubao', model: '5' }, '归纳飞书消息', n => `/bin/${n}`)).toEqual({
       bin: '/bin/doubao',
-      args: ['-p', '归纳飞书消息', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+      args: ['-p', '-', '--model', '5', '--effort', 'low', '-C', '/tmp'],
       env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+      input: '归纳飞书消息',
     });
     expect(cleanAssistantOutput('doubao', '{"type":"session","session_id":"123"}\n- 要点1\n- 要点2')).toBe('- 要点1\n- 要点2');
 
@@ -128,9 +129,9 @@ describe('default assistant config & runner', () => {
   });
 
   it('invokes exec with the configured default assistant and returns trimmed stdout', async () => {
-    const seen: Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined> }> = [];
+    const seen: Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined>; input?: string }> = [];
     const exec: Exec = async (cmd, args, opts) => {
-      seen.push({ cmd, args, ...(opts?.env ? { env: opts.env } : {}) });
+      seen.push({ cmd, args, ...(opts?.env ? { env: opts.env } : {}), ...(opts?.input !== undefined ? { input: opts.input } : {}) });
       if (cmd.endsWith('/doubao')) {
         return { code: 0, stdout: '{"type":"session","session_id":"99"}\n- 飞书要点\n', stderr: '' };
       }
@@ -147,8 +148,9 @@ describe('default assistant config & runner', () => {
       },
       {
         cmd: '/opt/doubao',
-        args: ['-p', '归纳', '--model', '5', '--effort', 'low', '-C', '/tmp'],
+        args: ['-p', '-', '--model', '5', '--effort', 'low', '-C', '/tmp'],
         env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+        input: '归纳',
       },
     ]);
   });

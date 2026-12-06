@@ -380,6 +380,11 @@ export async function fetchPersonalFeishu(
           const id = String(r.meeting_id ?? r.id ?? '').trim();
           const item = byId.get(id);
           if (!item) continue;
+          if (typeof r.topic === 'string' && r.topic.trim()) item.topic = truncate(oneLine(r.topic), 80);
+          const st = parseTs(r.start_time);
+          const et = parseTs(r.end_time);
+          if (st) item.startAt = st;
+          if (et) item.endAt = et;
           const noteId = String(r.note_id ?? r.note?.note_id ?? '').trim();
           const minTok = String(r.minute_token ?? r.recording?.minute_token ?? r.minute?.token ?? '').trim();
           if (noteId) item.noteId = noteId;
@@ -388,19 +393,26 @@ export async function fetchPersonalFeishu(
           if (typeof link === 'string' && link) item.url = link;
         }
       }
-      // Fetch AI meeting notes (preferred, auto-shared with participants) for up to 5 recent meetings
-      const withNotes = [...byId.values()].filter(m => m.noteId).slice(0, 5);
-      for (const m of withNotes) {
+      // Fetch AI meeting notes in parallel (up to 4 latest meetings)
+      const withNotes = [...byId.values()].filter(m => m.noteId).slice(0, 4);
+      await Promise.all(withNotes.map(async m => {
         const noteReply = await callLark('会议纪要', ['note', '+detail', '--note-id', m.noteId!]);
-        if (!noteReply) break; // stop immediately if missing vc:note:read scope
+        if (!noteReply) return;
         const data = (noteReply.data ?? noteReply) as Row;
         const docToken = String(data.note_doc_token ?? data.note?.note_doc_token ?? '').trim();
-        const docUrl = data.note_doc_url ?? data.url;
+        const docUrl = data.note_doc_url ?? data.note?.note_doc_url ?? data.url;
         if (typeof docUrl === 'string' && docUrl) m.url = docUrl;
         else if (docToken && !m.url) m.url = `https://feishu.cn/docx/${encodeURIComponent(docToken)}`;
         if (docToken) {
           const docReply = await callLark('纪要正文', ['docs', '+fetch', '--doc', docToken, '--doc-format', 'markdown'], 20_000);
-          const md = String(docReply?.data?.markdown ?? docReply?.data?.content ?? docReply?.markdown ?? '').trim();
+          const md = String(
+            docReply?.data?.document?.content ??
+            docReply?.data?.document?.markdown ??
+            docReply?.data?.markdown ??
+            docReply?.data?.content ??
+            docReply?.markdown ??
+            '',
+          ).trim();
           if (md) {
             m.excerpt = md.slice(0, 2200);
             const todos = md
@@ -412,7 +424,7 @@ export async function fetchPersonalFeishu(
             if (todos.length) m.todos = todos;
           }
         }
-      }
+      }));
       // Fallback: batch fetch minutes AI todos/summary for meetings without note_doc_token
       const needMin = [...byId.values()].filter(m => !m.excerpt && m.minuteToken).slice(0, 4);
       if (needMin.length) {
@@ -459,10 +471,10 @@ export async function fetchPersonalFeishu(
         const itemsReply = await callLark(`标签「${tagName}」`, ['im', '+feed-group-list-item', '--feed-group-id', gid]);
         if (!itemsReply) continue;
         const chats = rowsOf(itemsReply, ['items', 'feed_group_items']).slice(0, 8);
-        for (const ch of chats) {
+        await Promise.all(chats.map(async ch => {
           const chatId = String(ch.feed_id ?? ch.chat_id ?? '').trim();
           const chatName = truncate(oneLine(String(ch.chat_name ?? ch.name ?? chatId)), 50);
-          if (!chatId) continue;
+          if (!chatId) return;
           const msgReply = await callLark(`群消息(${chatName})`, [
             'im', '+chat-messages-list',
             '--chat-id', chatId,
@@ -492,7 +504,7 @@ export async function fetchPersonalFeishu(
           }
           msgs.sort((a, b) => b.ts - a.ts);
           tagGroups.push({ tagName, chatId, chatName, messages: msgs });
-        }
+        }));
       }
     })(),
   ]);

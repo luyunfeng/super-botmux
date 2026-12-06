@@ -142,10 +142,13 @@ async function main(): Promise<void> {
     const engine = `${spec.cli}${spec.model ? ` · ${spec.model}` : ''}`;
     if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], engine };
     const prompt = buildPersonalTriagePrompt(snap, dev);
-    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 75_000 });
+    const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 90_000 });
     if (!out) return undefined;
     const parsed = parsePersonalTriageOutput(out, snap);
-    if (!parsed) return undefined;
+    if (!parsed) {
+      console.error(`[deck] personal triage parse failed (len=${out.length})`);
+      return undefined;
+    }
     return { ...parsed, engine };
   };
 

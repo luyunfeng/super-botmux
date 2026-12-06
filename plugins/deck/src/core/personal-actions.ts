@@ -185,54 +185,54 @@ export function buildPersonalTriagePrompt(snap: PersonalFeishuSnapshot, dev?: De
 
   if (snap.tagGroups?.length) {
     sections.push(`【飞书重点标签群（${(snap.watchTags || ['on track']).join(' / ')}）近期讨论】`);
-    for (const g of snap.tagGroups.slice(0, 8)) {
-      const msgLines = g.messages.slice(0, 10).map(m => {
+    for (const g of snap.tagGroups.slice(0, 6)) {
+      const msgLines = g.messages.slice(0, 6).map(m => {
         const tm = new Date(m.ts + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ');
-        return `    · [at:${m.id}] ${tm} ${m.sender || '群成员'}: ${m.text} url=${m.url ?? ''}`;
+        return `    · [at:${m.id}] ${tm} ${m.sender || '群成员'}: ${truncate(m.text, 100)} url=${m.url ?? ''}`;
       });
       sections.push(`- [标签:${g.tagName}] 群《${g.chatName}》(${g.messages.length}条近72h消息)${msgLines.length ? '\n' + msgLines.join('\n') : ''}`);
     }
   }
   if (snap.meetings.length) {
     sections.push('\n【近期视频会议与纪要/妙记】');
-    for (const m of snap.meetings.slice(0, 6)) {
+    for (const m of snap.meetings.slice(0, 4)) {
       const dateStr = m.startAt ? new Date(m.startAt + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ') : '';
-      const todoText = m.todos?.length ? `\n  纪要待办: ${m.todos.join(' | ')}` : '';
-      const excerpt = m.excerpt ? `\n  纪要摘录: ${oneLine(m.excerpt).slice(0, 700)}` : '';
+      const todoText = m.todos?.length ? `\n  纪要待办: ${m.todos.slice(0, 5).join(' | ')}` : '';
+      const excerpt = m.excerpt ? `\n  纪要摘录: ${oneLine(m.excerpt).slice(0, 420)}` : '';
       sections.push(`- [meeting:${m.id}] ${dateStr} 《${m.topic}》 url=${m.url ?? ''}${todoText}${excerpt}`);
     }
   }
   if (snap.atMe.length) {
     sections.push('\n【近 48h 跨群 @我】');
-    for (const m of snap.atMe.slice(0, 20)) {
-      sections.push(`- [at:${m.id}] ${m.sender || '群成员'}: ${m.text} url=${m.url ?? ''}`);
+    for (const m of snap.atMe.slice(0, 12)) {
+      sections.push(`- [at:${m.id}] ${m.sender || '群成员'}: ${truncate(m.text, 100)} url=${m.url ?? ''}`);
     }
   }
   if (snap.dms.length) {
     sections.push('\n【近 48h 私聊】');
-    for (const m of snap.dms.slice(0, 18)) {
-      sections.push(`- [dm:${m.id}] ${m.partner || m.sender || '私聊'}: ${m.text} url=${m.url ?? ''}`);
+    for (const m of snap.dms.slice(0, 10)) {
+      sections.push(`- [dm:${m.id}] ${m.partner || m.sender || '私聊'}: ${truncate(m.text, 100)} url=${m.url ?? ''}`);
     }
   }
   if (snap.tasks.length) {
     sections.push('\n【飞书未完成待办】');
-    for (const t of snap.tasks.slice(0, 10)) {
+    for (const t of snap.tasks.slice(0, 8)) {
       sections.push(`- [${t.id}] ${t.title} url=${t.url ?? ''}`);
     }
   }
   if (snap.approvals.length) {
     sections.push('\n【待审批】');
-    for (const a of snap.approvals.slice(0, 8)) {
+    for (const a of snap.approvals.slice(0, 6)) {
       sections.push(`- [${a.id}] ${a.title} url=${a.url ?? ''}`);
     }
   }
   if (dev && (dev.agents.length || dev.recentCommits.length)) {
     sections.push('\n【本机近期研发与 Agent 进展】');
-    for (const a of dev.agents.slice(0, 8)) {
-      sections.push(`- [Herdr/${a.status}] ${a.title}${a.repo ? ` (${a.repo}${a.branch ? '@' + a.branch : ''})` : ''}${a.brief ? `：${a.brief}` : ''}`);
+    for (const a of dev.agents.slice(0, 5)) {
+      sections.push(`- [Herdr/${a.status}] ${a.title}${a.repo ? ` (${a.repo}${a.branch ? '@' + a.branch : ''})` : ''}${a.brief ? `：${truncate(a.brief, 80)}` : ''}`);
     }
-    for (const c of dev.recentCommits.slice(0, 8)) {
-      sections.push(`- [git] ${c}`);
+    for (const c of dev.recentCommits.slice(0, 5)) {
+      sections.push(`- [git] ${truncate(c, 90)}`);
     }
   }
 
