@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildFallbackPersonalActions,
+  buildPersonalTriagePrompt,
   dismissPersonalAction,
   loadPersonalActionsState,
   parsePersonalTriageOutput,
@@ -325,6 +326,148 @@ describe('fetchPersonalFeishu', () => {
       vis = visiblePersonalActions(loadPersonalActionsState(tmp));
       expect(vis.active.map(x => x.id)).toEqual(['meeting:mtg_1:0', 'at:m_at1']);
       expect(buildFallbackPersonalActions(snap, now).length).toBeGreaterThanOrEqual(3);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('merges same-thread and same-flat-group messages into one action item with group name and sibling dismiss', () => {
+    const now = Date.parse('2026-12-09T17:30:00+08:00');
+    const snap = {
+      at: now,
+      profile: 'doujie',
+      ownerName: '陆云烽',
+      watchTags: ['on track'],
+      timeline: [],
+      atMe: [
+        {
+          id: 'om_89',
+          bucket: 'at' as const,
+          chatId: 'oc_topic_group',
+          chatName: '财务AI工作台 mew',
+          threadId: 'omt_state_machine',
+          sender: '王立佳',
+          text: '请按最新状态机修改文档 wording，怕AI改错',
+          ts: now - 60_000,
+          needsReply: true,
+          url: 'https://applink.feishu.cn/client/thread/open?open_chat_id=oc_topic_group&open_thread_id=omt_state_machine&thread_position=89',
+        },
+        {
+          id: 'om_87',
+          bucket: 'at' as const,
+          chatId: 'oc_topic_group',
+          chatName: '财务AI工作台 mew',
+          threadId: 'omt_state_machine',
+          sender: '王立佳',
+          text: '待确认是否仅自动执行中状态不能删除？',
+          ts: now - 120_000,
+          needsReply: true,
+          url: 'https://applink.feishu.cn/client/thread/open?open_chat_id=oc_topic_group&open_thread_id=omt_state_machine&thread_position=87',
+        },
+        {
+          id: 'om_ppe',
+          bucket: 'at' as const,
+          chatId: 'oc_topic_group',
+          chatName: '财务AI工作台 mew',
+          threadId: 'omt_ppe_perm',
+          sender: '王立佳',
+          text: '请排查侯永飞PPE权限打不开',
+          ts: now - 180_000,
+          needsReply: true,
+          url: 'https://applink.feishu.cn/client/thread/open?open_chat_id=oc_topic_group&open_thread_id=omt_ppe_perm&thread_position=0',
+        },
+        {
+          id: 'om_flat_2',
+          bucket: 'at' as const,
+          chatId: 'oc_flat_group',
+          chatName: '发版沟通群',
+          sender: '马盛康',
+          text: '请拍板是否明天上会回归？',
+          ts: now - 30_000,
+          needsReply: true,
+          url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_flat_group&position=122',
+        },
+        {
+          id: 'om_flat_1',
+          bucket: 'at' as const,
+          chatId: 'oc_flat_group',
+          chatName: '发版沟通群',
+          sender: '游奕航',
+          text: '本期改动1万行，请确认今晚还上不上？',
+          ts: now - 90_000,
+          needsReply: true,
+          url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_flat_group&position=121',
+        },
+      ],
+      dms: [],
+      flags: [],
+      tasks: [],
+      approvals: [],
+      meetings: [],
+      tagGroups: [],
+      gaps: [],
+    };
+
+    // 1. Prompt pre-groups the 5 messages into 3 conversation blocks (same thread merged, flat group merged, distinct thread separate)
+    const prompt = buildPersonalTriagePrompt(snap);
+    expect(prompt).toContain('《财务AI工作台 mew》');
+    expect(prompt).toContain('《发版沟通群》');
+    expect(prompt).toContain('[at:om_89]');
+    expect(prompt).not.toContain('[at:om_87]');
+    expect(prompt).toContain('[at:om_ppe]');
+    expect(prompt).toContain('[at:om_flat_2]');
+    expect(prompt).not.toContain('[at:om_flat_1]');
+
+    // 2. Fallback consolidates into 3 items (1 per thread / flat group) with group names
+    const fallback = buildFallbackPersonalActions(snap, now);
+    expect(fallback).toHaveLength(3);
+    const stateMachineFb = fallback.find(x => x.id === 'at:om_89');
+    expect(stateMachineFb?.who).toBe('财务AI工作台 mew · 王立佳');
+    expect(stateMachineFb?.mergedIds).toEqual(['at:om_89', 'at:om_87']);
+    const flatFb = fallback.find(x => x.id === 'at:om_flat_2');
+    expect(flatFb?.who).toBe('发版沟通群 · 马盛康、游奕航');
+
+    // 3. Parse-time hard-merge catches LLM splitting same thread or same flat group
+    const parsed = parsePersonalTriageOutput(
+      JSON.stringify({
+        digest: '- 状态机口径与发版确认',
+        storyline: [],
+        items: [
+          { id: 'at:om_89', source: 'at', title: '按最新状态机改文档wording', who: '王立佳', detail: '按最新状态机修改文档措辞', priority: 'high' },
+          { id: 'at:om_87', source: 'at', title: '确认可删除状态口径', who: '王立佳', detail: '是否仅自动执行中不能删除', priority: 'medium' },
+          { id: 'at:om_ppe', source: 'at', title: '排查侯永飞PPE权限', who: '王立佳', detail: '已开权限但打不开', priority: 'medium' },
+          { id: 'at:om_flat_1', source: 'at', title: '确认今晚是否上线', who: '游奕航', detail: '1万行改动是否今晚上', priority: 'medium' },
+          { id: 'at:om_flat_2', source: 'at', title: '拍板明天上会回归', who: '马盛康', detail: '建议明天上会充分回归', priority: 'high' },
+        ],
+      }),
+      snap,
+      now,
+    );
+    expect(parsed?.items).toHaveLength(3);
+    const mergedState = parsed!.items.find(x => x.id === 'at:om_89');
+    expect(mergedState?.who).toBe('财务AI工作台 mew · 王立佳');
+    expect(mergedState?.detail).toContain('按最新状态机修改文档措辞');
+    expect(mergedState?.detail).toContain('是否仅自动执行中不能删除');
+    expect(mergedState?.mergedIds).toEqual(expect.arrayContaining(['at:om_89', 'at:om_87']));
+
+    const mergedFlat = parsed!.items.find(x => x.id === 'at:om_flat_2');
+    expect(mergedFlat?.priority).toBe('high');
+    expect(mergedFlat?.who).toBe('发版沟通群 · 游奕航、马盛康');
+    expect(mergedFlat?.url).toContain('position=122');
+
+    // 4. Dismissing the merged card hides sibling om_87 on future rescans, while a brand-new message still shows up
+    const tmp = mkdtempSync(join(tmpdir(), 'deck-pa-merge-'));
+    try {
+      saveTriagedPersonalActions(tmp, parsed!.items, 'doubao · 5', now);
+      dismissPersonalAction(tmp, 'at:om_89', now + 1000);
+      // Rescan picks sibling om_87 as id -> still hidden!
+      saveTriagedPersonalActions(tmp, [
+        { id: 'at:om_87', source: 'at', title: '确认可删除状态口径', who: '财务AI工作台 mew · 王立佳', priority: 'high', createdAt: now + 2000 },
+        { id: 'at:om_95', source: 'at', title: '新问题：上线后指标核对', who: '财务AI工作台 mew · 王立佳', priority: 'medium', createdAt: now + 2000 },
+      ], 'doubao · 5', now + 2000);
+      const vis = visiblePersonalActions(loadPersonalActionsState(tmp));
+      expect(vis.dismissed).toHaveLength(1);
+      expect(vis.active.map(x => x.id)).toEqual(['at:om_95']);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

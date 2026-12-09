@@ -635,7 +635,7 @@ export function storyCard(
       ];
       if (subParts.length || item.detail) {
         const desc = [
-          item.detail ? esc(truncate(oneLine(item.detail), 86)) : '',
+          item.detail ? esc(truncate(oneLine(item.detail), 120)) : '',
           subParts.length ? `<font color='grey'>${esc(subParts.join(' · '))}</font>` : '',
         ].filter(Boolean).join('\n');
         itemEls.push(md(desc, { text_size: 'notation' }));

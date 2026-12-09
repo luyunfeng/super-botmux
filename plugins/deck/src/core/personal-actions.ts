@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
+import type { PersonalFeishuSnapshot, PersonalMessageItem } from '../scan/feishu-personal.js';
 import type { RepoMemorySummary } from './personal-memory.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
@@ -37,6 +37,10 @@ export interface PersonalActionItem {
   priority: PersonalActionPriority;
   url?: string;
   createdAt: number;
+  /** Conversation cluster key (same group / same topic thread / same DM) used to merge sibling messages into one matter. */
+  groupKey?: string;
+  /** All message/action IDs folded into this item so dismissing one hides sibling messages in the same cluster. */
+  mergedIds?: string[];
 }
 
 export interface DismissedActionMeta {
@@ -45,6 +49,7 @@ export interface DismissedActionMeta {
   title: string;
   who?: string;
   dismissedAt: number;
+  mergedIds?: string[];
 }
 
 export interface PersonalActionsState {
@@ -58,8 +63,177 @@ export interface PersonalActionsState {
 
 const VALID_SOURCES = new Set<PersonalActionSource>(['meeting', 'at', 'dm', 'task', 'approval']);
 const VALID_PRIOS = new Set<PersonalActionPriority>(['high', 'medium', 'low']);
+const PRIO_RANK: Record<PersonalActionPriority, number> = { high: 3, medium: 2, low: 1 };
 const VALID_STORY_STATUS = new Set<StoryStatus>(['active', 'waiting', 'done']);
 const MAX_DISMISSED = 400;
+
+/** Extract chatId and threadId from a Feishu applink when message metadata omitted them. */
+export function extractConversationFromUrl(url?: string): { chatId?: string; threadId?: string } {
+  if (!url) return {};
+  const chatM = /[?&](?:open_chat_id|openchatid)=([^&#]+)/i.exec(url);
+  const threadM = /[?&](?:open_thread_id|openthreadid)=([^&#]+)/i.exec(url);
+  return {
+    ...(chatM?.[1] ? { chatId: decodeURIComponent(chatM[1]).trim() } : {}),
+    ...(threadM?.[1] ? { threadId: decodeURIComponent(threadM[1]).trim() } : {}),
+  };
+}
+
+/**
+ * Stable conversation cluster key for a Feishu message:
+ * - Threaded topic group: `at-thread:<chatId>:<threadId>` (same thread = one matter)
+ * - Flat group: `at-chat:<chatId>` (same group = one matter)
+ * - Direct message: `dm-chat:<chatId>` or `dm-partner:<partner>` (same partner = one matter)
+ */
+export function messageConversationKey(
+  m: Pick<PersonalMessageItem, 'bucket' | 'id' | 'chatId' | 'threadId' | 'partner' | 'sender' | 'url'>,
+): string {
+  const fromUrl = extractConversationFromUrl(m.url);
+  const chatId = m.chatId || fromUrl.chatId;
+  const threadId = m.threadId || fromUrl.threadId;
+  if (m.bucket === 'dm') {
+    if (chatId) return `dm-chat:${chatId}`;
+    const who = (m.partner || m.sender || '').trim();
+    return who ? `dm-partner:${who}` : `dm:${m.id}`;
+  }
+  if (chatId && threadId) return `at-thread:${chatId}:${threadId}`;
+  if (chatId) return `at-chat:${chatId}`;
+  return `at:${m.id}`;
+}
+
+function formatGroupWho(chatName: string | undefined, who: string | undefined): string | undefined {
+  const c = chatName ? truncate(oneLine(chatName), 24) : '';
+  const w = who ? oneLine(who) : '';
+  if (!c) return w ? truncate(w, 48) : undefined;
+  if (!w) return c;
+  if (w.includes(c)) return truncate(w, 48);
+  return truncate(`${c} · ${w}`, 48);
+}
+
+function mergeSenders(a?: string, b?: string, chatName?: string): string | undefined {
+  const cn = chatName ? truncate(oneLine(chatName), 24) : '';
+  const parts = [...(a ? a.split(/[、,·]/).map(s => s.trim()) : []), ...(b ? b.split(/[、,·]/).map(s => s.trim()) : [])]
+    .filter(s => s && s !== cn && s !== chatName);
+  const uniq = [...new Set(parts)];
+  return uniq.length ? truncate(uniq.join('、'), 48) : undefined;
+}
+
+function mergeDetailText(primaryTitle: string, primaryDetail: string | undefined, extraTitle: string, extraDetail: string | undefined): string | undefined {
+  const base = (primaryDetail || '').trim();
+  const addition = (extraDetail || extraTitle || '').trim();
+  if (!addition) return base || undefined;
+  if (!base) {
+    if (primaryTitle && addition.includes(primaryTitle)) return truncate(addition, 180);
+    return truncate(addition, 180);
+  }
+  if (base.includes(addition) || (extraTitle && base.includes(extraTitle))) return truncate(base, 180);
+  return truncate(`${base}；${addition}`, 180);
+}
+
+interface ConversationCluster {
+  key: string;
+  bucket: 'at' | 'dm';
+  chatId?: string;
+  chatName?: string;
+  threadId?: string;
+  tagName?: string;
+  hasAtMe: boolean;
+  messages: PersonalMessageItem[];
+  latest: PersonalMessageItem;
+}
+
+function buildGroupClusters(snap: PersonalFeishuSnapshot): ConversationCluster[] {
+  const byMsgId = new Map<string, { msg: PersonalMessageItem; tagName?: string; hasAtMe: boolean }>();
+  for (const g of snap.tagGroups ?? []) {
+    for (const m of g.messages) {
+      byMsgId.set(m.id, {
+        msg: { ...m, chatId: m.chatId || g.chatId, chatName: m.chatName || g.chatName },
+        tagName: g.tagName,
+        hasAtMe: false,
+      });
+    }
+  }
+  for (const m of snap.atMe) {
+    const prev = byMsgId.get(m.id);
+    if (prev) {
+      prev.hasAtMe = true;
+      prev.msg = {
+        ...prev.msg,
+        ...m,
+        chatId: m.chatId || prev.msg.chatId,
+        chatName: m.chatName || prev.msg.chatName,
+        threadId: m.threadId || prev.msg.threadId,
+        url: m.url || prev.msg.url,
+        needsReply: Boolean(prev.msg.needsReply || m.needsReply),
+      };
+    } else {
+      byMsgId.set(m.id, { msg: m, hasAtMe: true });
+    }
+  }
+
+  const clusters = new Map<string, ConversationCluster>();
+  for (const entry of byMsgId.values()) {
+    const m = entry.msg;
+    const key = messageConversationKey(m);
+    const existing = clusters.get(key);
+    if (!existing) {
+      clusters.set(key, {
+        key,
+        bucket: 'at',
+        chatId: m.chatId || extractConversationFromUrl(m.url).chatId,
+        chatName: m.chatName,
+        threadId: m.threadId || extractConversationFromUrl(m.url).threadId,
+        tagName: entry.tagName,
+        hasAtMe: entry.hasAtMe,
+        messages: [m],
+        latest: m,
+      });
+    } else {
+      existing.messages.push(m);
+      if (!existing.chatName && m.chatName) existing.chatName = m.chatName;
+      if (!existing.tagName && entry.tagName) existing.tagName = entry.tagName;
+      if (entry.hasAtMe) existing.hasAtMe = true;
+      if (m.ts >= existing.latest.ts) existing.latest = m;
+    }
+  }
+
+  const list = [...clusters.values()];
+  for (const c of list) {
+    c.messages.sort((a, b) => a.ts - b.ts);
+  }
+  list.sort((a, b) => {
+    const aScore = (a.hasAtMe ? 2 : 0) + (a.tagName ? 1 : 0);
+    const bScore = (b.hasAtMe ? 2 : 0) + (b.tagName ? 1 : 0);
+    if (aScore !== bScore) return bScore - aScore;
+    return b.latest.ts - a.latest.ts;
+  });
+  return list;
+}
+
+function buildDmClusters(snap: PersonalFeishuSnapshot): ConversationCluster[] {
+  const clusters = new Map<string, ConversationCluster>();
+  for (const m of snap.dms) {
+    const key = messageConversationKey(m);
+    const existing = clusters.get(key);
+    if (!existing) {
+      clusters.set(key, {
+        key,
+        bucket: 'dm',
+        chatId: m.chatId || extractConversationFromUrl(m.url).chatId,
+        chatName: m.partner || m.sender || '私聊',
+        hasAtMe: false,
+        messages: [m],
+        latest: m,
+      });
+    } else {
+      existing.messages.push(m);
+      if (m.ts >= existing.latest.ts) existing.latest = m;
+    }
+  }
+  const list = [...clusters.values()];
+  for (const c of list) c.messages.sort((a, b) => a.ts - b.ts);
+  list.sort((a, b) => b.latest.ts - a.latest.ts);
+  return list;
+}
 
 export function personalActionsPath(deckHome: string): string {
   return join(deckHome, 'state', 'personal-actions.json');
@@ -157,28 +331,63 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
       createdAt: t.at ?? now,
     });
   }
-  for (const m of snap.atMe.filter(x => x.needsReply).slice(0, 8)) {
+  // Consolidate @me messages by conversation (same group / same topic thread = 1 item)
+  const atByCluster = new Map<string, PersonalMessageItem[]>();
+  for (const m of snap.atMe.filter(x => x.needsReply)) {
+    const key = messageConversationKey(m);
+    const list = atByCluster.get(key) ?? [];
+    list.push(m);
+    atByCluster.set(key, list);
+  }
+  for (const [groupKey, msgs] of [...atByCluster.entries()].slice(0, 8)) {
+    msgs.sort((a, b) => b.ts - a.ts);
+    const latest = msgs[0];
+    const senders = [...new Set(msgs.map(m => m.sender || '群成员'))].join('、');
+    const chatName = msgs.find(m => m.chatName)?.chatName;
+    const snippets = msgs.slice(0, 3).map(m => truncate(oneLine(m.text), 52));
+    const mergedIds = msgs.map(m => `at:${m.id}`);
     push({
-      id: `at:${m.id}`,
+      id: `at:${latest.id}`,
       source: 'at',
-      title: truncate(oneLine(m.text), 40),
-      who: m.sender || '群成员',
-      detail: m.text.length > 40 ? truncate(m.text, 160) : undefined,
-      priority: m.deadlineAt ? 'high' : 'medium',
-      url: m.url,
-      createdAt: m.ts,
+      title: truncate(oneLine(latest.text), 40),
+      who: formatGroupWho(chatName, senders),
+      detail: msgs.length > 1
+        ? truncate(snippets.join('；'), 160)
+        : (latest.text.length > 40 ? truncate(latest.text, 160) : undefined),
+      priority: msgs.some(m => m.deadlineAt) ? 'high' : 'medium',
+      url: latest.url,
+      createdAt: latest.ts,
+      groupKey,
+      ...(mergedIds.length > 1 ? { mergedIds } : {}),
     });
   }
-  for (const m of snap.dms.filter(x => x.needsReply).slice(0, 6)) {
+  // Consolidate DMs by partner/chat (same DM conversation = 1 item)
+  const dmByCluster = new Map<string, PersonalMessageItem[]>();
+  for (const m of snap.dms.filter(x => x.needsReply)) {
+    const key = messageConversationKey(m);
+    const list = dmByCluster.get(key) ?? [];
+    list.push(m);
+    dmByCluster.set(key, list);
+  }
+  for (const [groupKey, msgs] of [...dmByCluster.entries()].slice(0, 6)) {
+    msgs.sort((a, b) => b.ts - a.ts);
+    const latest = msgs[0];
+    const partner = msgs.find(m => m.partner)?.partner || latest.sender || '私聊';
+    const snippets = msgs.slice(0, 3).map(m => truncate(oneLine(m.text), 52));
+    const mergedIds = msgs.map(m => `dm:${m.id}`);
     push({
-      id: `dm:${m.id}`,
+      id: `dm:${latest.id}`,
       source: 'dm',
-      title: truncate(oneLine(m.text), 40),
-      who: m.partner || m.sender || '私聊',
-      detail: m.text.length > 40 ? truncate(m.text, 160) : undefined,
-      priority: m.deadlineAt ? 'high' : 'medium',
-      url: m.url,
-      createdAt: m.ts,
+      title: truncate(oneLine(latest.text), 40),
+      who: partner,
+      detail: msgs.length > 1
+        ? truncate(snippets.join('；'), 160)
+        : (latest.text.length > 40 ? truncate(latest.text, 160) : undefined),
+      priority: msgs.some(m => m.deadlineAt) ? 'high' : 'medium',
+      url: latest.url,
+      createdAt: latest.ts,
+      groupKey,
+      ...(mergedIds.length > 1 ? { mergedIds } : {}),
     });
   }
   return out;
@@ -193,7 +402,6 @@ export function buildPersonalTriagePrompt(
 ): string {
   const owner = snap.ownerName || '我';
   const sections: string[] = [];
-  const seenMsgIds = new Set<string>();
 
   if (activeMemory.length) {
     sections.push('【我的长期热记忆（项目背景/对接人/既定口径）】');
@@ -217,15 +425,22 @@ export function buildPersonalTriagePrompt(
       sections.push(...repoLines);
     }
   }
-  if (snap.tagGroups?.length) {
-    sections.push(`\n【重点标签群（${(snap.watchTags || ['on track']).join(' / ')}）】`);
-    for (const g of snap.tagGroups.slice(0, 4)) {
-      const msgLines = g.messages.slice(0, 4).map(m => {
-        seenMsgIds.add(m.id);
+  const groupClusters = buildGroupClusters(snap);
+  if (groupClusters.length) {
+    sections.push(`\n【群聊会话（已按群/话题预聚合；重点标签：${(snap.watchTags || ['on track']).join(' / ')}）】`);
+    for (const c of groupClusters.slice(0, 8)) {
+      const recent = c.messages.slice(-4);
+      const tags: string[] = [];
+      if (c.tagName) tags.push(c.tagName);
+      if (c.threadId) tags.push('话题');
+      if (c.hasAtMe) tags.push('@我');
+      const label = c.chatName ? `《${c.chatName}》` : (c.chatId ? `群(${c.chatId.slice(0, 10)})` : '群聊');
+      const meta = `${tags.length ? `[${tags.join(' · ')}] ` : ''}${label}（${c.messages.length}条）`;
+      const msgLines = recent.map(m => {
         const tm = new Date(m.ts + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ');
-        return `  · [at:${m.id}] ${tm} ${m.sender || '群成员'}: ${truncate(m.text, 75)}`;
+        return `  · ${tm} ${m.sender || '群成员'}: ${truncate(m.text, 85)}`;
       });
-      sections.push(`- [${g.tagName}]《${g.chatName}》(${g.messages.length}条)${msgLines.length ? '\n' + msgLines.join('\n') : ''}`);
+      sections.push(`- [at:${c.latest.id}] ${meta}\n${msgLines.join('\n')}`);
     }
   }
   if (snap.meetings.length) {
@@ -237,17 +452,16 @@ export function buildPersonalTriagePrompt(
       sections.push(`- [meeting:${m.id}] ${dateStr}《${m.topic}》${todoText}${excerpt}`);
     }
   }
-  const dedupAtMe = snap.atMe.filter(m => !seenMsgIds.has(m.id));
-  if (dedupAtMe.length) {
-    sections.push('\n【跨群 @我】');
-    for (const m of dedupAtMe.slice(0, 8)) {
-      sections.push(`- [at:${m.id}] ${m.sender || '群成员'}: ${truncate(m.text, 75)}`);
-    }
-  }
-  if (snap.dms.length) {
-    sections.push('\n【私聊】');
-    for (const m of snap.dms.slice(0, 8)) {
-      sections.push(`- [dm:${m.id}] ${m.partner || m.sender || '私聊'}: ${truncate(m.text, 75)}`);
+  const dmClusters = buildDmClusters(snap);
+  if (dmClusters.length) {
+    sections.push('\n【私聊（已按对象预聚合）】');
+    for (const c of dmClusters.slice(0, 6)) {
+      const recent = c.messages.slice(-3);
+      const msgLines = recent.map(m => {
+        const tm = new Date(m.ts + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ');
+        return `  · ${tm} ${m.sender || c.chatName || '对方'}: ${truncate(m.text, 80)}`;
+      });
+      sections.push(`- [dm:${c.latest.id}] ${c.chatName || '私聊'}（${c.messages.length}条）\n${msgLines.join('\n')}`);
     }
   }
   if (snap.tasks.length) {
@@ -275,9 +489,9 @@ export function buildPersonalTriagePrompt(
   return [
     `你是 ${owner} 的专属工作管家（豆姐）。严禁调用任何工具/命令/网络，仅基于下方文本直接输出一个紧凑合法的 JSON（总输出控制在 1600 字以内，不要 markdown 代码块，不要解释）：`,
     `1. storyline（3~5条）：把会议、标签群、私聊和代码里的同一条工作线索串起来；summary<=60字，timeline 2~3条每条<=35字，nextStep<=30字。`,
-    `2. items（最多10条，按重要紧急排序）：过滤闲聊与机器人播报，只留会议里留给 ${owner} 的事、别人找我确认/催进度的事、待审批和待办；title<=22字，detail<=40字。`,
+    `2. items（最多8条，按重要紧急排序，**严格按“群/话题/私聊会话”合并成一件事，禁止按单条消息拆分**）：同一个群（或话题群的同一话题）、同一个私聊对象里围绕同一件事的多条讨论，只输出 1 条合并后的 item，使用该会话块的方括号 ID，把多个要点收拢写进 title(<=22字) 和 detail(<=65字)；who 写「群名 · 发起人」或「私聊人名/会议名」。过滤闲聊与机器人播报。`,
     `3. memorySuggestions（0~2条，每条<=50字）：值得长期记住且不在热记忆里的核心口径/对接人，没有输出 []。`,
-    'JSON格式：{"digest":"3~4条要点用\\n分隔每条-开头","storyline":[{"id":"story:slug","topic":"<=16字线索名","status":"active|waiting|done","summary":"<=60字","timeline":["MM-DD 关键节点"],"nextStep":"<=30字","sources":["来源名"],"refId":"原始方括号ID如 meeting:xxx"}],"items":[{"id":"原始方括号ID","source":"meeting|at|dm|task|approval","title":"<=22字","who":"人或会议","detail":"<=40字","due":"","priority":"high|medium|low"}],"memorySuggestions":[]}',
+    'JSON格式：{"digest":"3~4条要点用\\n分隔每条-开头","storyline":[{"id":"story:slug","topic":"<=16字线索名","status":"active|waiting|done","summary":"<=60字","timeline":["MM-DD 关键节点"],"nextStep":"<=30字","sources":["来源名"],"refId":"原始方括号ID如 meeting:xxx"}],"items":[{"id":"原始方括号ID","source":"meeting|at|dm|task|approval","title":"<=22字","who":"群名 · 人或会议","detail":"<=65字","due":"","priority":"high|medium|low"}],"memorySuggestions":[]}',
     '',
     sections.join('\n'),
   ].join('\n');
@@ -300,20 +514,41 @@ export function parsePersonalTriageOutput(
     return undefined;
   }
 
-  // Build lookup map of source URLs so LLM never drops or hallucinates links
+  // Build lookup maps of source URLs and conversation metadata so LLM never drops links or splits same-group/thread matters
   const urlById = new Map<string, string>();
+  const msgById = new Map<string, PersonalMessageItem>();
+  const clusterMsgIds = new Map<string, string[]>();
+  const recordMsg = (prefix: 'at' | 'dm', m: PersonalMessageItem, fallbackChatName?: string) => {
+    const key = `${prefix}:${m.id}`;
+    const enriched: PersonalMessageItem = fallbackChatName && !m.chatName ? { ...m, chatName: fallbackChatName } : m;
+    const prev = msgById.get(key);
+    msgById.set(key, prev ? {
+      ...prev,
+      ...enriched,
+      chatId: enriched.chatId || prev.chatId,
+      chatName: enriched.chatName || prev.chatName,
+      threadId: enriched.threadId || prev.threadId,
+      url: enriched.url || prev.url,
+    } : enriched);
+    if (enriched.url) urlById.set(key, enriched.url);
+    const ck = messageConversationKey(msgById.get(key)!);
+    const list = clusterMsgIds.get(ck) ?? [];
+    if (!list.includes(key)) list.push(key);
+    clusterMsgIds.set(ck, list);
+  };
   for (const m of snap.meetings) if (m.url) urlById.set(`meeting:${m.id}`, m.url);
-  for (const m of snap.atMe) if (m.url) urlById.set(`at:${m.id}`, m.url);
-  for (const m of snap.dms) if (m.url) urlById.set(`dm:${m.id}`, m.url);
   for (const g of snap.tagGroups ?? []) {
-    for (const m of g.messages) if (m.url) urlById.set(`at:${m.id}`, m.url);
+    for (const m of g.messages) recordMsg('at', { ...m, chatId: m.chatId || g.chatId }, g.chatName);
   }
+  for (const m of snap.atMe) recordMsg('at', m);
+  for (const m of snap.dms) recordMsg('dm', m);
   for (const t of snap.tasks) if (t.url) urlById.set(t.id, t.url);
   for (const a of snap.approvals) if (a.url) urlById.set(a.id, a.url);
 
   const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
   const items: PersonalActionItem[] = [];
   const seen = new Set<string>();
+  const itemIndexByGroup = new Map<string, number>();
   for (const r of rawItems) {
     if (!r || typeof r !== 'object') continue;
     const row = r as Record<string, unknown>;
@@ -329,16 +564,65 @@ export function parsePersonalTriageOutput(
       ?? urlById.get(rawId)
       ?? urlById.get(baseKey);
     const priority = VALID_PRIOS.has(row.priority as PersonalActionPriority) ? (row.priority as PersonalActionPriority) : 'medium';
+    const rawWho = typeof row.who === 'string' && row.who.trim() ? truncate(oneLine(row.who), 40) : undefined;
+    const detail = typeof row.detail === 'string' && row.detail.trim() ? truncate(oneLine(row.detail), 180) : undefined;
+    const due = typeof row.due === 'string' && row.due.trim() ? truncate(oneLine(row.due), 32) : undefined;
+
+    const srcMsg = msgById.get(rawId) ?? msgById.get(baseKey);
+    let groupKey: string | undefined;
+    if (source === 'at' || source === 'dm') {
+      if (srcMsg) {
+        groupKey = messageConversationKey(srcMsg);
+      } else {
+        const fromUrl = extractConversationFromUrl(url);
+        if (source === 'dm' && fromUrl.chatId) groupKey = `dm-chat:${fromUrl.chatId}`;
+        else if (source === 'at' && fromUrl.chatId && fromUrl.threadId) groupKey = `at-thread:${fromUrl.chatId}:${fromUrl.threadId}`;
+        else if (source === 'at' && fromUrl.chatId) groupKey = `at-chat:${fromUrl.chatId}`;
+      }
+    }
+    const who = source === 'at' ? formatGroupWho(srcMsg?.chatName, rawWho) : rawWho;
+    const siblingIds = groupKey ? clusterMsgIds.get(groupKey) : undefined;
+    const mergedIds = siblingIds && siblingIds.length > 1 ? [...new Set([id, ...siblingIds])] : undefined;
+
+    // Hard safeguard: if LLM still emitted multiple items from the exact same group/thread/DM, merge them into one card.
+    if (groupKey && itemIndexByGroup.has(groupKey)) {
+      const idx = itemIndexByGroup.get(groupKey)!;
+      const existing = items[idx];
+      const existingTs = msgById.get(existing.id)?.ts ?? 0;
+      const nextTs = srcMsg?.ts ?? 0;
+      const preferNewer = nextTs > existingTs;
+      const bestPriority: PersonalActionPriority = PRIO_RANK[priority] > PRIO_RANK[existing.priority] ? priority : existing.priority;
+      const combinedIds = [...new Set([...(existing.mergedIds ?? [existing.id]), ...(mergedIds ?? [id])])];
+      const mergedWho = source === 'at'
+        ? formatGroupWho(srcMsg?.chatName, mergeSenders(existing.who, rawWho, srcMsg?.chatName))
+        : mergeSenders(existing.who, rawWho);
+      items[idx] = {
+        ...existing,
+        id: preferNewer ? id : existing.id,
+        url: (preferNewer ? url : existing.url) ?? existing.url ?? url,
+        priority: bestPriority,
+        ...(mergedWho ? { who: mergedWho } : {}),
+        ...(existing.due || due ? { due: existing.due || due } : {}),
+        detail: mergeDetailText(existing.title, existing.detail, title, detail),
+        groupKey,
+        mergedIds: combinedIds,
+      };
+      continue;
+    }
+
+    if (groupKey) itemIndexByGroup.set(groupKey, items.length);
     items.push({
       id,
       source,
       title,
-      ...(typeof row.who === 'string' && row.who.trim() ? { who: truncate(oneLine(row.who), 40) } : {}),
-      ...(typeof row.detail === 'string' && row.detail.trim() ? { detail: truncate(oneLine(row.detail), 180) } : {}),
-      ...(typeof row.due === 'string' && row.due.trim() ? { due: truncate(oneLine(row.due), 32) } : {}),
+      ...(who ? { who } : {}),
+      ...(detail ? { detail } : {}),
+      ...(due ? { due } : {}),
       priority,
       ...(url ? { url } : {}),
       createdAt: now,
+      ...(groupKey ? { groupKey } : {}),
+      ...(mergedIds ? { mergedIds } : {}),
     });
   }
 
@@ -424,6 +708,7 @@ export function dismissPersonalAction(
     title: found?.title ?? id,
     ...(found?.who ? { who: found.who } : {}),
     dismissedAt: now,
+    ...(found?.mergedIds?.length ? { mergedIds: found.mergedIds } : {}),
   };
   return savePersonalActionsState(deckHome, state);
 }
@@ -438,7 +723,16 @@ export function visiblePersonalActions(state: PersonalActionsState): {
   active: PersonalActionItem[];
   dismissed: DismissedActionMeta[];
 } {
-  const active = state.items.filter(x => !state.dismissed[x.id]);
+  const dismissedIds = new Set<string>();
+  for (const [k, meta] of Object.entries(state.dismissed)) {
+    dismissedIds.add(k);
+    for (const mid of meta?.mergedIds ?? []) dismissedIds.add(mid);
+  }
+  const active = state.items.filter(x => {
+    if (dismissedIds.has(x.id)) return false;
+    if (x.mergedIds?.length && x.mergedIds.every(mid => dismissedIds.has(mid))) return false;
+    return true;
+  });
   const dismissed = Object.values(state.dismissed).sort((a, b) => b.dismissedAt - a.dismissedAt);
   return { active, dismissed };
 }

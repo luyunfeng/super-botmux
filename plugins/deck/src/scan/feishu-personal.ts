@@ -18,6 +18,8 @@ export interface PersonalMessageItem {
   id: string;
   bucket: 'at' | 'dm' | 'flag';
   chatId?: string;
+  chatName?: string;
+  threadId?: string;
   sender?: string;
   partner?: string;
   text: string;
@@ -150,6 +152,21 @@ function messageUrl(row: Row): string | undefined {
   return undefined;
 }
 
+function extractChatName(row: Row): string | undefined {
+  const raw = typeof row.chat_name === 'string' ? row.chat_name : (typeof row.chat?.name === 'string' ? row.chat.name : '');
+  const clean = raw.trim();
+  return clean ? truncate(oneLine(clean), 40) : undefined;
+}
+
+function extractThreadId(row: Row, url?: string): string | undefined {
+  if (typeof row.thread_id === 'string' && row.thread_id.trim()) return row.thread_id.trim();
+  if (url) {
+    const m = /[?&](?:open_thread_id|openthreadid)=([^&#]+)/i.exec(url);
+    if (m?.[1]) return decodeURIComponent(m[1]).trim() || undefined;
+  }
+  return undefined;
+}
+
 export async function fetchPersonalFeishu(
   exec: Exec,
   profile: string,
@@ -241,16 +258,21 @@ export async function fetchPersonalFeishu(
         if (!text) continue;
         const ts = parseTs(r.create_time) ?? now;
         const deadlineAt = inferDeadline(text, ts);
+        const url = messageUrl(r);
+        const chatName = extractChatName(r);
+        const threadId = extractThreadId(r, url);
         const item: PersonalMessageItem = {
           id: String(r.message_id),
           bucket: 'at',
           chatId: typeof r.chat_id === 'string' ? r.chat_id : undefined,
+          ...(chatName ? { chatName } : {}),
+          ...(threadId ? { threadId } : {}),
           sender: senderName(r) || '群成员',
           text: truncate(text, 160),
           ts,
           deadlineAt,
           needsReply: NEEDS_REPLY_RE.test(text),
-          url: messageUrl(r),
+          url,
         };
         atMe.push(item);
         if (deadlineAt) {
@@ -277,17 +299,20 @@ export async function fetchPersonalFeishu(
         const text = extractText(r.content ?? r.body?.content);
         if (!text) continue;
         const ts = parseTs(r.create_time) ?? now;
+        const url = messageUrl(r);
+        const threadId = extractThreadId(r, url);
         dms.push({
           id: String(r.message_id),
           bucket: 'dm',
           chatId: typeof r.chat_id === 'string' ? r.chat_id : undefined,
+          ...(threadId ? { threadId } : {}),
           sender: senderName(r),
           partner: partnerName(r),
           text: truncate(text, 160),
           ts,
           deadlineAt: inferDeadline(text, ts),
           needsReply: NEEDS_REPLY_RE.test(text),
-          url: messageUrl(r),
+          url,
         });
       }
     })(),
@@ -489,16 +514,20 @@ export async function fetchPersonalFeishu(
               const text = extractText(r.content ?? r.body?.content);
               if (!text) continue;
               const ts = parseTs(r.create_time) ?? now;
+              const url = messageUrl(r);
+              const threadId = extractThreadId(r, url);
               msgs.push({
                 id: String(r.message_id),
                 bucket: 'at',
                 chatId,
+                chatName,
+                ...(threadId ? { threadId } : {}),
                 sender: senderName(r) || '群成员',
                 text: truncate(text, 180),
                 ts,
                 deadlineAt: inferDeadline(text, ts),
                 needsReply: NEEDS_REPLY_RE.test(text),
-                url: messageUrl(r),
+                url,
               });
             }
           }
@@ -508,6 +537,17 @@ export async function fetchPersonalFeishu(
       }
     })(),
   ]);
+
+  // Backfill chatName on @me messages from matched tagGroups when absent
+  const chatNameById = new Map<string, string>();
+  for (const g of tagGroups) {
+    if (g.chatId && g.chatName) chatNameById.set(g.chatId, g.chatName);
+  }
+  for (const m of atMe) {
+    if (!m.chatName && m.chatId && chatNameById.has(m.chatId)) {
+      m.chatName = chatNameById.get(m.chatId);
+    }
+  }
 
   timeline.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   atMe.sort((a, b) => b.ts - a.ts);
