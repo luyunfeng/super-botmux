@@ -1473,6 +1473,7 @@ import {
   type UsageLimitTriggerEdge,
 } from '../utils/cli-usage-limit.js';
 import { ANTIGRAVITY_QUOTA_HISTORY_LIMIT, isAntigravityWorkingScreen, rememberAntigravityQuota } from '../adapters/cli/antigravity.js';
+import { DOUBAO_LOGIN_REQUIRED_EXIT_CODE, isDoubaoLoginRequiredExit } from '../adapters/cli/doubao.js';
 import {
   inspectAntigravityAccounts,
   maskAntigravityEmail,
@@ -32297,8 +32298,11 @@ function setupWorkerHandlers(
         // still eligible for same-worker crash recovery. Branches that cannot
         // restart in place start with no authority, and crash-loop protection
         // clears this temporary policy-only state before parking below.
+        const doubaoLoginRequired = msg.doubaoLoginRequired === true
+          || isDoubaoLoginRequiredExit(effectiveCliId, msg.code);
         const mayRestartLocalWorker = !(msg.codexAppActiveWriter === true
           && isCodexAppCliId(effectiveCliId))
+          && !doubaoLoginRequired
           && !isSharedAdoptSession(ds)
           && !isRemoteBackendSession(ds)
           && !worker.killed;
@@ -32587,10 +32591,52 @@ function setupWorkerHandlers(
           now: Date.now(),
           code: msg.code,
           startupFailure: msg.startupFailure,
+          authRequired: doubaoLoginRequired,
         });
         if (decision.shouldRestart) {
           restartCounts.set(key, decision.next);
         } else {
+          if (decision.reason === 'auth_required') {
+            const reason = tr('worker.doubao_login_required', {
+              cliName: sessionCliDisplayName(ds, botCfg),
+              code: msg.code ?? DOUBAO_LOGIN_REQUIRED_EXIT_CODE,
+            }, loc);
+            logger.warn(
+              `[${t}] ${sessionCliDisplayName(ds, botCfg)} exited because login is required `
+              + `(code: ${msg.code ?? '?'}); parking session and preserving resume context`,
+            );
+            ds.cliStartupFailureReason = reason;
+            ds.managedTurnOrigin = undefined;
+            resetStartingCardHealth(ds);
+            restartCoordinator.failSession(key);
+            if (ds.worker && !ds.worker.killed) {
+              parkCrashDiagnosticWorker(ds, { terminal: false, failPending: true });
+            } else {
+              killWorker(ds);
+            }
+            ds.lastScreenStatus = 'interrupted';
+            bumpStreamCardStatusRevision(ds);
+            raiseDaemonAttention(ds, 'blocked', reason, msg.turnId);
+            publishAttentionPatch(ds);
+            emitSessionLifecycleHook(ds, 'session.requires_attention', {
+              reason: 'worker_start_failed',
+              message: reason,
+            });
+            if (!suppressExitUi && !ds.suppressRecoveryCard) {
+              if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL) {
+                scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
+              }
+              startupState.failureNotified = false;
+              try {
+                await scopedReply(reason, 'text', msg.turnId);
+              } catch (replyErr) {
+                if (replyErr instanceof MessageWithdrawnError && ownsLifecycleMutation()) {
+                  await closeWithdrawnSessionIfLedgerEmpty(ds, 'Root message withdrawn while sending login-required notice');
+                }
+              }
+            }
+            break;
+          }
           if (decision.reason === 'startup_failure') {
             // Only safe numeric exit evidence leaves the host. CLI stderr may
             // contain tokens, command-line prompts or provider credentials.

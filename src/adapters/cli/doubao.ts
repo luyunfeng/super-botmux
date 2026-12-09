@@ -29,6 +29,19 @@ import {
 
 export { DOUBAO_BUSY_FOOTER };
 
+/** Doubao CLI exits with code 4 (`login_required`) whenever the local account
+ *  session is missing or logged out (verified on TUI startup, `auth status`,
+ *  and `model list`). Retrying cannot recover without `doubao login`, and must
+ *  not spend the resume-fallback budget or drop `--resume`. */
+export const DOUBAO_LOGIN_REQUIRED_EXIT_CODE = 4;
+
+export function isDoubaoLoginRequiredExit(
+  cliId: string | undefined,
+  code: number | null | undefined,
+): boolean {
+  return cliId === 'doubao' && code === DOUBAO_LOGIN_REQUIRED_EXIT_CODE;
+}
+
 import { delay, parseTestMsEnv } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 

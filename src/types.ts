@@ -3251,6 +3251,8 @@ export type WorkerToDaemonBase =
     startupFailure?: boolean;
     /** A Codex App thread is still owned by another app-server writer. */
     codexAppActiveWriter?: boolean;
+    /** Doubao CLI exited with code 4 (`login_required`); retrying cannot succeed until `doubao login`. */
+    doubaoLoginRequired?: boolean;
     /** Linux bwrap sandbox could not create this namespace on this host. */
     sandboxNamespace?: 'pid' | 'user';
     /** The CLI did not exit on its own: the shared tmux server holding its

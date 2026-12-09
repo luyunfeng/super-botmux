@@ -60,6 +60,9 @@ export interface RestartDecisionInput {
   now: number;
   code: number | null | undefined;
   startupFailure?: boolean;
+  /** Deterministic CLI login/auth failure (e.g. Doubao exit code 4): stop
+   *  immediately without retrying or spending crash/resume-fallback budget. */
+  authRequired?: boolean;
   windowMs?: number;
   defaultMax?: number;
   fatalMax?: number;
@@ -71,7 +74,7 @@ export interface RestartDecision {
   /** 这次是否还允许自动重启；false 表示应停止并进入诊断/人工处理。 */
   shouldRestart: boolean;
   /** 触发停止的原因，便于日志/卡片区分。 */
-  reason: 'ok' | 'window_budget' | 'permanent_exit' | 'startup_failure';
+  reason: 'ok' | 'window_budget' | 'permanent_exit' | 'startup_failure' | 'auth_required';
 }
 
 export function decideAutoRestart(input: RestartDecisionInput): RestartDecision {
@@ -83,6 +86,18 @@ export function decideAutoRestart(input: RestartDecisionInput): RestartDecision 
   const prev = input.prev?.readyAt !== undefined && input.now - input.prev.readyAt > windowMs
     ? undefined
     : input.prev;
+
+  if (input.authRequired) {
+    return {
+      next: {
+        ...(prev ?? { count: 0, lastAt: input.now }),
+        lastAt: input.now,
+        lastCode: input.code ?? null,
+      },
+      shouldRestart: false,
+      reason: 'auth_required',
+    };
+  }
 
   const withinWindow = prev !== undefined && input.now - prev.lastAt <= windowMs;
   const prevPermanent = prev !== undefined && isPermanentCliExitCode(prev.lastCode);

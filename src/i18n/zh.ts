@@ -2120,6 +2120,7 @@ export const messages: Record<string, string> = {
   'worker.cli_install_changed': '♻️ {cli} 已升级到 {installed}，当前进程还是旧版 {running}，旧进程按需加载的模块会报 Cannot find module。本轮结束后会自动休眠这个会话，下一条消息用新版本冷启动并接着原会话；刚才失败的消息重发即可。',
   'worker.traex_runtime_deferred': '⏳ 共享 skills 缓存仍有 TRAE 运行时占用，内容版本不同或尚无法确认一致（{detail}）。这条消息会保留，待版本确认兼容或占用释放后再启动；它没有被丢弃，也没有被当作已执行。',
   'worker.startup_circuit_stopped': '⚠️ {cliName} 启动失败（退出码 {code}）：启动阶段连续退出，已停止自动重启。挂起的输入已终止；修复安装或配置后，发新消息可重新启动。',
+  'worker.doubao_login_required': '⚠️ {cliName} 登录态已失效（退出码 {code}），已停止自动重启并保留原会话上下文。请在运行 botmux 的机器上执行 `doubao login` 重新登录，完成后直接发新消息即可恢复。',
   'worker.crash_loop_stopped': '⚠️ {cliName} 在 1 分钟内崩溃 {count} 次，已停止自动重启。发消息可触发重新启动。',
   'worker.crash_permanent_exit_stopped': '⚠️ {cliName} 因确定性错误退出（退出码 {code}），已停止自动重启——这类失败重启也不会变好（常见原因：身份/凭证缺失、CLI 未安装或路径不可用）。修复后发消息可重新启动。',
   'worker.crash_diagnostic_terminal': 'Web 终端（若可用）保留了最后一次启动输出，可打开查看；修复问题后发新消息会重新启动。',

@@ -233,7 +233,7 @@ import { stageBridgeFinalOutput, acknowledgeBridgeFinalOutput, stageBridgeTurnNo
 import { RECOVERY_NOTICE_MAX_AGE_MS } from './services/ordinary-recovery-notice.js';
 import { isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
 import { TurnSendLedger } from './services/turn-send-ledger.js';
-import { restartSpendsFreshBudget, exitMarksServerReplaced } from './core/restart-fresh-budget.js';
+import { restartSpendsFreshBudget, exitMarksServerReplaced, exitMarksAuthRequired } from './core/restart-fresh-budget.js';
 import { createTranscriptTerminalSettle, type TranscriptTerminalSettle } from './services/transcript-terminal-settle.js';
 import {
   ClaudeOpenTurnWatchdog,
@@ -3392,6 +3392,8 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
 let consecutiveInWorkerRestarts = 0;
 /** The last CLI exit was the tmux server being lost, not the CLI (see restart-fresh-budget.ts). */
 let lastCliExitServerReplaced = false;
+/** The last CLI exit was a deterministic login-required exit (e.g. Doubao exit 4). */
+let lastCliExitAuthRequired = false;
 /** In-flight inputs the current spawn re-queued from the previous CLI's exit;
  *  reported once at its first prompt (`inflight_requeued`). */
 let requeuedInflightAtSpawn = 0;
@@ -48754,6 +48756,20 @@ async function spawnCliBody(
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
     });
+    const authRequiredExit = typeof exitMarksAuthRequired === 'function' && exitMarksAuthRequired({
+      intentionalRestart,
+      cliId: lastInitConfig?.cliId,
+      code,
+    });
+    if (typeof lastCliExitAuthRequired !== 'undefined') lastCliExitAuthRequired = authRequiredExit;
+    if (authRequiredExit && typeof consecutiveInWorkerRestarts === 'number' && consecutiveInWorkerRestarts > 0) {
+      // A login-required exit proves the failure is missing authentication,
+      // not a broken resume target. Reset any prior restart count (such as the
+      // logout crash that triggered the first resume attempt) so recovery after
+      // `doubao login` keeps its full resume budget instead of forcing FRESH.
+      log(`Resetting consecutive restart count (was ${consecutiveInWorkerRestarts}): CLI requires login`);
+      consecutiveInWorkerRestarts = 0;
+    }
     // Same evidence, for the daemon: an exit caused by losing the shared tmux
     // server (or hc core) joins ONE backend outage instead of counting as a
     // CLI crash.
@@ -49013,7 +49029,9 @@ async function spawnCliBody(
       send({ type: 'claude_exit', code, signal, logTail, canParkDiagnostic, startupFailure, turnId: exitedTurnId, dispatchAttempt: exitedDispatchAttempt,
         ...(serverLoss ? { backendLost: { ...serverLoss, backend: serverLoss.backend ?? 'tmux' } } : {}),
         ...(lastInitConfig?.cliId === 'traex' ? { traexStartupFailure: freshCliNeverReady() } : {}),
-        ...(isCodexAppCliId(lastInitConfig?.cliId) && code === CODEX_APP_ACTIVE_WRITER_EXIT_CODE ? { codexAppActiveWriter: true } : {}), ...(sandboxNamespace ? { sandboxNamespace } : {}) });
+        ...(isCodexAppCliId(lastInitConfig?.cliId) && code === CODEX_APP_ACTIVE_WRITER_EXIT_CODE ? { codexAppActiveWriter: true } : {}),
+        ...(authRequiredExit ? { doubaoLoginRequired: true } : {}),
+        ...(sandboxNamespace ? { sandboxNamespace } : {}) });
     }
   }));
 
@@ -49708,6 +49726,7 @@ async function restartCliProcess(
     // This restart is abandoned; the server-loss marker must not survive to be
     // consumed by a later, unrelated restart.
     lastCliExitServerReplaced = false;
+    if (typeof lastCliExitAuthRequired !== 'undefined') lastCliExitAuthRequired = false;
     codexAutoUpgrade.reject?.(new Error(reason));
     settleRespawn('failed');
     return;
@@ -49715,6 +49734,7 @@ async function restartCliProcess(
   if (lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint) {
     // Adopt workers never restart in place; no restart consumes the marker.
     lastCliExitServerReplaced = false;
+    if (typeof lastCliExitAuthRequired !== 'undefined') lastCliExitAuthRequired = false;
     log(`Restart ignored in shared-adopt mode (${reason})`);
     settleRespawn('failed');
     return;
@@ -49779,11 +49799,19 @@ async function restartCliProcess(
   // CLI 本身没有失败，计进去会让 server 重建期间的二次波及把会话打成 FRESH。
   const previousExitServerReplaced = lastCliExitServerReplaced;
   lastCliExitServerReplaced = false;
-  if (restartSpendsFreshBudget({ skipRestartBudget: opts.skipRestartBudget, previousExitServerReplaced })) {
+  const previousExitAuthRequired = typeof lastCliExitAuthRequired !== 'undefined' && lastCliExitAuthRequired;
+  if (typeof lastCliExitAuthRequired !== 'undefined') lastCliExitAuthRequired = false;
+  if (restartSpendsFreshBudget({
+    skipRestartBudget: opts.skipRestartBudget,
+    previousExitServerReplaced,
+    previousExitAuthRequired,
+  })) {
     consecutiveInWorkerRestarts++;
     log(`Restart count: ${consecutiveInWorkerRestarts} (>=2 forces FRESH)`);
   } else if (previousExitServerReplaced) {
     log(`Restart count stays ${consecutiveInWorkerRestarts}: previous exit was a tmux server loss, not a CLI failure`);
+  } else if (previousExitAuthRequired) {
+    log(`Restart count stays ${consecutiveInWorkerRestarts}: previous exit required CLI login, not a resume failure`);
   }
   const restart = async (): Promise<void> => {
     try {
