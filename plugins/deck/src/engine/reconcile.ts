@@ -756,5 +756,12 @@ export function createEngine(deps: EngineDeps): Engine {
       return inflight;
     },
     current: () => last,
+    refreshInbox() {
+      if (!last) return;
+      last = { ...last, attentionInbox: inbox({ ...last, at: now() }, deps.config()) };
+      lastJson = JSON.stringify({ ...last, at: 0 });
+      return last;
+    },
+    requestPreRun: id => inbox.requestPreRun(id, deps.config(), now()),
   };
 }

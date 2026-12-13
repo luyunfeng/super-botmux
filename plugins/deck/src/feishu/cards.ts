@@ -4,6 +4,8 @@ import { needsUser } from '../types.js';
 import type { PersonalActionItem, PersonalActionSource, PersonalStoryEntry, StoryStatus } from '../core/personal-actions.js';
 import type { ArchiveMemoryEntry, ArchiveWeekSummary, HotMemorySnapshot, RepoMemoryHit, RepoMemorySummary } from '../core/personal-memory.js';
 import { ago, dayKey, duration } from '../core/time.js';
+import { feishuText } from '../core/feishu-text.js';
+import type { InboxItem } from '../core/attention-inbox.js';
 import { oneLine, truncate } from '../core/text.js';
 
 type El = Record<string, unknown>;
@@ -646,13 +648,13 @@ export function storyCard(
     for (const item of shown) {
       const src = PA_SOURCE_META[item.source] ?? PA_SOURCE_META.at;
       const isHighlight = item.priority === 'high' || item.source === 'meeting' || item.source === 'approval';
-      const subParts = [item.who, item.due ? `截止 ${item.due}` : ''].filter(Boolean);
+      const subParts = [feishuText(item.who), item.due ? `截止 ${item.due}` : ''].filter(Boolean);
       const itemEls: El[] = [
-        iconDiv(src.icon, src.color, `<text_tag color='${src.color}'>${src.label}</text_tag> **${esc(truncate(oneLine(item.title), 36))}**`, 2),
+        iconDiv(src.icon, src.color, `<text_tag color='${src.color}'>${src.label}</text_tag> **${esc(truncate(feishuText(item.title), 36))}**`, 2),
       ];
       if (subParts.length || item.detail) {
         const desc = [
-          item.detail ? esc(truncate(oneLine(item.detail), 120)) : '',
+          item.detail ? esc(truncate(feishuText(item.detail), 120)) : '',
           subParts.length ? `<font color='grey'>${esc(subParts.join(' · '))}</font>` : '',
         ].filter(Boolean).join('\n');
         itemEls.push(md(desc, { text_size: 'notation' }));
@@ -847,10 +849,47 @@ export function memoryCard(
   });
 }
 
-export function inboxCard(items: import('../core/attention-inbox.js').InboxItem[]) {
-  const urgent = items[0]?.priority === 'P0';
-  const lines = items.slice(0, 15).map(x => '**' + esc(truncate(oneLine(x.title), 70)) + '**' +
-    (x.detail ? '\n' + esc(truncate(oneLine(x.detail), 110)) : ''));
-  if (items.length > lines.length) lines.push('其余 ' + (items.length - lines.length) + ' 项请打开指挥台查看');
-  return card(urgent ? 'P0 · 需要你处理' : 'P1 · 待处理 ' + items.length + ' 项', urgent ? 'red' : 'blue', [md(lines.join('\n\n'))]);
+function safeLink(url?: string) {
+  if (!url) return;
+  try {
+    const parsed = new URL(url);
+    if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) return url;
+  } catch { /* malformed source link */ }
+}
+
+export function inboxCard(items: InboxItem[], webUrl?: string) {
+  const priority = items[0]?.priority ?? 'P1';
+  const template = priority === 'P0' ? 'orange' : priority === 'P1' ? 'blue' : 'grey';
+  const shown = items.slice(0, 5);
+  const els = shown.map(x => {
+    const who = feishuText(x.who);
+    const title = feishuText(x.title);
+    let summary = feishuText(x.detail);
+    if (who && (summary === who || summary.startsWith(who + ' · '))) summary = summary.slice(who.length).replace(/^ · /, '');
+    if (summary.startsWith(title + '；')) summary = summary.slice(title.length + 1);
+    const content = [
+      who ? `<font color='grey'>${esc(truncate(who, 48))}</font>` : '',
+      '**' + esc(truncate(title, 70)) + '**',
+      summary && summary !== title ? esc(truncate(summary, 90)) : '',
+    ].filter(Boolean);
+    const box = [md(content.join('\n'))];
+    if (x.brief) {
+      const findings = feishuText([...x.brief.facts, ...x.brief.paths.slice(0, 2)].join(' '));
+      box.push(md(`<font color='blue'>预排查</font> ${esc(truncate(findings, 120))}`, { text_size: 'notation' }));
+    }
+    const buttons: El[] = [];
+    const url = safeLink(x.url);
+    if (url) buttons.push(urlButton('查看原消息', url, 'primary', { size: 'small' }));
+    if (x.officeId) {
+      if (x.briefKey) buttons.push(button('让 Agent 预排查', { action: 'deck.pa_prerun', id: x.officeId }, 'default', { size: 'small' }));
+      buttons.push(button('忽略 / 已处理', { action: 'deck.pa_dismiss', id: x.officeId }, 'default', { size: 'small' }));
+    }
+    if (buttons.length) box.push(row(buttons, '4px 0px 0px 0px'));
+    return bentoBox(box, { bg: 'grey-50', border: 'grey-200' });
+  });
+  if (items.length > shown.length) els.push(md(`其余 ${items.length - shown.length} 条请进指挥中心查看`));
+  const center = safeLink(webUrl);
+  els.push(row([center ? urlButton('打开指挥中心', center, 'primary') :
+    button('打开指挥中心', { action: 'deck.view', view: 'board' }, 'primary')], '8px 0px 0px 0px'));
+  return card(`${priority} · 待处理 ${items.length} 项`, template, els, { icon: 'todo_colorful' });
 }

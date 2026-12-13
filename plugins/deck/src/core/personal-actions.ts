@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { PersonalFeishuSnapshot, PersonalMessageItem } from '../scan/feishu-personal.js';
 import type { RepoMemorySummary } from './personal-memory.js';
 import { writeFileAtomic } from './paths.js';
+import { feishuText, hasBroadcast, isAcknowledgement } from './feishu-text.js';
 import { oneLine, truncate } from './text.js';
 
 export type PersonalActionSource = 'promise-debt' | 'meeting' | 'at' | 'dm' | 'task' | 'approval';
@@ -42,6 +43,11 @@ export interface PersonalActionItem {
   signalAt?: number;
   status?: 'resolved' | 'open';
   repeated?: boolean;
+  direct?: boolean;
+  broadcast?: boolean;
+  incident?: boolean;
+  urgent?: boolean;
+  startAt?: number;
   /** All message/action IDs folded into this item so dismissing one hides sibling messages in the same cluster. */
   mergedIds?: string[];
 }
@@ -52,6 +58,7 @@ export interface DismissedActionMeta {
   title: string;
   who?: string;
   dismissedAt: number;
+  url?: string;
   groupKey?: string;
   mergedIds?: string[];
 }
@@ -256,6 +263,13 @@ export function loadPersonalActionsState(deckHome: string): PersonalActionsState
     const dismissed = raw.dismissed && typeof raw.dismissed === 'object' && !Array.isArray(raw.dismissed)
       ? raw.dismissed
       : {};
+    // Older dismissals predate stored links. Recover from the same item or its original Feishu message ID.
+    for (const d of Object.values(dismissed)) {
+      if (!d || d.url) continue;
+      const messageId = /^(?:at|dm):(om_[A-Za-z0-9_-]+)$/.exec(d.id)?.[1];
+      d.url = items.find(x => x.id === d.id)?.url ??
+        (messageId ? 'https://applink.feishu.cn/client/message/link/open?message_id=' + messageId : undefined);
+    }
     return {
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
       ...(typeof raw.engine === 'string' ? { engine: raw.engine } : {}),
@@ -286,6 +300,28 @@ function stableId(source: PersonalActionSource, seed: string): string {
   return `${source}:${createHash('sha1').update(`${source}|${clean}`).digest('hex').slice(0, 12)}`;
 }
 
+function broadcast(m: PersonalMessageItem) {
+  return m.broadcast || hasBroadcast(m.text);
+}
+
+function incident(text: string) {
+  return /(?:线上|生产)(?:环境)?故障|(?:核心|P0)\s*告警/i.test(text) &&
+    !/已恢复|已解决|解除|演练|复盘|测试告警|误报|无故障/.test(text);
+}
+
+export function officePriority(x: PersonalActionItem, now: number): 'P0' | 'P1' | 'P2' {
+  if (x.source === 'promise-debt') return 'P1';
+  if (x.broadcast || hasBroadcast(x.title) || hasBroadcast(x.detail ?? '') || isAcknowledgement(x.title)) return 'P2';
+  if (x.source === 'meeting' && x.startAt) {
+    const remaining = x.startAt - now;
+    return remaining > 0 && remaining <= 20 * 60_000 ? 'P0' : 'P2';
+  }
+  if (x.source === 'approval' && (x.urgent ?? /紧急|加急/.test(x.title))) return 'P0';
+  if (x.source === 'at' && x.repeated && x.direct && x.signalAt) return 'P0';
+  if (['at', 'dm'].includes(x.source) && (x.incident ?? incident(x.title))) return 'P0';
+  return x.priority === 'low' ? 'P2' : 'P1';
+}
+
 /** Deterministic fallback action items extracted directly from Feishu snapshot (zero LLM required). */
 export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now = Date.now()): PersonalActionItem[] {
   const out: PersonalActionItem[] = [];
@@ -300,12 +336,18 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
     push({
       id: a.id,
       source: 'approval',
-      title: truncate(oneLine(a.title), 40),
+      title: truncate(feishuText(a.title), 40),
+      urgent: a.urgent || /紧急|加急/.test(a.title),
       who: '飞书审批',
       priority: 'high',
       url: a.url,
       createdAt: a.at ?? now,
     });
+  }
+  for (const event of snap.timeline) {
+    if (event.kind !== 'event' || event.dayOnly || !event.at || event.at <= now || event.at - now > 20 * 60_000) continue;
+    push({ id: event.id, source: 'meeting', title: feishuText(event.title), who: '飞书日历',
+      detail: event.subtitle, startAt: event.at, createdAt: event.at, priority: 'high', url: event.url });
   }
   for (const m of snap.meetings.slice(0, 6)) {
     if (m.todos?.length) {
@@ -338,28 +380,31 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
   // Consolidate @me messages by conversation (same group / same topic thread = 1 item)
   const atByCluster = new Map<string, PersonalMessageItem[]>();
   const alerts = snap.tagGroups.flatMap(g => g.messages).filter(m => m.bot && /告警|故障|失败|异常/.test(m.text));
-  const requests = [...snap.atMe.filter(x => x.needsReply || x.mentioned), ...alerts];
+  const requests = [...snap.atMe.filter(x => x.needsReply || x.mentioned || broadcast(x) || incident(x.text)), ...alerts];
   for (const m of new Map(requests.map(x => [x.id, x])).values()) {
+    if (isAcknowledgement(m.text)) continue;
     const key = messageConversationKey(m);
     const list = atByCluster.get(key) ?? [];
     list.push(m);
     atByCluster.set(key, list);
   }
-  for (const [groupKey, msgs] of atByCluster) {
+  for (const [groupKey, cluster] of atByCluster) {
+    const direct = cluster.filter(m => !broadcast(m));
+    const msgs = direct.length ? direct : cluster;
     msgs.sort((a, b) => b.ts - a.ts);
     const latest = msgs[0];
     const senders = [...new Set(msgs.map(m => m.sender || '群成员'))].join('、');
     const chatName = msgs.find(m => m.chatName)?.chatName;
-    const snippets = msgs.slice(0, 3).map(m => truncate(oneLine(m.text), 52));
+    const snippets = msgs.slice(0, 3).map(m => truncate(feishuText(m.text), 52));
     const mergedIds = msgs.map(m => `at:${m.id}`);
     push({
       id: `at:${latest.id}`,
       source: 'at',
-      title: truncate(oneLine(latest.text), 40),
+      title: truncate(feishuText(latest.text), 40),
       who: formatGroupWho(chatName, senders),
       detail: msgs.length > 1
         ? truncate(snippets.join('；'), 160)
-        : (latest.text.length > 40 ? truncate(latest.text, 160) : undefined),
+        : (latest.text.length > 40 ? truncate(feishuText(latest.text), 160) : undefined),
       priority: msgs.some(m => m.deadlineAt) ? 'high' : 'medium',
       url: latest.url,
       createdAt: latest.ts,
@@ -369,7 +414,7 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
   }
   // Consolidate DMs by partner/chat (same DM conversation = 1 item)
   const dmByCluster = new Map<string, PersonalMessageItem[]>();
-  for (const m of snap.dms.filter(x => x.needsReply)) {
+  for (const m of snap.dms.filter(x => (x.needsReply || incident(x.text)) && !isAcknowledgement(x.text))) {
     const key = messageConversationKey(m);
     const list = dmByCluster.get(key) ?? [];
     list.push(m);
@@ -379,16 +424,16 @@ export function buildFallbackPersonalActions(snap: PersonalFeishuSnapshot, now =
     msgs.sort((a, b) => b.ts - a.ts);
     const latest = msgs[0];
     const partner = msgs.find(m => m.partner)?.partner || latest.sender || '私聊';
-    const snippets = msgs.slice(0, 3).map(m => truncate(oneLine(m.text), 52));
+    const snippets = msgs.slice(0, 3).map(m => truncate(feishuText(m.text), 52));
     const mergedIds = msgs.map(m => `dm:${m.id}`);
     push({
       id: `dm:${latest.id}`,
       source: 'dm',
-      title: truncate(oneLine(latest.text), 40),
+      title: truncate(feishuText(latest.text), 40),
       who: partner,
       detail: msgs.length > 1
         ? truncate(snippets.join('；'), 160)
-        : (latest.text.length > 40 ? truncate(latest.text, 160) : undefined),
+        : (latest.text.length > 40 ? truncate(feishuText(latest.text), 160) : undefined),
       priority: msgs.some(m => m.deadlineAt) ? 'high' : 'medium',
       url: latest.url,
       createdAt: latest.ts,
@@ -559,22 +604,23 @@ export function parsePersonalTriageOutput(
     if (!r || typeof r !== 'object') continue;
     const row = r as Record<string, unknown>;
     const source = VALID_SOURCES.has(row.source as PersonalActionSource) ? (row.source as PersonalActionSource) : 'at';
-    const title = typeof row.title === 'string' ? truncate(oneLine(row.title), 48) : '';
+    const title = typeof row.title === 'string' ? truncate(feishuText(row.title), 48) : '';
     if (!title) continue;
     const rawId = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : `${source}:${title}`;
     const id = stableId(source, rawId);
     if (seen.has(id)) continue;
     seen.add(id);
     const baseKey = rawId.split(':').slice(0, 2).join(':');
-    const url = (typeof row.url === 'string' && /^https?:\/\//.test(row.url.trim()) ? row.url.trim() : undefined)
-      ?? urlById.get(rawId)
-      ?? urlById.get(baseKey);
+    const url = urlById.get(rawId) ?? urlById.get(baseKey) ?? (typeof row.url === 'string' && /^https?:\/\//.test(row.url.trim()) ? row.url.trim() : undefined);
     const priority = VALID_PRIOS.has(row.priority as PersonalActionPriority) ? (row.priority as PersonalActionPriority) : 'medium';
-    const rawWho = typeof row.who === 'string' && row.who.trim() ? truncate(oneLine(row.who), 40) : undefined;
-    const detail = typeof row.detail === 'string' && row.detail.trim() ? truncate(oneLine(row.detail), 180) : undefined;
+    const rawWho = typeof row.who === 'string' && row.who.trim() ? truncate(feishuText(row.who), 40) : undefined;
+    const detail = typeof row.detail === 'string' && row.detail.trim() ? truncate(feishuText(row.detail), 180) : undefined;
     const due = typeof row.due === 'string' && row.due.trim() ? truncate(oneLine(row.due), 32) : undefined;
 
     const srcMsg = msgById.get(rawId) ?? msgById.get(baseKey);
+    if (srcMsg && isAcknowledgement(srcMsg.text)) continue;
+    const approval = snap.approvals.find(a => a.id === rawId);
+    const meeting = snap.meetings.find(m => 'meeting:' + m.id === baseKey);
     let groupKey: string | undefined;
     if (source === 'at' || source === 'dm') {
       if (srcMsg) {
@@ -586,7 +632,7 @@ export function parsePersonalTriageOutput(
         else if (source === 'at' && fromUrl.chatId) groupKey = `at-chat:${fromUrl.chatId}`;
       }
     }
-    const who = source === 'at' ? formatGroupWho(srcMsg?.chatName, rawWho) : rawWho;
+    const who = source === 'at' ? formatGroupWho(srcMsg?.chatName, rawWho || srcMsg?.sender) : rawWho || srcMsg?.partner;
     const siblingIds = groupKey ? clusterMsgIds.get(groupKey) : undefined;
     const mergedIds = siblingIds && siblingIds.length > 1 ? [...new Set([id, ...siblingIds])] : undefined;
 
@@ -626,7 +672,10 @@ export function parsePersonalTriageOutput(
       ...(due ? { due } : {}),
       priority,
       ...(url ? { url } : {}),
-      createdAt: now,
+      createdAt: srcMsg?.ts ?? approval?.at ?? meeting?.startAt ?? now,
+      incident: !!srcMsg && incident(srcMsg.text),
+      broadcast: !!srcMsg && !!broadcast(srcMsg),
+      ...(source === 'approval' ? { urgent: !!approval && (approval.urgent || /紧急|加急/.test(approval.title)) } : {}),
       ...(groupKey ? { groupKey } : {}),
       ...(mergedIds ? { mergedIds } : {}),
     });
@@ -687,6 +736,12 @@ export function saveTriagedPersonalActions(
   // A resolved question must not reopen simply because its reply aged out.
   const closed = new Map(prev.items.filter(x => x.groupKey && x.status === 'resolved').map(x => [x.groupKey, x]));
   items = items.map(item => {
+    // Approvals without a server timestamp use scan time. Keep the original
+    // time for a pending task so polling never creates a new notification key.
+    if (item.source === 'approval') {
+      const prior = prev.items.find(x => x.source === 'approval' && x.id === item.id);
+      if (prior) return { ...item, createdAt: Math.min(prior.createdAt, item.createdAt) };
+    }
     const prior = item.groupKey && closed.get(item.groupKey);
     if (prior && item.source !== 'promise-debt' && (item.signalAt ?? 0) <= (prior.signalAt ?? prior.createdAt))
       return { ...item, status: 'resolved' };
@@ -717,12 +772,14 @@ export function dismissPersonalAction(
 ): PersonalActionsState {
   const state = loadPersonalActionsState(deckHome);
   const found = state.items.find(x => x.id === id);
+  if (!found && state.dismissed[id]) return state;
   state.dismissed[id] = {
     id,
     source: found?.source ?? 'at',
     title: found?.title ?? id,
     ...(found?.who ? { who: found.who } : {}),
     dismissedAt: now,
+    ...(found?.url ? { url: found.url } : {}),
     groupKey: found?.groupKey,
     ...(found?.mergedIds?.length ? { mergedIds: found.mergedIds } : {}),
   };
@@ -731,7 +788,15 @@ export function dismissPersonalAction(
 
 export function restorePersonalAction(deckHome: string, id: string): PersonalActionsState {
   const state = loadPersonalActionsState(deckHome);
-  const group = state.dismissed[id]?.groupKey;
+  if (!Object.hasOwn(state.dismissed, id)) return state;
+  const record = state.dismissed[id];
+  const group = record?.groupKey;
+  // A later scan can drop the original message. Restore its saved reference
+  // without reviving an obsolete P0 signal or duplicating a newer sibling.
+  if (record && !state.items.some(x => x.id === id || (group && x.groupKey === group))) {
+    state.items.push({ id, source: record.source, title: record.title, who: record.who, url: record.url,
+      groupKey: group, mergedIds: record.mergedIds, priority: 'low', incident: false, urgent: false, createdAt: record.dismissedAt });
+  }
   if (group) for (const [k, record] of Object.entries(state.dismissed)) {
     if (record.groupKey === group) delete state.dismissed[k];
   }
@@ -776,14 +841,22 @@ export function reconcilePersonalReplies(snap: PersonalFeishuSnapshot, items: Pe
     const key = item.groupKey;
     if (!key) { result.push(item); continue; }
     const group = messages.filter(m => messageConversationKey(m) === key);
-    const signals = group.filter(m => !m.bot && m.sender !== '机器人' &&
+    const origin = group.find(m => m.bucket + ':' + m.id === item.id);
+    const silent = origin ? broadcast(origin) : item.broadcast || (group.length > 0 && group.every(broadcast));
+    const signals = group.filter(m => !broadcast(m) && !isAcknowledgement(m.text) && !m.bot && m.sender !== '机器人' &&
       (m.mentioned || (m.bucket === 'at' && m.mentioned !== false && snap.atMe.includes(m)) || /[?？]|请确认|能否|麻烦|帮忙/.test(m.text)));
-    const signalAt = Math.max(0, ...signals.map(m => m.ts));
+    const signalAt = silent ? 0 : Math.max(0, ...signals.map(m => m.ts));
     const reply = sent.get(key);
     const newer = reply && reply.ts > (signalAt || item.createdAt);
     if (item.source === 'promise-debt' && !newer) { result.push(item); continue; }
     if (newer && postponed.test(reply.text)) continue;
-    result.push({ ...item, createdAt: signalAt || item.createdAt, signalAt, repeated: new Set(signals.filter(m => m.mentioned && m.ts > (reply?.ts ?? 0)).map(m => m.id)).size > 1,
+    const requests = signals.filter(m => m.bucket === 'at' && m.mentioned && m.direct !== false && m.ts > (reply?.ts ?? 0) &&
+      m.sender === origin?.sender && (m.needsReply || /[?？]|请|催|进展|帮|看下|处理|确认|跟进/.test(m.text)));
+    const repeated = !!origin && requests.includes(origin) && new Set(requests.map(m => m.id)).size > 1;
+    result.push({ ...item, createdAt: origin?.ts ?? (signalAt || item.createdAt), signalAt,
+      repeated, direct: origin?.direct ?? origin?.mentioned,
+      broadcast: !!silent, incident: !!origin && incident(origin.text),
+      priority: silent ? 'low' : item.priority,
       status: newer ? 'resolved' : 'open' });
   }
   for (const [groupKey, m] of sent) {

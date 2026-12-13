@@ -642,6 +642,8 @@ export interface TickResult {
 }
 
 export interface Engine {
+  refreshInbox?(): DeckSnapshot | undefined;
+  requestPreRun?(officeId: string): 'started' | 'running' | 'busy' | undefined;
   /** `git: true` forces a git scan this tick; otherwise git runs every few ticks. */
   tick(opts?: { git?: boolean }): Promise<TickResult>;
   current(): DeckSnapshot | undefined;

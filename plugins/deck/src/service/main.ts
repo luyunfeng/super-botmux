@@ -190,7 +190,7 @@ async function main(): Promise<void> {
     preferredBot: config().notify.larkProfile ?? 'default',
     envFilePath: botmuxEnvPath,
   });
-  let botmuxH5Enabled = false;
+  let botmuxH5Enabled = process.env.BOTMUX_DASHBOARD_FEISHU_H5_ENABLED?.toLowerCase() === 'true';
   let botmuxPort = Number(process.env.BOTMUX_DASHBOARD_PORT || 7891) || 7891;
   if (existsSync(botmuxEnvPath)) {
     try {
@@ -200,6 +200,10 @@ async function main(): Promise<void> {
       if (pm?.[1]) botmuxPort = Number(pm[1]) || botmuxPort;
     } catch { /* ignore unreadable .env */ }
   }
+  try {
+    const activePort = Number(readFileSync(join(homedir(), '.botmux', '.dashboard-port'), 'utf8').trim());
+    if (Number.isInteger(activePort) && activePort > 0 && activePort <= 65535) botmuxPort = activePort;
+  } catch { /* use configured port until the dashboard is running */ }
   let botmuxBaseUrl = `http://127.0.0.1:${botmuxPort}`;
   if (config().web.publicUrl) {
     try {

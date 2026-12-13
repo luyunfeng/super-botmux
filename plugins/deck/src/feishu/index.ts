@@ -295,6 +295,13 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
     if (name === 'deck.view' && value.view === 'story') return cardReply(buildStoryCard());
     if (name === 'deck.view' && value.view === 'memory') return cardReply(buildMemoryCard(deps.engine.current()));
     switch (name) {
+      case 'deck.pa_prerun': {
+        const status = deps.engine.requestPreRun?.(str(value.id).trim());
+        if (!status) return toast('warning', '事项已失效或未启用项目预排查');
+        if (status === 'busy') return toast('warning', '预排查任务已满，请稍后重试');
+        if (status === 'running') return toast('info', '正在预排查，稍后可在指挥中心查看');
+        return toast('success', '已启动只读预排查，稍后可在指挥中心查看');
+      }
       case 'deck.pa_dismiss': {
         const id = str(value.id).trim();
         if (!id) return toast('warning', '缺少待办标识');

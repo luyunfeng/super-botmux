@@ -3,33 +3,28 @@ import type { DeckServerOptions } from '../server.js';
 import { HttpError, isStr, readJson, sendJson } from './http.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { isFeishuClientUserAgent } from '../feishu-h5-auth.js';
 import { loadPersonalActionsState, visiblePersonalActions } from '../../core/personal-actions.js';
 import type { DeckSnapshot } from '../../types.js';
 import { buildBotRoster, renderBotRosterMarkdown, saveBotRole, type BotRoleTier } from '../../core/bot-roster.js';
 import { configPath } from '../../core/config.js';
+
+export function botmuxLinks(base: string, h5: boolean) {
+  return {
+    dashboard: h5 ? base + '/auth/feishu' : base + '/',
+    workbench: h5 ? base + '/auth/feishu?returnTo=%2F%23%2Fagent-workbench' : base + '/workbench',
+  };
+}
+
 export async function portalApi(opts: DeckServerOptions, now: () => number, snapshot: () => Promise<DeckSnapshot>,
   actualPort: number, resolveBotmuxBase: () => string, req: IncomingMessage, res: ServerResponse, method: string, path: string) {
     let m: RegExpExecArray | null;
     if (method === 'GET' && path === '/api/links') {
-      const botmuxDir = join(homedir(), '.botmux');
-      let dashPort = '7891';
-      try {
-        const p = readFileSync(join(botmuxDir, '.dashboard-port'), 'utf8').trim();
-        if (/^\d{2,5}$/.test(p)) dashPort = p;
-      } catch { /* default 7891 */ }
-      const reqHost = String(req.headers.host ?? '').trim();
-      let host = reqHost ? reqHost.replace(/:\d+$/, '') : '';
-      if (!host) {
-        const pub = opts.loadConfig().web.publicUrl;
-        try { if (pub) host = new URL(pub).hostname; } catch { /* ignore */ }
-      }
-      if (!host || host === '0.0.0.0') host = '127.0.0.1';
-      const base = `http://${host}:${dashPort}`;
+      const base = resolveBotmuxBase();
+      const h5 = !!opts.botmuxDashboard?.h5Enabled && isFeishuClientUserAgent(req.headers['user-agent']);
       return sendJson(res, 200, {
         ok: true,
-        workbench: `${base}/workbench`,
-        dashboard: `${base}/`,
+        ...botmuxLinks(base, h5),
         bots: `${base}/#/bots`,
         roles: `${base}/#/roles`,
         schedules: `${base}/#/schedules`,
@@ -112,6 +107,8 @@ export async function portalApi(opts: DeckServerOptions, now: () => number, snap
       const bmPort = opts.botmuxDashboard?.port ?? 7891;
       const hostBase = opts.loadConfig().web.publicUrl;
       const bmBase = resolveBotmuxBase();
+      const direct = botmuxLinks(bmBase, false);
+      const feishu = botmuxLinks(bmBase, true);
       const probe = opts.probeBotmuxHealth ?? (async () => {
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), 1_500);
@@ -144,10 +141,10 @@ export async function portalApi(opts: DeckServerOptions, now: () => number, snap
           port: bmPort,
           h5Enabled,
 
-          dashboardUrl: `${bmBase}/`,
-          workbenchUrl: `${bmBase}/workbench`,
-          dashboardH5Url: `${bmBase}/auth/feishu`,
-          workbenchH5Url: `${bmBase}/auth/feishu?returnTo=%2F%23%2Fagent-workbench`,
+          dashboardUrl: direct.dashboard,
+          workbenchUrl: direct.workbench,
+          dashboardH5Url: feishu.dashboard,
+          workbenchH5Url: feishu.workbench,
         },
       });
     }

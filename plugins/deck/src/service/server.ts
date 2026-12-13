@@ -1,6 +1,6 @@
 import { HttpError, isObj, isStr, isStrArr, readJson, sendJson } from './routes/http.js';
 import { createOfficeRoutes } from './routes/office.js';
-import { portalApi } from './routes/portal.js';
+import { botmuxLinks, portalApi } from './routes/portal.js';
 import { devApi } from './routes/dev.js';
 import { loadPersonalActionsState, type DevStoryContext, type PersonalActionItem, type PersonalStoryEntry } from '../core/personal-actions.js';
 import { loadDocMemory, type ScannedDocInput } from '../core/doc-memory.js';
@@ -296,8 +296,6 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   const timers = new Set<NodeJS.Timeout>();
   let closed = false;
 
-  const { officeApi, loadPersonal, runPersonalTriage, runDocSync, TRIAGE_PATROL_MS, DOC_SYNC_PATROL_MS } = createOfficeRoutes(opts, now);
-
   const resolveBotmuxBase = (): string => {
     const bmPort = opts.botmuxDashboard?.port ?? 7891;
     let bmBase = opts.botmuxDashboard?.baseUrl;
@@ -325,6 +323,17 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of sseClients) c.write(frame);
   };
+
+  const { officeApi, publishActions, loadPersonal, runPersonalTriage, runDocSync, TRIAGE_PATROL_MS, DOC_SYNC_PATROL_MS } =
+    createOfficeRoutes(opts, now, actions => {
+      const refreshed = opts.engine.refreshInbox?.();
+      if (refreshed) {
+        // An older queued frame must not undo a dismissal in other tabs.
+        pendingSnapshot = undefined;
+        sseSend('snapshot', refreshed);
+      }
+      sseSend('personal-actions', actions);
+    });
 
   const scheduleSnapshot = (snap: DeckSnapshot): void => {
     pendingSnapshot = snap;
@@ -774,6 +783,8 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       const out = await race(opts.feishu.handleCardAction(body as never), {
         schemaVersion: 1 as const, ack: { toast: { type: 'info' as const, content: '处理中，请稍后刷新' } },
       });
+      if ((body.actionName || (body.action as { value?: { action?: string } })?.value?.action) === 'deck.pa_dismiss'
+          && out.ack?.toast?.type === 'success') publishActions();
       return sendJson(res, 200, out);
     } catch (err) {
       console.error('[deck] feishu handler failed:', (err as Error).message);
@@ -799,6 +810,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     const url = new URL(req.url ?? '/', 'http://deck.local');
     const path = url.pathname;
 
+    if (method === 'GET' && path === '/favicon.ico') { res.writeHead(204); return void res.end(); }
     if (path === '/health') return sendJson(res, 200, { ok: true, version: VERSION });
 
     if (path === '/auth/feishu' || path === '/auth/feishu/exchange') {
@@ -868,16 +880,9 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     if (method === 'GET' && path === '/') return servePage(res);
     if (method === 'GET' && path === '/hub') return sendText(res, 200, renderHubPageHtml(), 'text/html');
     if (method === 'GET' && (path === '/hub/go/dashboard' || path === '/hub/go/workbench')) {
-      const bmBase = resolveBotmuxBase();
-      const isWb = path === '/hub/go/workbench';
-      let target: string;
-      if (opts.botmuxDashboard?.h5Enabled && isFeishuClientUserAgent(req.headers['user-agent'])) {
-        target = isWb
-          ? `${bmBase}/auth/feishu?returnTo=%2F%23%2Fagent-workbench`
-          : `${bmBase}/auth/feishu`;
-      } else {
-        target = isWb ? `${bmBase}/workbench` : `${bmBase}/`;
-      }
+      const h5 = !!opts.botmuxDashboard?.h5Enabled && isFeishuClientUserAgent(req.headers['user-agent']);
+      const links = botmuxLinks(resolveBotmuxBase(), h5);
+      const target = path === '/hub/go/workbench' ? links.workbench : links.dashboard;
       res.writeHead(302, {
         location: target,
         'cache-control': 'no-store',

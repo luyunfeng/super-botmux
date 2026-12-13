@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRegistry } from '../../plugins/deck/src/adapters/registry.js';
+import { inboxCard } from '../../plugins/deck/src/feishu/cards.js';
+import type { InboxItem } from '../../plugins/deck/src/core/attention-inbox.js';
 import { createNotifier } from '../../plugins/deck/src/feishu/index.js';
 import { saveTriagedPersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
 import type {
@@ -324,16 +326,92 @@ it('batches P1 at two slots, sends urgent requests once and never pushes P2', as
   const s = setup();
   const n = s.make();
   const r = tick([]);
+  s.setNow(T0 - 2 * 3600000);
+  r.snapshot.attentionInbox = [];
+  await n.onOfficeTick!(r);
   r.snapshot.attentionInbox = (['P0','P1','P2'] as const).map(priority => ({
     id:priority, officeId:priority, correlationKey:priority, priority, firstSeen:T0, members:[priority],
     severity:'medium', title:'item-' + priority, kind:'office',
   }));
   for (const hours of [-1,0,0,1,6,6]) {
     s.setNow(T0 + hours * 3600000);
+    if (hours === 6) r.snapshot.attentionInbox[1].since = T0 + 5 * 3600000;
     await n.onOfficeTick!(r);
   }
   expect(s.calls).toHaveLength(3);
   expect(JSON.stringify(s.bodies[0])).toContain('item-P0');
   expect(JSON.stringify(s.bodies[1])).toContain('item-P1');
   expect(JSON.stringify(s.bodies)).not.toContain('item-P2');
+});
+
+function office(id: string, since = T0): InboxItem {
+  return { id, officeId: id, correlationKey: id, priority: 'P0', firstSeen: T0, since, members: [id],
+    severity: 'high', kind: 'office', title: '故障-' + id };
+}
+
+it('silently baselines existing requests and suppresses delayed history and stale requests after restart', async () => {
+  const s = setup();
+  const r = tick([]);
+  r.snapshot.attentionInbox = [office('baseline')];
+  await s.make().onOfficeTick!(r);
+  const n = s.make();
+  r.snapshot.attentionInbox.push(office('late', T0 - 60_000));
+  await n.onOfficeTick!(r);
+  const later = T0 + 6 * 3600000;
+  s.setNow(later);
+  r.snapshot.attentionInbox.push(office('old', later - 7200001));
+  await n.onOfficeTick!(r);
+  expect(s.calls).toHaveLength(0);
+  r.snapshot.attentionInbox.push(office('fresh', later));
+  await n.onOfficeTick!(r);
+  expect(s.calls).toHaveLength(1);
+  expect(s.bodies[0].content).toContain('故障-fresh');
+  expect(s.bodies[0].content).not.toMatch(/故障-(baseline|old|late)/);
+});
+
+it('sends one card per office P0 batch and persists all keys only after a successful retry', async () => {
+  let fail = true;
+  const s = setup({}, async () => fail ? { ...ok, code: 1 } : ok);
+  const n = s.make();
+  const r = tick([]);
+  r.snapshot.attentionInbox = [];
+  await n.onOfficeTick!(r);
+  r.snapshot.attentionInbox = Array.from({ length: 7 }, (_, i) => office(String(i)));
+  await n.onOfficeTick!(r);
+  expect(s.calls).toHaveLength(1);
+  fail = false;
+  await Promise.all([n.onOfficeTick!(r), n.onOfficeTick!(r)]);
+  expect(s.calls).toHaveLength(2);
+  expect(s.bodies[0].uuid).toBe(s.bodies[1].uuid);
+  expect(s.calls.flat().join(' ')).not.toContain('?t=');
+  expect(s.bodies[1].content).toContain('http://x/?t=1');
+  const card = JSON.parse(s.bodies[1].content);
+  expect(card.body.elements.filter((x: any) => x.tag === 'interactive_container')).toHaveLength(5);
+  expect(s.bodies[1].content).toContain('故障-4');
+  expect(s.bodies[1].content).not.toContain('故障-5');
+  expect(s.bodies[1].content).toContain('其余 2');
+  r.snapshot.attentionInbox.reverse();
+  await s.make().onOfficeTick!(r);
+  expect(s.calls).toHaveLength(2);
+});
+
+it('builds clean interactive inbox cards with per-item callback IDs, safe links and a board fallback', () => {
+  const item = { ...office('req'), title: '<card> @小甲(ou_abc123)  \n  排查</card>', who: '服务群 · 小乙',
+    detail: '<at user_id="all"></at> @_all @所有人 延迟上升', url: 'https://applink.feishu.cn/message',
+    briefKey: 'job', brief: { facts: ['命中入口'], paths: ['app.ts'], draft: '私有草稿' } };
+  const card = inboxCard([item], 'https://deck.test/?t=private');
+  const json = JSON.stringify(card);
+  expect(json).not.toMatch(/ou_|card&gt;|<card>|@_all|@所有人|user_id|私有草稿/);
+  for (const text of ['@小甲 排查', '服务群 · 小乙', '延迟上升', '命中入口', 'app.ts']) expect(json).toContain(text);
+  const actions = JSON.parse(json).body.elements.flatMap((x: any) => x.elements ?? x)
+    .flatMap((x: any) => x.columns ?? []).flatMap((x: any) => x.elements[0].behaviors);
+  expect(actions).toEqual(expect.arrayContaining([
+    { type: 'open_url', default_url: item.url },
+    { type: 'open_url', default_url: 'https://deck.test/?t=private' },
+    { type: 'callback', value: { action: 'deck.pa_dismiss', id: item.id } },
+    { type: 'callback', value: { action: 'deck.pa_prerun', id: item.id } },
+  ]));
+  const fallback = JSON.stringify(inboxCard([{ ...office('other'), url: 'javascript:alert(1)' }]));
+  expect(fallback).not.toMatch(/javascript:|pa_prerun/);
+  expect(fallback).toContain('deck.view');
 });

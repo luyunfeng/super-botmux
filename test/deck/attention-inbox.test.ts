@@ -8,7 +8,7 @@ import { createExec } from '../../plugins/deck/src/core/exec.js';
 import { loadConfig, saveConfig } from '../../plugins/deck/src/core/config.js';
 import { createStore } from '../../plugins/deck/src/core/store.js';
 import { detectContext, findCardForContext } from '../../plugins/deck/src/core/context.js';
-import { buildFallbackPersonalActions, dismissPersonalAction, loadPersonalActionsState, saveTriagedPersonalActions, visiblePersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
+import { buildFallbackPersonalActions, parsePersonalTriageOutput, dismissPersonalAction, loadPersonalActionsState, saveTriagedPersonalActions, visiblePersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
 import { fetchPersonalFeishu } from '../../plugins/deck/src/scan/feishu-personal.js';
 import { preRun } from '../../plugins/deck/src/core/pre-runner.js';
 import { EntryRegistry } from '../../plugins/deck/src/adapters/registry.js';
@@ -157,4 +157,90 @@ it.runIf(['linux', 'darwin'].includes(process.platform))('isolates the draft CLI
   expect(inbox(snap, cfg)[0].brief).toMatchObject({ draft: 'new', paths: ['gateway.ts', 'gateway.ts'] });
   cfg.preRunner.enabled = false;
   expect(inbox(snap, cfg)[0].brief).toBeUndefined();
+});
+
+it('keeps broadcasts silent through scan, model and inbox, and counts only unanswered personal requests', async () => {
+  const row = (chat_id: string, content: string, i: number, sender_type = 'user') => ({
+    chat_id, message_id: chat_id + i, content, create_time: String(now - 10000 + i),
+    sender: { name: '同事', sender_type, id: { open_id: 'ou_other' } },
+  });
+  const incoming = [
+    row('class', '<at user_id="all"></at> 请提交作业', 1),
+    row('class', '@_all  今天截止', 2),
+    row('group', '@所有人 核心告警', 1),
+    row('follow', '<at user_id="ou_self">我</at> 请确认修复进度', 1),
+    row('follow', '<card> @我(ou_self)\n  请跟进</card>', 2),
+    row('single', '@我(ou_self) 能否确认？', 1),
+    row('single', '@_all 请确认', 2),
+    row('single', '@我(ou_self) 请跟进', 3, 'app'),
+    row('unknown', '请处理', 1), row('unknown', '请跟进', 2),
+    ...['对的', '好的', '收到！', 'ok', '嗯', '谢谢'].map((t, i) => row('follow', '@我(ou_self) ' + t, i + 3)),
+  ];
+  const exec: Exec = async (_, args) => ({ code: 0, stderr: '', stdout: JSON.stringify(args.includes('auth') ?
+    { identities: { user: { openId: 'ou_self' } } } : { data: { messages: args.includes('--is-at-me') ? incoming : [] } }) });
+  const scan = await fetchPersonalFeishu(exec, 'test', now, []);
+  const items = buildFallbackPersonalActions(scan, now);
+  saveTriagedPersonalActions(home, items, 'test', now);
+  const inbox = createAttentionInbox(home, exec);
+  const read = () => inbox(snapshot(), loadConfig(home));
+  expect(read().filter(x => x.priority === 'P0')).toMatchObject([{ officeId: 'at:follow2', title: '@我 请跟进' }]);
+  expect(read().filter(x => x.priority === 'P2').map(x => x.officeId).sort()).toEqual(['at:class2', 'at:group1']);
+  expect(read().find(x => x.officeId === 'at:follow2')?.detail).not.toMatch(/收到|好的|ou_|<card>|<at/);
+  const model = parsePersonalTriageOutput(JSON.stringify({ items: [
+    { source: 'at', id: 'at:class2', title: '生产故障', priority: 'high' },
+    { source: 'at', id: 'at:follow3', title: '核心告警', priority: 'high' },
+  ] }), scan, now)!;
+  saveTriagedPersonalActions(home, model.items, 'test', now);
+  expect(read()).toMatchObject([{ priority: 'P2', officeId: 'at:class2' }]);
+  scan.sentByMe = [{ bucket: 'at', id: 'sent', chatId: 'follow', ts: now - 9999, text: '处理中' }];
+  saveTriagedPersonalActions(home, buildFallbackPersonalActions(scan, now), 'test', now);
+  expect(read().some(x => x.priority === 'P0')).toBe(false);
+});
+
+it('admits urgent approvals, imminent calendar events and active incidents but rejects legacy false positives', () => {
+  const scan = { at: now, profile: 'test', gaps: [], tagGroups: [], flags: [], dms: [], tasks: [], meetings: [],
+    timeline: [0, 20, 21].map(m => ({ kind: 'event' as const, id: 'cal-' + m, at: now + m * 60000, title: '项目评审' })),
+    approvals: ['普通', '加急'].map(title => ({ kind: 'approval' as const, id: title, title })),
+    atMe: ['核心告警', '线上故障', '生产故障已恢复'].map(text => ({ id: text, bucket: 'at' as const, text, ts: now, mentioned: true })),
+  };
+  const actions = buildFallbackPersonalActions(scan, now);
+  for (const title of ['@_all 作业', '<at user_id="all"></at> 生产故障', '@老师(ou_abc) 收到', '对的']) {
+    actions.push({ source: 'at', id: title, title, createdAt: now, signalAt: now, repeated: true, priority: 'high' });
+  }
+  saveTriagedPersonalActions(home, actions, 'test', now);
+  const inbox = createAttentionInbox(home, createExec());
+  const items = inbox(snapshot(), loadConfig(home));
+  expect(items.filter(x => x.priority === 'P0').map(x => x.officeId).sort()).toEqual(['at:核心告警','at:线上故障','cal-20','加急'].sort());
+  expect(items.filter(x => x.priority === 'P2')).toHaveLength(4);
+  expect(inbox({ ...snapshot(), at: now + 1200000 }, loadConfig(home)).find(x => x.officeId === 'cal-20')?.priority).toBe('P2');
+});
+
+it('rechecks the active item and project route for manual pre-runs and shares the automatic job', async () => {
+  const cfg = { ...loadConfig(home), projectRoutes: [{ match: 'gateway', repo: home }] };
+  saveTriagedPersonalActions(home, [{ id: 'm', title: 'gateway', source: 'at', priority: 'medium', createdAt: now }], 'test', now);
+  const calls: string[] = [];
+  const inbox = createAttentionInbox(home, async (cmd, _args, opts) => {
+    calls.push(cmd + ':' + opts?.cwd);
+    return { code: 0, stdout: 'gateway.ts', stderr: '' };
+  });
+  expect(inbox(snapshot(), cfg)[0].briefKey).toBeTruthy();
+  expect(inbox.requestPreRun('m', cfg, now)).toBe('running');
+  await new Promise(r => setImmediate(r));
+  expect(inbox.requestPreRun('m', { ...cfg, projectRoutes: [] }, now)).toBeUndefined();
+  expect(inbox.requestPreRun('m', cfg, now)).toBe('started');
+  await new Promise(r => setImmediate(r));
+  expect(inbox(snapshot(), cfg)[0].brief?.paths).toContain('gateway.ts');
+  dismissPersonalAction(home, 'm', now);
+  expect(inbox.requestPreRun('m', cfg, now)).toBeUndefined();
+  expect(calls).toEqual(Array(4).fill('rg:' + home));
+});
+
+it('does not mint a new P0 key when polling a pending approval with no server timestamp', () => {
+  const scan = { at: now, profile: 'test', gaps: [], tagGroups: [], flags: [], dms: [], tasks: [], meetings: [],
+    timeline: [], atMe: [], approvals: [{ kind: 'approval' as const, id: 'pending', title: '上线申请', urgent: true }] };
+  const inbox = createAttentionInbox(home, createExec());
+  for (const at of [now, now + 300000]) {
+    saveTriagedPersonalActions(home, buildFallbackPersonalActions(scan, at), 'test', at);
+    expect(inbox({ ...snapshot(), at }, loadConfig(home))).toMatchObject([{ priority: 'P0', since: now }]);
+  }
 });

@@ -380,3 +380,14 @@ it('handles an office callback while the first development snapshot is unavailab
   expect(trigger).toHaveBeenCalledOnce();
   expect(tick).not.toHaveBeenCalled();
 });
+
+it('authorizes manual pre-runs and forwards only the office ID to the engine', async () => {
+  const { act, deps } = setup();
+  const run = vi.fn(() => 'started' as const);
+  deps.engine.requestPreRun = run;
+  const value = { id: 'req', repo: '/untrusted', title: 'untrusted' };
+  expect((await act('deck.pa_prerun', value, {}, false)).ack?.toast?.type).toBe('error');
+  expect(run).not.toHaveBeenCalled();
+  expect((await act('deck.pa_prerun', value)).ack?.toast?.type).toBe('success');
+  expect(run.mock.calls).toEqual([['req']]);
+});

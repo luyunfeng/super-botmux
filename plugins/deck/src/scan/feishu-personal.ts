@@ -1,5 +1,6 @@
 // Personal Feishu aggregator for deck: calendar, @me mentions, DMs, flags, tasks, approvals.
 // Runs locally via `lark-cli --as user` with bounded single-page queries and in-memory TTL caching.
+import { feishuText, hasBroadcast, isAcknowledgement } from '../core/feishu-text.js';
 import { DEFAULT_CONFIG } from '../core/config.js';
 import type { Exec } from '../types.js';
 import { oneLine, truncate } from '../core/text.js';
@@ -11,6 +12,7 @@ export interface PersonalTimelineItem {
   at?: number;
   endAt?: number;
   dayOnly?: boolean;
+  urgent?: boolean;
   subtitle?: string;
   url?: string;
 }
@@ -29,6 +31,8 @@ export interface PersonalMessageItem {
   needsReply?: boolean;
   bot?: boolean;
   mentioned?: boolean;
+  direct?: boolean;
+  broadcast?: boolean;
   url?: string;
 }
 
@@ -222,6 +226,19 @@ export async function fetchPersonalFeishu(
   const calStart = bjIsoNoMs(dayStart);
   const calEnd = bjIsoNoMs(dayStart + 48 * HOUR);
   const sentByMe: PersonalMessageItem[] = [];
+  // --is-at-me also returns @all. Only an explicit owner match overrides a broadcast.
+  const messageFields = (r: Row, text: string, searched = false) => {
+    const mentions = Array.isArray(r.mentions) ? r.mentions : [];
+    const ids = mentions.map((m: Row) => m.id?.open_id ?? m.open_id ?? m.id);
+    const explicitIds = [...text.matchAll(/(?:user_id\s*=\s*["']|[(（])(ou_[\w-]+)["')）]/gi)].map(m => m[1]);
+    const direct = Boolean(ownerOpenId && (ids.includes(ownerOpenId) || explicitIds.includes(ownerOpenId))) ||
+      Boolean(searched && ownerName && !ids.length && !explicitIds.length && text.includes('@' + ownerName));
+    const broadcast = !direct && (hasBroadcast(text) || ids.includes('all'));
+    const clean = feishuText(text);
+    const mentioned = !broadcast && (direct || (searched && !ids.length && !explicitIds.length));
+    return { text: truncate(clean, 180), broadcast, mentioned, direct,
+      needsReply: !broadcast && !isAcknowledgement(clean) && NEEDS_REPLY_RE.test(clean) };
+  };
   const isBot = (r: Row) => r.is_bot === true || r.sender?.is_bot === true || /^(app|bot)$/i.test(r.sender?.sender_type ?? r.sender?.type ?? r.sender_type ?? '') || senderName(r) === '机器人';
   const msgSince = bjIsoNoMs(now - 48 * HOUR);
   const tagMsgSince = bjIsoNoMs(now - 72 * HOUR);
@@ -285,15 +302,14 @@ export async function fetchPersonalFeishu(
         const threadId = extractThreadId(r, url);
         const item: PersonalMessageItem = {
           id: String(r.message_id),
-          bucket: 'at', bot: isBot(r), mentioned: true,
+          bucket: 'at', bot: isBot(r),
           chatId: typeof r.chat_id === 'string' ? r.chat_id : undefined,
           ...(chatName ? { chatName } : {}),
           ...(threadId ? { threadId } : {}),
           sender: senderName(r) || '群成员',
-          text: truncate(text, 160),
+          ...messageFields(r, text, true),
           ts,
           deadlineAt,
-          needsReply: NEEDS_REPLY_RE.test(text),
           url,
         };
         atMe.push(item);
@@ -301,7 +317,7 @@ export async function fetchPersonalFeishu(
           timeline.push({
             id: `deadline:${item.id}`,
             kind: 'deadline',
-            title: truncate(text, 70),
+            title: truncate(feishuText(text), 70),
             at: deadlineAt,
             subtitle: `消息截止 · ${item.sender}`,
             url: item.url,
@@ -330,10 +346,9 @@ export async function fetchPersonalFeishu(
           ...(threadId ? { threadId } : {}),
           sender: senderName(r),
           partner: partnerName(r),
-          text: truncate(text, 160),
+          ...messageFields(r, text),
           ts,
           deadlineAt: inferDeadline(text, ts),
-          needsReply: NEEDS_REPLY_RE.test(text),
           url,
         });
       }
@@ -392,6 +407,7 @@ export async function fetchPersonalFeishu(
         approvals.push({
           id: `approval:${id}`,
           kind: 'approval',
+          urgent: r.is_urgent === true || r.urgent === true,
           title: truncate(oneLine(String(r.title || r.approval_name || '待处理审批')), 80),
           at: parseTs(r.start_time ?? r.create_time),
           subtitle: '飞书审批',
@@ -540,15 +556,14 @@ export async function fetchPersonalFeishu(
               const threadId = extractThreadId(r, url);
               msgs.push({
                 id: String(r.message_id),
-                bucket: 'at', bot: isBot(r), mentioned: false,
+                bucket: 'at', bot: isBot(r),
                 chatId,
                 chatName,
                 ...(threadId ? { threadId } : {}),
                 sender: senderName(r) || '群成员',
-                text: truncate(text, 180),
+                ...messageFields(r, text),
                 ts,
                 deadlineAt: inferDeadline(text, ts),
-                needsReply: NEEDS_REPLY_RE.test(text),
                 url,
               });
             }

@@ -3,15 +3,17 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Attention, DeckConfig, DeckSnapshot, Exec } from '../types.js';
 import { canonicalPath, writeFileAtomic } from './paths.js';
-import { loadPersonalActionsState, visiblePersonalActions } from './personal-actions.js';
+import { feishuText } from './feishu-text.js';
+import { loadPersonalActionsState, visiblePersonalActions, officePriority, type PersonalActionItem } from './personal-actions.js';
 import { preRun, type PreRunBrief } from './pre-runner.js';
-import { dayKey, localMinutes } from './time.js';
+import { clock, dayKey, localMinutes } from './time.js';
 
 export interface InboxItem extends Attention {
   correlationKey: string;
   priority: 'P0' | 'P1' | 'P2';
   members: string[];
   officeId?: string;
+  who?: string;
   url?: string;
   dirtyPath?: string;
   brief?: PreRunBrief;
@@ -40,7 +42,38 @@ export function createAttentionInbox(home: string, exec: Exec) {
   const retry = new Map<string, number>();
   let initialized = false;
   let lastReport = '';
-  return (snap: DeckSnapshot, cfg: DeckConfig): InboxItem[] => {
+  const active = () => visiblePersonalActions(loadPersonalActionsState(home)).active;
+  const routeFor = (x: PersonalActionItem, cfg: DeckConfig) =>
+    cfg.projectRoutes?.find(r => r.match && [x.who, x.title, x.detail, x.groupKey].some(v => v?.includes(r.match)));
+  function jobFor(x: PersonalActionItem, cfg: DeckConfig, repo?: string) {
+    if (!repo || !['at', 'dm'].includes(x.source) || cfg.preRunner?.enabled === false || cfg.preRunner?.cli === 'off') return;
+    const title = feishuText(x.title);
+    const key = createHash('sha256').update(JSON.stringify([repo, x.id, title, cfg.preRunner])).digest('hex');
+    return { key, repo, title };
+  }
+  function start(job: NonNullable<ReturnType<typeof jobFor>>, cfg: DeckConfig, now: number) {
+    const { key, repo, title } = job;
+    if (running.has(key)) return 'running';
+    if (running.size >= 2) return 'busy';
+    running.add(key);
+    void preRun(exec, repo, title, cfg).then(brief => {
+      briefs.set(key, brief);
+      if (briefs.size > 100) briefs.delete(briefs.keys().next().value!);
+      retry.delete(key);
+    }).catch(() => {
+      retry.set(key, now + 30 * 60_000);
+      if (retry.size > 100) retry.delete(retry.keys().next().value!);
+    }).finally(() => running.delete(key));
+    return 'started';
+  }
+  function requestPreRun(id: string, cfg: DeckConfig, now: number) {
+    const x = active().find(x => x.id === id);
+    if (!x || officePriority(x, now) === 'P2') return;
+    const repo = routeFor(x, cfg)?.repo;
+    const job = jobFor(x, cfg, repo && canonicalPath(repo));
+    if (job) return start(job, cfg, now);
+  }
+  const scan = (snap: DeckSnapshot, cfg: DeckConfig): InboxItem[] => {
     const now = snap.at;
     const aliases = new Map<string, string>();
     for (const a of snap.agents) {
@@ -91,31 +124,24 @@ export function createAttentionInbox(home: string, exec: Exec) {
       add({ kind: 'dirty', id: 'dirty:' + dir, title: b.repoName + ' · ' + b.name + ' 有 ' + b.dirty + ' 处未提交改动',
         severity: 'low', repo: b.repo, branch: b.name, since: at }, 'P2', dir, { dirtyPath: dir });
     }
-    for (const x of visiblePersonalActions(loadPersonalActionsState(home)).active) {
+    for (const x of active()) {
       const key = x.groupKey?.replace(/^(at|dm)-chat:(.+)$/, 'feishu:$2:').replace(/^at-thread:/, 'feishu:');
-      const route = cfg.projectRoutes?.find(r => r.match && [x.who, x.title, x.detail, x.groupKey].some(v => v?.includes(r.match)));
+      const priority = officePriority(x, now);
+      const route = priority !== 'P2' ? routeFor(x, cfg) : undefined;
       const repo = route?.repo && canonicalPath(route.repo);
       const branch = route?.branch || snap.repos.find(r => r.path === repo)?.defaultBranch;
-      const priority = x.source === 'promise-debt' ? 'P1' : x.repeated || /生产故障|P0告警/.test(x.title) ? 'P0' : x.priority === 'low' ? 'P2' : 'P1';
-      const item = add({ kind: 'office', id: 'office:' + x.id, title: x.title, detail: [x.who, x.detail].filter(Boolean).join(' · '),
+      const who = feishuText(x.who);
+      const summary = [x.startAt ? clock(x.startAt, cfg.timezone) + ' 开始' : '', feishuText(x.detail)].filter(Boolean).join(' · ');
+      const item = add({ kind: 'office', id: 'office:' + x.id, title: feishuText(x.title),
+        detail: [who, summary].filter(Boolean).join(' · '),
         severity: priority === 'P0' ? 'high' : priority === 'P1' ? 'medium' : 'low', since: x.createdAt, repo, branch },
-        priority, key, { officeId: x.id, url: x.url });
-      if (!repo || priority === 'P2' || !['at','dm'].includes(x.source)) continue;
+        priority, key, { officeId: x.id, who, url: x.url });
+      const job = jobFor(x, cfg, repo);
+      if (!job || item.officeId !== x.id) continue;
       const prev = previous.get(item.correlationKey);
-      if (cfg.preRunner?.enabled === false || cfg.preRunner?.cli === 'off') continue;
-      const job = createHash('sha256').update(JSON.stringify([repo, x.id, x.title, cfg.preRunner])).digest('hex');
-      item.briefKey = job;
-      item.brief = briefs.get(job) ?? (prev?.briefKey === job ? prev.brief : undefined);
-      if (!item.brief && !running.has(job) && (retry.get(job) ?? 0) <= now && running.size < 2) {
-        running.add(job);
-        void preRun(exec, repo, x.title, cfg).then(brief => {
-          briefs.set(job, brief);
-          if (briefs.size > 100) briefs.delete(briefs.keys().next().value!);
-        }).catch(() => {
-          retry.set(job, now + 30 * 60_000);
-          if (retry.size > 100) retry.delete(retry.keys().next().value!);
-        }).finally(() => running.delete(job));
-      }
+      item.briefKey = job.key;
+      item.brief = briefs.get(job.key) ?? (prev?.briefKey === job.key ? prev.brief : undefined);
+      if (!item.brief && (retry.get(job.key) ?? 0) <= now) start(job, cfg, now);
     }
     const items = [...byKey.values()].sort((a,b) => a.priority.localeCompare(b.priority) || a.firstSeen - b.firstSeen);
     const next = { items, dirty };
@@ -133,4 +159,5 @@ export function createAttentionInbox(home: string, exec: Exec) {
     state = next;
     return items;
   };
+  return Object.assign(scan, { requestPreRun });
 }

@@ -655,11 +655,11 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
       <span>Super Agent 指挥台</span>
     </a>
-    <a class="sidebar-item" id="nav-dash" href="#">
+    <a class="sidebar-item" id="nav-dash" href="/hub/go/dashboard">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><path d="M12 18v2"/></svg>
       <span>Botmux 管理面板</span>
     </a>
-    <a class="sidebar-item" id="nav-wb" href="#">
+    <a class="sidebar-item" id="nav-wb" href="/hub/go/workbench">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
       <span>Botmux 工作台</span>
     </a>
@@ -763,7 +763,7 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
           </div>
           <span class="chevron" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
         </a>
-        <a class="list-row" id="go-dash" href="#">
+        <a class="list-row" id="go-dash" href="/hub/go/dashboard">
           <div class="row-lead">
             <span class="row-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8"/><path d="M12 18v2"/></svg>
@@ -780,7 +780,7 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
           </div>
         </a>
 
-        <a class="list-row" id="go-wb" href="#">
+        <a class="list-row" id="go-wb" href="/hub/go/workbench">
           <div class="row-lead">
             <span class="row-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -831,7 +831,7 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
     <span>指挥台</span>
   </a>
-  <a class="tab" id="tab-wb" href="#">
+  <a class="tab" id="tab-wb" href="/hub/go/workbench">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
     <span>工作台</span>
   </a>

@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DeckServerOptions } from '../server.js';
+import { feishuText } from '../../core/feishu-text.js';
 import { HttpError, isStr, readJson, sendJson } from './http.js';
 import type { PersonalFeishuSnapshot } from '../../scan/feishu-personal.js';
 import {
-  buildFallbackPersonalActions, reconcilePersonalReplies,
+  buildFallbackPersonalActions, officePriority, reconcilePersonalReplies,
   dismissMemorySuggestion,
   dismissPersonalAction,
   loadPersonalActionsState,
@@ -34,7 +35,7 @@ import {
   patchDocMemoryItem,
   queryDocMemory,
 } from '../../core/doc-memory.js';
-export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
+export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, publish: (actions: unknown) => void) {
   // ── Personal Feishu cache & proactive doubao triage (5 min fetch / 30 min patrol) ──
   const PERSONAL_TTL_MS = 5 * 60_000;
   const TRIAGE_PATROL_MS = 30 * 60_000;
@@ -46,14 +47,21 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
     const st = loadPersonalActionsState(opts.deckHome);
     const { active, dismissed } = visiblePersonalActions(st);
     return {
-      active,
-      dismissed,
+      active: active.map(x => ({ ...x, title: feishuText(x.title), who: feishuText(x.who),
+        detail: feishuText(x.detail), tier: officePriority(x, now()) })),
+      dismissed: dismissed.map(x => ({ ...x, title: feishuText(x.title), who: feishuText(x.who) })),
       storyline: st.storyline ?? [],
       memorySuggestions: st.memorySuggestions ?? [],
       updatedAt: st.updatedAt,
       engine: st.engine,
       running: Boolean(triageInflight),
     };
+  };
+
+  const publishActions = () => {
+    const actions = actionsPayload();
+    publish(actions);
+    return actions;
   };
 
   const trackedRepoRoots = (): string[] => {
@@ -93,7 +101,7 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
           // Persist direct replies before waiting on optional language-model triage.
           const st = loadPersonalActionsState(opts.deckHome);
           const current = buildFallbackPersonalActions(snap, now());
-          const preserved = st.items.filter(x => x.source !== 'promise-debt' &&
+          const preserved = st.items.filter(x => x.source !== 'promise-debt' && !x.startAt &&
             (!x.groupKey || snap.gaps.length || x.status === 'resolved') &&
             (x.status !== 'resolved' || now() - x.createdAt < 3 * 86400000) &&
             !current.some(y => x.id === y.id || (x.groupKey && y.groupKey === x.groupKey)));
@@ -381,7 +389,8 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
       const id = decodeURIComponent(m[1]);
       if (m[2] === 'dismiss') dismissPersonalAction(opts.deckHome, id, now());
       else restorePersonalAction(opts.deckHome, id);
-      return sendJson(res, 200, { ok: true, actions: actionsPayload() });
+      const actions = publishActions();
+      return sendJson(res, 200, { ok: true, actions, attentionInbox: opts.engine.current()?.attentionInbox });
     }
 
     if (method === 'POST' && path === '/api/personal/digest') {
@@ -411,5 +420,5 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
 
     throw new HttpError(404, 'not_found', '没有这个接口');
   }
-  return { officeApi, loadPersonal, runPersonalTriage, runDocSync, TRIAGE_PATROL_MS, DOC_SYNC_PATROL_MS };
+  return { officeApi, publishActions, loadPersonal, runPersonalTriage, runDocSync, TRIAGE_PATROL_MS, DOC_SYNC_PATROL_MS };
 }

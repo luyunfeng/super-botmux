@@ -6,7 +6,7 @@ import type {
   AgentView, DeckEvent, Notifier, NotifierDeps, TickResult,
 } from '../types.js';
 import { needsUser } from '../types.js';
-import { batchSlot } from '../core/attention-inbox.js';
+import { batchSlot, type InboxItem } from '../core/attention-inbox.js';
 import { dayKey, inRanges, localMinutes } from '../core/time.js';
 import { loadPersonalActionsState, visiblePersonalActions } from '../core/personal-actions.js';
 import { loadHotMemory } from '../core/personal-memory.js';
@@ -18,6 +18,7 @@ export type NotifierOptions = NotifierDeps & { recap?: RecapFns };
 interface NotifyState {
   /** dedupe key → sent at (epoch ms) */
   sent: Record<string, number>;
+  officeBaseline?: number;
   recapDay?: string;
   /** agent key → first time the notifier saw it blocked; for agents herdr gives no statusSince. */
   blockedSeen: Record<string, number>;
@@ -35,6 +36,7 @@ function loadState(path: string): NotifyState {
     return {
       sent: raw.sent && typeof raw.sent === 'object' ? raw.sent : {},
       recapDay: raw.recapDay,
+      officeBaseline: raw.officeBaseline,
       blockedSeen: raw.blockedSeen && typeof raw.blockedSeen === 'object' ? raw.blockedSeen : {},
     };
   } catch {
@@ -155,7 +157,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
         const agent = result.snapshot.agents.find(a => a.key === x.agent);
         const card = agent && needsUser(agent.status)
           ? agentAlertCard(agent, blockedExcerpt(agent.key, result), { now: t, headline: agentLabel(agent) + ' 卡住了', webUrl, template: 'red' })
-          : inboxCard([x]);
+          : inboxCard([x], webUrl);
         if (await send(profile, to, card, key)) record(key);
       }
     }
@@ -293,21 +295,40 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     onOfficeTick(result) {
       officeChain = officeChain.then(async () => {
         const { notify: n, timezone } = deps.config();
-        if (!n.enabled || !n.larkProfile || quietNow()) return;
+        if (!n.enabled || !n.larkProfile || !result.snapshot.attentionInbox) return;
         const t = now(), slot = batchSlot(t, timezone);
         const st = state ??= loadState(deps.statePath);
-        const inbox = result.snapshot.attentionInbox ?? [];
-        const allowed = inbox.filter(x => x.kind !== 'office' || n.onPersonalTriage !== false);
-        const batches = allowed.filter(x => x.priority === 'P0' && x.kind === 'office').map(x => [x]);
-        if (slot && !st.sent['batch:' + slot]) batches.push(allowed.filter(x => x.priority === 'P1'));
-        for (const items of batches) {
-          if (!items.length) continue;
-          const x = items[0];
-          const key = x.priority === 'P0' ? 'immediate:' + x.correlationKey + ':' + (x.since ?? x.firstSeen) : 'batch:' + slot;
-          if (st.sent[key]) continue;
+        const inbox = result.snapshot.attentionInbox;
+        const immediateKey = (x: InboxItem) => 'immediate:' + x.correlationKey + ':' + (x.since ?? x.firstSeen);
+        // The first scan may precede the async personal fetch. Keep its time
+        // as a lower bound for late-arriving history, even after a restart.
+        const cold = st.officeBaseline === undefined && !Object.keys(st.sent).length;
+        if (cold && n.onPersonalTriage !== false) {
+          st.officeBaseline = t;
+          for (const x of inbox) {
+            if (x.kind === 'office' && x.priority === 'P0') st.sent[immediateKey(x)] = t;
+          }
+          saveState(deps.statePath, st, t);
+        }
+        if (quietNow()) return;
+        const allowed = inbox.filter(x => {
+          if (x.kind !== 'office') return true;
+          const since = x.since ?? x.firstSeen;
+          return n.onPersonalTriage !== false && !cold && since >= (st.officeBaseline ?? 0) && t - since <= 2 * 3_600_000;
+        });
+        const urgent = allowed.filter(x => x.kind === 'office' && x.priority === 'P0' && !st.sent[immediateKey(x)]);
+        const batches: { items: InboxItem[]; keys: string[] }[] = [];
+        if (urgent.length) batches.push({ items: urgent, keys: urgent.map(immediateKey).sort() });
+        if (slot && !st.sent['batch:' + slot]) {
+          const items = allowed.filter(x => x.priority === 'P1');
+          if (items.length) batches.push({ items, keys: ['batch:' + slot] });
+        }
+        for (const { items, keys } of batches) {
           const to = await resolveOwner(n.larkProfile);
-          if (to && await send(n.larkProfile, to, inboxCard(items), key)) {
-            st.sent[key] = t;
+          if (!to) return;
+          const dedupe = keys.length === 1 ? keys[0] : JSON.stringify(keys);
+          if (await send(n.larkProfile, to, inboxCard(items, deps.webUrl?.()), dedupe)) {
+            for (const key of keys) st.sent[key] = t;
             saveState(deps.statePath, st, t);
           }
         }

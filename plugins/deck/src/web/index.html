@@ -341,7 +341,10 @@ button.chip:hover { background: var(--fill); color: var(--fg); }
 .row .panel { min-height:100% }
 .queue-head { display:grid; grid-template-columns:1fr auto; gap:4px 12px }
 .queue-head .src { grid-column:1/-1 }
-.queue-head .right { grid-row:1; grid-column:2 }
+.queue-head .right { grid-row:1; grid-column:2; flex-wrap:wrap }
+.ignored-list { max-height:25rem; overflow:auto; border-bottom:1px solid var(--border); margin-bottom:12px }
+.ignored-list .item { padding:10px 0 }
+[data-act=pa-dismissed-toggle][aria-expanded=true] { color:var(--accent); background:var(--fill) }
 .item { display:grid; grid-template-columns:3px minmax(0,1fr) auto; align-items:center; gap:12px; padding:16px 0; border-bottom:1px solid var(--border) }
 .item:last-child { border-bottom:0 }
 .item .t { font-weight:600; font-size:1rem; display:flex; gap:8px; align-items:center; flex-wrap:wrap }
@@ -885,7 +888,7 @@ const S = {
   personal: null, personalActions: { active: [], dismissed: [], storyline: [], memorySuggestions: [], updatedAt: 0, engine: '', running: false },
   memory: { limit: 4000, used: 0, entries: [], archives: [], repoMemories: [], suggestions: [] },
   showMemory: false, memTab: 'hot', memEditIdx: -1, memArchiveWeek: '', memArchiveQuery: '', memArchiveResults: [], memRepoHits: [], memArchiveBusy: false,
-  personalBusy: false, digestBusy: false, triageBusy: false, pushBusy: false, showDismissed: false, inboxTab: 'all',
+  personalBusy: false, digestBusy: false, triageBusy: false, pushBusy: false, showDismissed: false, pendingDismiss: new Set(), inboxTab: 'all',
   config: null, onlyIssues: false, attnAll: false,
   agentFilter: 'all', tlTab: 'schedule', digestTab: 'at',
   openDetails: new Set(), draftDirty: false, screenBusy: false, opener: null,
@@ -1128,10 +1131,13 @@ function renderHeader() {
       (L.dashboard ? '<button class="btn" type="button" data-act="nav-menu" aria-haspopup="menu" title="直达机器人、群角色、定时任务等管理页">更多 ▾</button>' : ''));
   }
 }
+function visibleInbox(s) {
+  return s.attentionInbox?.filter(a => !S.pendingDismiss.has(a.officeId));
+}
 function renderTabs() {
   const s = S.snap;
   const cnt = {
-    overview: (s.attentionInbox || s.attention).length || 0,
+    overview: (visibleInbox(s) || s.attention).length || 0,
     bots: S.roster && S.roster.bots ? S.roster.bots.filter(b => b.tier !== 'legacy').length : 0,
     board: s.cards.filter(x => x.status !== 'dropped' && x.status !== 'done').length,
     branches: s.branches.filter(b => b.flags && b.flags.length).length,
@@ -1172,7 +1178,7 @@ function renderView() {
 /* ───────────── render: overview cockpit (aligned with demo) ───────────── */
 function viewOverview() {
   const s = S.snap, q = S.q;
-  const attn = s.attentionInbox || s.attention.slice().sort((a, b) => ({ high: 0, medium: 1, low: 2 }[a.severity] - { high: 0, medium: 1, low: 2 }[b.severity]));
+  const attn = visibleInbox(s) || s.attention.slice().sort((a, b) => ({ high: 0, medium: 1, low: 2 }[a.severity] - { high: 0, medium: 1, low: 2 }[b.severity]));
   const working = s.agents.filter(a => a.status === 'working');
   const blocked = s.agents.filter(a => ['blocked', 'needs_you'].includes(a.status));
   const reviewCards = s.cards.filter(c => c.status === 'review');
@@ -1187,7 +1193,7 @@ function viewOverview() {
   }).join('');
   const P = S.personal;
   const PA = S.personalActions || { active: [], dismissed: [], updatedAt: 0, engine: '', running: false };
-  const pActive = (PA.active || []).filter(x => matchQ(q, x.title, x.who, x.detail, x.due));
+  const pActive = (PA.active || []).filter(x => !S.pendingDismiss.has(x.id) && matchQ(q, x.title, x.who, x.detail, x.due));
   const pDismissed = PA.dismissed || [];
   const totalNeed = attn.length + (s.attentionInbox ? 0 : pActive.length);
   const meetingNeed = pActive.filter(x => x.source === 'meeting').length;
@@ -1212,12 +1218,12 @@ function viewOverview() {
   const PA_SRC_LABEL = { 'promise-debt': '待兑现', meeting: '会议遗留', at: '群里 @我', dm: '私聊找我', task: '飞书待办', approval: '待审批' };
   const PA_SRC_PILL = { meeting: 'p-bad', approval: 'p-bad', at: 'p-need', dm: 'p-need', task: 'p-work' };
   const paRows = pActive.map(item => {
-    const stripe = item.priority === 'high' ? 's-danger' : item.priority === 'medium' ? 's-need' : 's-info';
+    const stripe = item.tier === 'P0' ? 's-danger' : item.tier === 'P2' ? 's-info' : 's-need';
     const pillCls = PA_SRC_PILL[item.source] || 'p-need';
     const pillTxt = PA_SRC_LABEL[item.source] || '飞书待办';
     const whyParts = [item.who, item.due ? '截止 ' + item.due : '', item.createdAt ? ago(item.createdAt) : ''].filter(Boolean);
     const acts = [];
-    if (item.url) acts.push('<a class="btn sm primary" href="' + esc(item.url) + '" target="_blank" rel="noopener">去飞书 ↗</a>');
+    if (/^https?:\/\//i.test(item.url || '')) acts.push('<a class="btn sm primary" href="' + esc(item.url) + '" target="_blank" rel="noopener">去飞书 ↗</a>');
     acts.push('<button class="btn sm" data-act="pa-mkcard" data-id="' + esc(item.id) + '" title="转为看板任务卡，可派给 Agent 执行">转任务卡</button>');
     acts.push('<button class="btn sm" data-act="pa-dismiss" data-id="' + esc(item.id) + '" title="标记已处理/不再关注，之后巡检不会再出现">取消关注</button>');
     return '<div class="item"><span class="stripe ' + stripe + '"></span><div>' +
@@ -1258,26 +1264,30 @@ function viewOverview() {
   const attnLim = S.attnAll ? 99 : 8;
   const visibleRows = combinedRows.slice(0, attnLim).join('');
   const attnMore = combinedRows.length > 8 ? '<div style="padding-top:8px"><button class="btn sm" data-act="attn-more">' + (S.attnAll ? '收起' : '展开全部 ' + combinedRows.length + ' 条') + '</button></div>' : '';
-  const dismissedBox = pDismissed.length
-    ? '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">' +
-      '<button class="btn sm" data-act="pa-dismissed-toggle">' + (S.showDismissed ? '收起已取消关注' : '已取消关注 (' + pDismissed.length + ')') + '</button>' +
-      (S.showDismissed ? '<div style="margin-top:6px;display:grid;gap:5px">' + pDismissed.slice(0, 15).map(d =>
-        '<div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)"><span class="chip">' + esc(PA_SRC_LABEL[d.source] || '飞书') + '</span><span class="ell" style="flex:1">' + esc(d.title) + (d.who ? ' · ' + esc(d.who) : '') + '</span><button class="btn sm" data-act="pa-restore" data-id="' + esc(d.id) + '">恢复关注</button></div>'
-      ).join('') + '</div>' : '') + '</div>'
-    : '';
+  const ignoredToggle = pDismissed.length ? '<button class="btn sm" data-act="pa-dismissed-toggle" aria-expanded="' +
+    Boolean(S.showDismissed) + '" aria-controls="ignored-items">已忽略 (' + pDismissed.length + ')</button>' : '';
+  const dismissedBox = S.showDismissed && pDismissed.length ? '<div id="ignored-items" class="ignored-list" aria-label="已忽略">' +
+    pDismissed.map(d => {
+      const meta = [PA_SRC_LABEL[d.source] || '飞书', d.who, clock(d.dismissedAt) + ' 取消关注'].filter(Boolean);
+      const link = /^https?:\/\//i.test(d.url || '') ? '<a class="btn sm" href="' + esc(d.url) +
+        '" target="_blank" rel="noopener noreferrer">原消息 ↗</a>' : '';
+      return '<div class="item"><span class="stripe s-info"></span><div><div class="t">' + esc(d.title) +
+        '</div><div class="why">' + esc(meta.join(' · ')) + '</div></div><div class="acts">' + link +
+        '<button class="btn sm" data-act="pa-restore" data-id="' + esc(d.id) + '">恢复关注</button></div></div>';
+    }).join('') + '</div>' : '';
   const triageMeta = PA.updatedAt
     ? '主动提炼 · ' + (PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)
     : '每 30 分钟由豆包引擎自动提炼会议与飞书待办';
   const inboxPanel = '<section class="panel" aria-label="需要你">' +
     '<div class="ph queue-head"><h2>' + icon('inbox', 20) + '需要你</h2><span class="src">' + esc(triageMeta) + '</span>' +
-    '<div class="right">' +
+    '<div class="right">' + ignoredToggle +
     '<button class="btn sm" data-act="personal-triage"' + (S.triageBusy || PA.running ? ' disabled' : '') + '>' + (S.triageBusy || PA.running ? '正在扫描提炼…' : '扫描消息与会议') + '</button>' +
     '<div class="seg" role="tablist">' +
     '<button role="tab" data-act="inbox-tab" data-t="all" aria-selected="' + (S.inboxTab === 'all') + '">全部 ' + totalNeed + '</button>' +
     '<button role="tab" data-act="inbox-tab" data-t="personal" aria-selected="' + (S.inboxTab === 'personal') + '">会议 &amp; 找我 ' + paRows.length + '</button>' +
     '<button role="tab" data-act="inbox-tab" data-t="agent" aria-selected="' + (S.inboxTab === 'agent') + '">Agent ' + devRows.length + '</button>' +
     '</div></div></div>' +
-    '<div class="pb">' + (visibleRows ? visibleRows + attnMore : '<div class="empty">' + (S.inboxTab === 'personal' ? '当前没有待处理的会议遗留或飞书找你事项（可点右上角「立即扫描消息 & 会议」刷新）。' : '现在没有要你拍板或处理的事，很安静。') + '</div>') + dismissedBox + '</div></section>';
+    '<div class="pb">' + dismissedBox + (visibleRows ? visibleRows + attnMore : '<div class="empty">' + (S.inboxTab === 'personal' ? '当前没有待处理的会议遗留或飞书找你事项（可点右上角「立即扫描消息 & 会议」刷新）。' : '现在没有要你拍板或处理的事，很安静。') + '</div>') + '</div></section>';
 
   const tlEvents = S.events.list.filter(e => matchQ(q, e.text, e.agentLabel, e.branch, e.card)).slice(0, 8);
   const evTlItems = tlEvents.map((e, idx) => {
@@ -2330,7 +2340,12 @@ function openMenu(btn, id) {
 }
 async function loadConfig() {
   const r = await api('GET', '/api/config', null, { quiet: true });
-  S.config = r && (r.config || r);
+  // Opening settings revalidates cached data. Do not replace the input
+  // being edited with an identical copy when that request completes.
+  if (!r) return;
+  const config = r.config || r;
+  if (JSON.stringify(config) === JSON.stringify(S.config)) return;
+  S.config = config;
   renderSettings();
   if (S.snap && S.tab === 'branches') renderView();
   if (S.drawer && S.drawer.type === 'agent') updateAgentDrawer();
@@ -2502,6 +2517,27 @@ async function mkFromAttention(id) {
   if (!a) return;
   const body = a.agent ? { title: a.title, fromAgent: a.agent } : a.repo && a.branch ? { title: a.title, fromBranch: { repo: a.repo, branch: a.branch } } : { title: a.title, status: 'inbox' };
   await createCard(body, true);
+}
+async function changeFollow(el, op) {
+  const id = el.dataset.id;
+  if (S.pendingDismiss.has(id)) return;
+  const dismiss = op === 'dismiss';
+  if (dismiss) {
+    S.pendingDismiss.add(id);
+    renderAll();
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
+      $('#view .queue-head')?.closest('.panel')?.animate?.([{ opacity: .8 }, { opacity: 1 }], { duration: 140 });
+  } else el.disabled = true;
+  const r = await api('POST', '/api/personal/actions/' + enc(id) + '/' + op, {});
+  S.pendingDismiss.delete(id);
+  el.disabled = false;
+  if (r?.actions) {
+    S.personalActions = r.actions;
+    if (r.attentionInbox) S.snap.attentionInbox = r.attentionInbox;
+    if (!dismiss) { S.showDismissed = false; S.inboxTab = 'all'; S.attnAll = true; }
+    toast(dismiss ? '已取消关注' : '已恢复关注');
+  }
+  renderAll();
 }
 const ACT = {
   async 'dirty-inspect'(el) {
@@ -2720,16 +2756,8 @@ const ACT = {
     }
     renderView();
   },
-  async 'pa-dismiss'(el) {
-    const id = el.dataset.id;
-    const r = await api('POST', '/api/personal/actions/' + enc(id) + '/dismiss', {});
-    if (r && r.actions) { S.personalActions = r.actions; renderView(); toast('已取消关注，后续巡检不再重复提醒'); }
-  },
-  async 'pa-restore'(el) {
-    const id = el.dataset.id;
-    const r = await api('POST', '/api/personal/actions/' + enc(id) + '/restore', {});
-    if (r && r.actions) { S.personalActions = r.actions; renderView(); toast('已恢复关注'); }
-  },
+  'pa-dismiss'(el) { return changeFollow(el, 'dismiss'); },
+  'pa-restore'(el) { return changeFollow(el, 'restore'); },
   'pa-dismissed-toggle'() { S.showDismissed = !S.showDismissed; renderView(); },
   async 'pa-mkcard'(el) {
     const id = el.dataset.id;
@@ -3219,6 +3247,10 @@ function connect() {
   es = new EventSource('/api/stream');
   es.addEventListener('open', () => setLive(true));
   es.addEventListener('snapshot', ev => { try { applySnapshot(JSON.parse(ev.data)); setLive(true); } catch (e) { /* bad frame */ } });
+  es.addEventListener('personal-actions', ev => {
+    S.personalActions = JSON.parse(ev.data);
+    if (S.tab === 'overview') renderView();
+  });
   es.addEventListener('events', ev => { try { const d = JSON.parse(ev.data); onLiveEvents(Array.isArray(d) ? d : d.events || []); } catch (e) { /* bad frame */ } });
   es.addEventListener('error', () => setLive(false));
 }
