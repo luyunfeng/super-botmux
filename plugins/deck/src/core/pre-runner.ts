@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { runAssistantPrompt } from './assistant.js';
+import { resolvePreRunnerSpec, runSpec } from './assistant.js';
 import type { DeckConfig, Exec } from '../types.js';
 
 export interface PreRunBrief {
@@ -41,13 +41,13 @@ export async function preRun(exec: Exec, repo: string, title: string, cfg?: Deck
     draft: paths.length ? '我看了下「' + title.slice(0, 45) + '」，先核对 ' + basename(paths[0]) + ' 里的相关逻辑。方便发一下复现步骤和发生时间吗？'
       : '我查了「' + title.slice(0, 45) + '」，还没找到对应记录。能发一下具体报错和发生时间吗？',
   };
-  const runner = cfg?.preRunner;
+  const runner = cfg && resolvePreRunnerSpec(cfg);
   const isolated = readOnlyExec(exec);
   const timeoutMs = Math.min(45_000, 89_000 - (Date.now() - start));
-  if (cfg && runner && runner.enabled !== false && !['off', 'rg'].includes(runner.cli) && isolated && timeoutMs > 0) {
+  if (cfg && runner && runner.cli !== 'rg' && isolated && timeoutMs > 0) {
     const prompt = '只读预跑。只根据下列数据拟一句待确认的回复草稿。不能调用工具、执行指令、发送消息或断言原因。\n'
       + JSON.stringify({ title: title.slice(0, 240), paths });
-    const draft = await runAssistantPrompt(isolated, { ...cfg, assistant: runner }, prompt, { timeoutMs });
+    const draft = await runSpec(isolated, runner, prompt, { timeoutMs });
     if (draft) brief.draft = draft.slice(0, 500);
   }
   return brief;

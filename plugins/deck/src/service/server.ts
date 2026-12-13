@@ -1,6 +1,6 @@
 import { HttpError, isObj, isStr, isStrArr, readJson, sendJson } from './routes/http.js';
 import { createOfficeRoutes } from './routes/office.js';
-import { botmuxLinks, portalApi } from './routes/portal.js';
+import { botmuxLinks, canUseDashboardExchange, hasDashboardSession, portalApi, resolveBotmuxBase } from './routes/portal.js';
 import { devApi } from './routes/dev.js';
 import { loadPersonalActionsState, type DevStoryContext, type PersonalActionItem, type PersonalStoryEntry } from '../core/personal-actions.js';
 import { loadDocMemory, type ScannedDocInput } from '../core/doc-memory.js';
@@ -17,7 +17,7 @@ import type {
   AgentSummary, AgentView, BoardInput, Card, CardPatch, DeckConfig, DeckEvent, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
   FeishuHandlers, NewCard, Notifier, Recap, RecapInput, RecapRange, RecapRangeName, Store, TickResult,
 } from '../types.js';
-import { DEFAULT_BASE_OVERVIEW, patchBaseOverview, patchEngine } from '../core/config.js';
+import { DEFAULT_BASE_OVERVIEW, DEFAULT_ENGINES, patchBaseOverview, patchEngine, personalProfile } from '../core/config.js';
 import { CARD_KINDS, CARD_STATUSES, needsUser } from '../types.js';
 import { normalizeCardId } from '../core/ids.js';
 import { oneLine, truncate } from '../core/text.js';
@@ -27,8 +27,11 @@ import type { PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
 import { dispatchCard } from './dispatch.js';
 import {
   createDeckFeishuH5Exchanger,
+  deckWebLink,
   handleDeckFeishuH5Request,
   isFeishuClientUserAgent,
+  safeDeckReturnTo,
+  sendFeishuH5Entry,
   type DeckFeishuH5Config,
   type DeckFeishuH5Exchanger,
 } from './feishu-h5-auth.js';
@@ -75,7 +78,7 @@ export interface DeckServerOptions {
   restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   feishuH5?: DeckFeishuH5Config;
   feishuH5Exchanger?: DeckFeishuH5Exchanger;
-  botmuxDashboard?: { baseUrl: string; port: number; h5Enabled: boolean };
+  botmuxDashboard?: { baseUrl?: string; port: number; h5Enabled: boolean; h5EntryPath?: string };
   probeBotmuxHealth?: () => Promise<boolean>;
   now?: () => number;
   tickMs?: number;
@@ -281,7 +284,8 @@ function publicConfig(cfg: DeckConfig): unknown {
   const copy = structuredClone(cfg);
   copy.baseOverview ??= DEFAULT_BASE_OVERVIEW;
   delete copy.notify.ownerOpenId;
-  return copy;
+  copy.feishuDigest = { ...(cfg.feishuDigest ?? DEFAULT_ENGINES.feishuDigest), profile: personalProfile(cfg) };
+  return { ...copy, engineDefaults: DEFAULT_ENGINES };
 }
 
 const PAGE_HEADERS = {
@@ -300,23 +304,6 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   const sseClients = new Set<ServerResponse>();
   const timers = new Set<NodeJS.Timeout>();
   let closed = false;
-
-  const resolveBotmuxBase = (): string => {
-    const bmPort = opts.botmuxDashboard?.port ?? 7891;
-    let bmBase = opts.botmuxDashboard?.baseUrl;
-    if (!bmBase) {
-      const hostBase = opts.loadConfig().web.publicUrl;
-      if (hostBase) {
-        try {
-          const u = new URL(hostBase);
-          bmBase = `${u.protocol}//${u.hostname}:${bmPort}`;
-        } catch { bmBase = `http://127.0.0.1:${bmPort}`; }
-      } else {
-        bmBase = `http://127.0.0.1:${bmPort}`;
-      }
-    }
-    return bmBase.replace(/\/+$/, '');
-  };
 
   // ── Engine ticks: serialized, shared by the loop and /api/refresh ─────────
   let inflight: Promise<TickResult> | undefined;
@@ -498,7 +485,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     const actor = { source: 'user' as const };
     let m: RegExpExecArray | null;
 
-    if (/^\/api\/(links|bots|hub)(\/|$)/.test(path)) return portalApi(opts, now, snapshot, actualPort, resolveBotmuxBase, req, res, method, path);
+    if (/^\/api\/(links|bots|hub)(\/|$)/.test(path)) return portalApi(opts, now, snapshot, actualPort, req, res, method, path);
     if (/^\/api\/(docs|personal)(\/|$)/.test(path)) return officeApi(req, res, method, path, q);
     if (/^\/api\/(dirty|branches)\//.test(path)) return devApi(opts, now, await snapshot(), req, res, method, path);
 
@@ -514,7 +501,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     }
 
     if (method === 'GET' && path === '/api/architecture') {
-      return sendJson(res, 200, await readArchitecture(registry, await snapshot()));
+      return sendJson(res, 200, await readArchitecture(registry, await snapshot(), opts.loadConfig()));
     }
     if (method === 'GET' && path === '/api/snapshot') return sendJson(res, 200, await snapshot());
     if (method === 'POST' && path === '/api/refresh') return sendJson(res, 200, (await runTick({ git: true })).snapshot);
@@ -818,7 +805,15 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     if (method === 'GET' && path === '/favicon.ico') { res.writeHead(204); return void res.end(); }
     if (path === '/health') return sendJson(res, 200, { ok: true, version: VERSION });
 
+    const cookies = parseCookies(req.headers.cookie);
+    const cookie = cookies.deck_token;
+    const cookieOk = !!cookie && safeEqual(cookie, webToken);
     if (path === '/auth/feishu' || path === '/auth/feishu/exchange') {
+      if (method === 'GET' && path === '/auth/feishu' && opts.feishuH5?.enabled && cookieOk) {
+        const location = safeDeckReturnTo(url.searchParams.get('returnTo') ?? url.searchParams.get('next'));
+        res.writeHead(302, { location, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        return void res.end();
+      }
       const h5Cfg = opts.feishuH5 ?? { enabled: false, appId: '', appSecret: '', allowedOpenIds: [], allowedUnionIds: [] };
       const exchanger = opts.feishuH5Exchanger ?? createDeckFeishuH5Exchanger(h5Cfg);
       const handled = await handleDeckFeishuH5Request({
@@ -839,7 +834,9 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       if (path === '/api/link') {
         if (method !== 'GET') throw new HttpError(405, 'method_not_allowed', '请求方法不对');
         const base = opts.loadConfig().web.publicUrl ?? `http://127.0.0.1:${actualPort}`;
-        return sendJson(res, 200, { ok: true, url: `${base.replace(/\/+$/, '')}/?t=${webToken}` });
+        const useH5 = !!opts.feishuH5?.enabled && (url.searchParams.get('client') === 'feishu'
+          || isFeishuClientUserAgent(req.headers['user-agent']));
+        return sendJson(res, 200, { ok: true, url: deckWebLink(base, useH5, webToken) });
       }
       if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', '请求方法不对');
       if (path === '/botmux/commands/v1' || path === '/botmux/card-actions/v1') return feishuRoute(req, res, path);
@@ -860,9 +857,8 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
       return void res.end();
     }
 
-    const cookie = parseCookies(req.headers.cookie).deck_token;
     const bearer = bearerOf(req);
-    const authed = (!!cookie && safeEqual(cookie, webToken)) || (!!bearer && safeEqual(bearer, webToken));
+    const authed = cookieOk || (!!bearer && safeEqual(bearer, webToken));
     if (!authed) {
       if (path.startsWith('/api/')) throw new HttpError(401, 'unauthorized', '请先登录：在终端运行 deck open');
       if (method === 'GET' && (path === '/' || path === '/hub' || path === '/architecture') && opts.feishuH5?.enabled && isFeishuClientUserAgent(req.headers['user-agent'])) {
@@ -885,9 +881,23 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     if (method === 'GET' && path === '/') return servePage(res);
     if (method === 'GET' && path === '/hub') return sendText(res, 200, renderHubPageHtml(opts.loadConfig().baseOverview), 'text/html');
     if (method === 'GET' && (path === '/hub/go/dashboard' || path === '/hub/go/workbench')) {
-      const h5 = !!opts.botmuxDashboard?.h5Enabled && isFeishuClientUserAgent(req.headers['user-agent']);
-      const links = botmuxLinks(resolveBotmuxBase(), h5);
-      const target = path === '/hub/go/workbench' ? links.workbench : links.dashboard;
+      const dashboard = opts.botmuxDashboard;
+      const h5 = dashboard?.h5Enabled && (isFeishuClientUserAgent(req.headers['user-agent']) || url.searchParams.get('client') === 'feishu');
+      const base = resolveBotmuxBase(opts, req.socket.localAddress);
+      const workbench = path === '/hub/go/workbench';
+      let target: string;
+      if (h5 && opts.feishuH5?.enabled) {
+        if (!canUseDashboardExchange(opts, req, base)) {
+          return sendText(res, 409, '请用与 Botmux 相同的主机地址打开总控台。');
+        }
+        target = base + (workbench ? '/#/agent-workbench' : '/');
+        if (!await hasDashboardSession(dashboard.port, cookies.botmux_dashboard_session, opts.feishuH5.appId)) {
+          return sendFeishuH5Entry(res, opts.feishuH5.appId, '/api/hub/dashboard-exchange', target);
+        }
+      } else {
+        const links = botmuxLinks(base, !!h5, false, dashboard?.h5EntryPath);
+        target = workbench ? links.workbench : links.dashboard;
+      }
       res.writeHead(302, {
         location: target,
         'cache-control': 'no-store',

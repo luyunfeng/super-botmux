@@ -5,6 +5,7 @@ import type { Attention, DeckConfig, DeckSnapshot, Exec } from '../types.js';
 import { canonicalPath, writeFileAtomic } from './paths.js';
 import { feishuText } from './feishu-text.js';
 import { loadPersonalActionsState, visiblePersonalActions, officePriority, type PersonalActionItem } from './personal-actions.js';
+import { resolvePreRunnerSpec } from './assistant.js';
 import { preRun, type PreRunBrief } from './pre-runner.js';
 import { clock, dayKey, localMinutes } from './time.js';
 
@@ -46,9 +47,10 @@ export function createAttentionInbox(home: string, exec: Exec) {
   const routeFor = (x: PersonalActionItem, cfg: DeckConfig) =>
     cfg.projectRoutes?.find(r => r.match && [x.who, x.title, x.detail, x.groupKey].some(v => v?.includes(r.match)));
   function jobFor(x: PersonalActionItem, cfg: DeckConfig, repo?: string) {
-    if (!repo || !['at', 'dm'].includes(x.source) || cfg.preRunner?.enabled === false || cfg.preRunner?.cli === 'off') return;
+    const runner = resolvePreRunnerSpec(cfg);
+    if (!repo || !['at', 'dm'].includes(x.source) || !runner) return;
     const title = feishuText(x.title);
-    const key = createHash('sha256').update(JSON.stringify([repo, x.id, title, cfg.preRunner])).digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([repo, x.id, title, runner])).digest('hex');
     return { key, repo, title };
   }
   function start(job: NonNullable<ReturnType<typeof jobFor>>, cfg: DeckConfig, now: number) {

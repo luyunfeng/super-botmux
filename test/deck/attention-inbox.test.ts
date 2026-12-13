@@ -98,7 +98,7 @@ it('reconciles a later reply, a promise and its delivery only within the same th
 
 it('merges external and agent requests, persists read-only briefs and keeps idle dirty work in the Friday report', async () => {
   const snap = snapshot();
-  const cfg = {...loadConfig(home),projectRoutes:[{match:'gateway',repo:home,branch:'topic'}]};
+  const cfg = {...loadConfig(home),preRunner:{cli:'rg'},projectRoutes:[{match:'gateway',repo:home,branch:'topic'}]};
   saveTriagedPersonalActions(home,[{source:'at',title:'gateway timeout',id:'m',createdAt:now,priority:'medium',groupKey:'at-thread:chat:th'}],'test',now);
   snap.agents = [{key:'test:1',source:'test',title:'work',cli:'cli',status:'blocked',repo:home,branch:'topic'}];
   snap.attention = [{id:'a',kind:'agent-blocked',title:'blocked',agent:'test:1',severity:'high',repo:home,branch:'topic'}];
@@ -216,7 +216,7 @@ it('admits urgent approvals, imminent calendar events and active incidents but r
 });
 
 it('rechecks the active item and project route for manual pre-runs and shares the automatic job', async () => {
-  const cfg = { ...loadConfig(home), projectRoutes: [{ match: 'gateway', repo: home }] };
+  const cfg = { ...loadConfig(home), preRunner: { cli: 'rg' }, projectRoutes: [{ match: 'gateway', repo: home }] };
   saveTriagedPersonalActions(home, [{ id: 'm', title: 'gateway', source: 'at', priority: 'medium', createdAt: now }], 'test', now);
   const calls: string[] = [];
   const inbox = createAttentionInbox(home, async (cmd, _args, opts) => {
@@ -243,4 +243,19 @@ it('does not mint a new P0 key when polling a pending approval with no server ti
     saveTriagedPersonalActions(home, buildFallbackPersonalActions(scan, at), 'test', at);
     expect(inbox({ ...snapshot(), at }, loadConfig(home))).toMatchObject([{ priority: 'P0', since: now }]);
   }
+});
+
+it.runIf(['linux', 'darwin'].includes(process.platform))('uses agy for drafts by default and never retries outside the read-only wrapper', async () => {
+  const calls: {bin: string; args: string[]}[] = [];
+  const exec: Exec = async (bin, args) => {
+    calls.push({bin, args});
+    if (bin === 'rg') return {code:0,stdout:args.at(-1) === '.' ? 'gateway.ts' : '',stderr:''};
+    return {code:1,stdout:'',stderr:'isolation unavailable'};
+  };
+  const result = await preRun(exec, home, 'gateway', loadConfig(home));
+  expect(calls).toHaveLength(3);
+  expect(calls[2].bin).toMatch(/bwrap|sandbox-exec/);
+  expect(calls[2].args).toEqual(expect.arrayContaining([expect.stringMatching(/(^|\/)agy$/), '--model', 'gemini-4-neon-medium']));
+  expect(result.paths).toEqual(['gateway.ts']);
+  expect(result.draft).toBeTruthy();
 });

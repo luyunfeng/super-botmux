@@ -858,7 +858,7 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
     : '浏览器会话';
   document.getElementById('env-detail').textContent = isFeishu ? '飞书 H5 自动免登' : '桌面浏览器 Cookie 会话';
 
-  var entryUrl = location.origin + '/auth/feishu?returnTo=%2Fhub';
+  var entryUrl = location.origin + '/hub';
   document.getElementById('entry-url-preview').textContent = entryUrl;
 
   document.getElementById('btn-copy-entry').addEventListener('click', function(){
@@ -901,8 +901,14 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
         setChip('st-wb', bmOk ? 'ok' : 'bad', bmOk ? '在线' : '未响应');
 
         var useH5 = isFeishu && bm.h5Enabled;
-        var dashUrl = useH5 ? bm.dashboardH5Url : bm.dashboardUrl;
-        var wbUrl = useH5 ? bm.workbenchH5Url : bm.workbenchUrl;
+        // Some WebViews expose the bridge without a Feishu UA. This hint
+        // selects Deck's H5 UI only and never grants access.
+        function hubLink(direct, h5) {
+          if (!useH5) return direct;
+          return h5.startsWith('/hub/go/') ? h5 + '?client=feishu' : h5;
+        }
+        var dashUrl = hubLink(bm.dashboardUrl, bm.dashboardH5Url);
+        var wbUrl = hubLink(bm.workbenchUrl, bm.workbenchH5Url);
 
         document.getElementById('go-dash').href = dashUrl;
         document.getElementById('nav-dash').href = dashUrl;

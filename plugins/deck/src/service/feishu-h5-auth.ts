@@ -1,5 +1,6 @@
 // Feishu H5 Web App JSAPI login for Deck (mirrors Botmux dashboard h5-auth protocol).
 // Verifies the user's open_id / union_id against the owner allowlist and mints the deck_token cookie.
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -30,8 +31,20 @@ export function safeDeckReturnTo(value: string | null | undefined): '/hub' | '/'
   return '/hub';
 }
 
+// Feishu cards and the embedded plugin page must not copy the long-lived
+// browser credential into the client's URL history when H5 login is available.
+export function deckWebLink(base: string, useH5: boolean, webToken: string): string | undefined {
+  if (!URL.canParse(base)) return undefined;
+  const url = new URL(base);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return undefined;
+  url.pathname = url.pathname.replace(/\/+$/, '') + '/';
+  url.hash = '';
+  url.search = useH5 ? '' : '?t=' + encodeURIComponent(webToken);
+  return url.href;
+}
+
 export function isFeishuClientUserAgent(ua: string | undefined): boolean {
-  return Boolean(ua && /\b(?:Lark|Feishu)\b/i.test(ua));
+  return Boolean(ua && /\b(?:Lark|Feishu)(?:Shell)?\b/i.test(ua));
 }
 
 function parseSimpleEnv(text: string): Record<string, string> {
@@ -41,14 +54,31 @@ function parseSimpleEnv(text: string): Record<string, string> {
     if (!line || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
-    const k = line.slice(0, eq).trim();
-    let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-      v = v.slice(1, -1);
-    }
-    out[k] = v;
+    const k = line.slice(0, eq).trim().replace(/^export\s+/, '');
+    const v = line.slice(eq + 1).trim();
+    const quoted = /^(["'])(.*)\1\s*(?:#.*)?$/.exec(v);
+    out[k] = quoted ? quoted[2] : v.split('#', 1)[0].trim();
   }
   return out;
+}
+
+// Match Dashboard's configured entry path. Never let the browser choose the
+// path which receives a single-use code, even on the fixed loopback origin.
+export function dashboardH5EntryPath(value?: string): string {
+  const path = value?.trim() ?? '';
+  return /^\/[A-Za-z0-9/_-]{1,127}$/.test(path) && !path.includes('//')
+    ? path.replace(/\/$/, '') : '/auth/feishu';
+}
+
+export function dashboardConnection(envText: string, env: NodeJS.ProcessEnv) {
+  const file = parseSimpleEnv(envText);
+  const get = (key: string) => env[key]?.trim() ?? file[key];
+  const port = Number(get('BOTMUX_DASHBOARD_PORT'));
+  return {
+    port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 7891,
+    h5Enabled: get('BOTMUX_DASHBOARD_FEISHU_H5_ENABLED')?.toLowerCase() === 'true',
+    h5EntryPath: dashboardH5EntryPath(get('BOTMUX_DASHBOARD_FEISHU_H5_ENTRY_PATH')),
+  };
 }
 
 /**
@@ -84,9 +114,11 @@ export function resolveDeckFeishuH5Config(opts: {
       const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).bots) ? (raw as Record<string, unknown>).bots as unknown[] : []);
       const bots = list.filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'));
       const preferred = (opts.preferredBot ?? '').trim().toLowerCase();
-      const target = bots.find(b => appId && String(b.larkAppId ?? '') === appId)
-        ?? bots.find(b => preferred && (String(b.name ?? '').toLowerCase() === preferred || String(b.larkAppId ?? '').toLowerCase() === preferred))
-        ?? (!appId && !preferred && bots.length === 1 ? bots[0] : undefined);
+      // An explicit H5 app must never inherit a different notification bot's secret or open_ids.
+      const target = appId
+        ? bots.find(b => b.larkAppId === appId)
+        : bots.find(b => preferred && (String(b.name ?? '').toLowerCase() === preferred || String(b.larkAppId ?? '').toLowerCase() === preferred))
+          ?? (!preferred && bots.length === 1 ? bots[0] : undefined);
       if (target) {
         if (!appId && typeof target.larkAppId === 'string') appId = target.larkAppId.trim();
         if (!appSecret && typeof target.larkAppSecret === 'string') appSecret = target.larkAppSecret.trim();
@@ -176,7 +208,7 @@ export function isDeckFeishuIdentityAllowed(config: DeckFeishuH5Config, identity
   return false;
 }
 
-export function deckFeishuH5EntryHtml(appId: string, exchangePath: string, returnTo: '/hub' | '/' | '/architecture'): string {
+function deckFeishuH5EntryHtml(appId: string, exchangePath: string, returnTo: string, nonce: string): string {
   const safeAppId = JSON.stringify(appId).replace(/</g, '\\u003c');
   const safeEndpoint = JSON.stringify(exchangePath).replace(/</g, '\\u003c');
   const safeReturnTo = JSON.stringify(returnTo).replace(/</g, '\\u003c');
@@ -216,45 +248,54 @@ export function deckFeishuH5EntryHtml(appId: string, exchangePath: string, retur
   <p id="err" role="alert"></p>
   <div class="actions"><button id="retry" hidden>重试免登</button></div>
 </main>
-<script>(function(){
+<script nonce="${nonce}">(function(){
 var appId=${safeAppId},endpoint=${safeEndpoint},returnTo=${safeReturnTo};
 var status=document.getElementById('status'),err=document.getElementById('err'),retry=document.getElementById('retry');
-var attempt=0,timer=0,sdkScript=null;
+var attempt=0,timer=0,sdkScript=null,controller=null,scriptNonce=document.currentScript.nonce;
 var sdkUrl='https://lf-scm-cn.feishucdn.com/lark/op/h5-js-sdk-1.5.44.js';
 function fail(id,msg){
   if(id!==undefined&&id!==attempt)return;
   if(sdkScript){sdkScript.onload=sdkScript.onerror=null;sdkScript.remove();sdkScript=null;}
   clearTimeout(timer);timer=0;attempt++;
   status.textContent='未能完成飞书免登。';
-  err.innerHTML=msg||'请确认已在飞书客户端内打开此网页应用，或在终端运行 <code>deck open</code> 使用浏览器链接打开。';
+  if(controller){controller.abort();controller=null;}
+  err.textContent=msg;
   retry.hidden=false;
 }
 function exchange(code,id){
-  if(id!==attempt)return;
+  if(id!==attempt||controller)return;
   if(!code){fail(id,'飞书未返回授权码，请检查应用「网页应用」与「安全设置」配置。');return;}
-  fetch(endpoint,{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({code:code})})
-    .then(function(r){return r.json().catch(function(){return {};}).then(function(b){if(!r.ok)throw new Error(b.message||b.error||'denied');return b;});})
-    .then(function(){if(id!==attempt)return;clearTimeout(timer);timer=0;location.replace(returnTo);})
-    .catch(function(e){fail(id,'身份校验未通过（'+(e&&e.message||'denied')+'）。请确认你的账号已在白名单中。');});
+  clearTimeout(timer);
+  timer=setTimeout(function(){fail(id,'身份校验超时，请重试。');},12000);
+  controller=new AbortController();
+  fetch(endpoint,{method:'POST',credentials:'same-origin',redirect:'error',signal:controller.signal,
+    headers:{'content-type':'application/json','x-deck-csrf':'1'},body:JSON.stringify({code:code})})
+    .then(function(r){
+      if(!r.ok){fail(id,r.status===403?'账号不在应用白名单内。':'身份校验失败（HTTP '+r.status+'），请重试。');return;}
+      return r.json().then(function(b){
+        if(id!==attempt)return;
+        if(!b||b.ok!==true){fail(id,'身份校验响应无效。');return;}
+        clearTimeout(timer);controller=null;location.replace(returnTo);
+      });
+    }).catch(function(){fail(id,'身份校验请求失败，请重试。');});
 }
 function errDetail(e){
-  if(!e)return '';
-  var parts=[];
-  if(e.errno!==undefined)parts.push('errno='+e.errno);
-  if(e.errString)parts.push(String(e.errString));
-  else if(e.message)parts.push(String(e.message));
-  return parts.length?'（'+parts.join(' / ').replace(/[<>&"]/g,'')+'）':'';
+  return e&&Number.isInteger(Number(e.errno))?'（errno='+Number(e.errno)+'）':'';
+}
+function hasAuth(){
+  return window.tt&&(typeof window.tt.requestAccess==='function'||typeof window.tt.requestAuthCode==='function');
 }
 function auth(id){
   if(id!==attempt)return;
-  if(!window.tt){fail(id,'当前页面未注入飞书 JSAPI（非飞书网页应用容器）。请使用带令牌的侧边栏链接打开，或在飞书开放平台开启「网页应用」并发布版本。');return;}
+  if(!hasAuth()){fail(id,'未检测到飞书授权接口。请从飞书工作台打开已发布的网页应用。');return;}
   var fallback=function(){
     if(id!==attempt)return;
+    if(typeof window.tt.requestAuthCode!=='function'){fail(id,'客户端不支持授权接口，请更新飞书。');return;}
     try{window.tt.requestAuthCode({appId:appId,success:function(r){exchange(r&&r.code,id);},fail:function(e){fail(id,'飞书授权码获取失败'+errDetail(e)+'。请确认已在开放平台配置网页应用主页与重定向 URL 并发布版本。');}});}catch(e){fail(id,'调用 requestAuthCode 异常'+errDetail(e));}
   };
   try{
-    if(window.tt.requestAccess){
-      window.tt.requestAccess({appID:appId,scopeList:[],success:function(r){exchange(r&&r.code,id);},fail:function(e){if(e&&e.errno===103)fallback();else fail(id,'飞书免登授权失败'+errDetail(e)+'。请确认已在开放平台开启「网页应用」、配置重定向 URL 并发布版本。');}});
+    if(typeof window.tt.requestAccess==='function'){
+      window.tt.requestAccess({appID:appId,scopeList:[],success:function(r){exchange(r&&r.code,id);},fail:function(e){if(e&&Number(e.errno)===103)fallback();else fail(id,'飞书免登授权失败'+errDetail(e)+'。请确认已在开放平台开启「网页应用」、配置重定向 URL 并发布版本。');}});
     }else fallback();
   }catch(e){fail(id,'调用 requestAccess 异常'+errDetail(e));}
 }
@@ -266,9 +307,12 @@ function begin(){
   var id=++attempt;
   if(sdkScript){sdkScript.onload=sdkScript.onerror=null;sdkScript.remove();sdkScript=null;}
   clearTimeout(timer);err.textContent='';retry.hidden=true;status.textContent='正在通过飞书验证身份…';
-  timer=setTimeout(function(){fail(id,'飞书免登等待超时（8 秒未收到客户端响应）。若通过普通链接打开，请使用带令牌的侧边栏链接。');},8000);
-  if(window.tt||window.h5sdk){ready(id);return;}
+  timer=setTimeout(function(){fail(id,'飞书客户端未响应，请从工作台重新打开网页应用。');},8000);
+  if(hasAuth()){ready(id);return;}
   sdkScript=document.createElement('script');sdkScript.src=sdkUrl;sdkScript.async=true;sdkScript.referrerPolicy='no-referrer';
+  sdkScript.nonce=scriptNonce;
+  sdkScript.crossOrigin='anonymous';
+  sdkScript.integrity='sha256-zrxEsIXzTuadGIYPi4JaGBU03a4KeL3+xh/EFXunr2Q=';
   sdkScript.onload=function(){sdkScript=null;ready(id);};
   sdkScript.onerror=function(){sdkScript=null;fail(id,'飞书 H5 SDK 脚本加载失败，请检查网络或代理设置。');};
   document.head.appendChild(sdkScript);
@@ -278,6 +322,22 @@ begin();
 })();</script>
 </body>
 </html>`;
+}
+
+// SDK 1.5.44 evaluates new Function("return this;") before registering window.tt.
+// Restrict eval to this page, nonce both scripts and pin the CDN bytes with SRI.
+export function sendFeishuH5Entry(
+  res: ServerResponse, appId: string, exchangePath: string, returnTo: string, head = false,
+): void {
+  const nonce = randomBytes(18).toString('base64');
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://*.feishu.cn https://*.larksuite.com`,
+  });
+  res.end(head ? undefined : deckFeishuH5EntryHtml(appId, exchangePath, returnTo, nonce));
 }
 
 export async function handleDeckFeishuH5Request(opts: {
@@ -301,15 +361,7 @@ export async function handleDeckFeishuH5Request(opts: {
 
   if ((method === 'GET' || method === 'HEAD') && url.pathname === '/auth/feishu') {
     const returnTo = safeDeckReturnTo(url.searchParams.get('returnTo') ?? url.searchParams.get('next'));
-    const html = deckFeishuH5EntryHtml(config.appId, '/auth/feishu/exchange', returnTo);
-    res.writeHead(200, {
-      'content-type': 'text/html; charset=utf-8',
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-      'content-security-policy': "default-src 'none'; script-src 'self' 'unsafe-inline' https://lf-scm-cn.feishucdn.com; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'self' https://*.feishu.cn https://*.larksuite.com",
-    });
-    if (method === 'HEAD') res.end(); else res.end(html);
+    sendFeishuH5Entry(res, config.appId, '/auth/feishu/exchange', returnTo, method === 'HEAD');
     return true;
   }
 

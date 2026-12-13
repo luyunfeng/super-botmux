@@ -27,7 +27,8 @@ export default function PluginDashboard({ api }: { pluginId: string; api: Dashbo
 
   const refresh = (): void => {
     api.getServiceStatus().then(s => setStatus(statusText(s)), () => setStatus('未知'));
-    api.serviceFetch('/api/link')
+    const feishu = typeof navigator !== 'undefined' && /\b(?:Lark|Feishu)\b/i.test(navigator.userAgent);
+    api.serviceFetch(feishu ? '/api/link?client=feishu' : '/api/link')
       .then(async r => {
         if (!r.ok) throw new Error(`服务返回 ${r.status}`);
         const body = await r.json();
@@ -44,7 +45,7 @@ export default function PluginDashboard({ api }: { pluginId: string; api: Dashbo
     api.restartService().then(() => setTimeout(refresh, 1500), err => setError(`重启失败：${err instanceof Error ? err.message : String(err)}`));
   };
 
-  const hubUrl = url ? url.replace(/\/(\?t=)/, '/hub$1') : '';
+  const hubUrl = url ? url.replace(/\/(?=\?|$)/, '/hub') : '';
   const cardStyle = {
     padding: 24, maxWidth: 620, background: 'var(--surface, #fff)',
     border: '0.5px solid var(--border, rgba(60, 60, 67, 0.22))',

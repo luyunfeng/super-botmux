@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { BotRoleNote, BotRoleTier, DeckConfig } from '../types.js';
 import { loadConfig, updateConfig } from './config.js';
-import { formatAssistantLabel, resolveAssistantSpec, resolveFeishuDigestSpec } from './assistant.js';
+import { describeEngines } from './assistant.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
 
@@ -276,11 +276,9 @@ function mdCell(s: string): string {
 
 /** Render live Markdown tables from bots.json + ~/deck/config.json (single source of truth). */
 export function renderBotRosterMarkdown(roster: BotRosterSnapshot, cfg: DeckConfig): string {
-  const asst = resolveAssistantSpec(cfg);
-  const fd = resolveFeishuDigestSpec(cfg);
+  const engines = describeEngines(cfg);
   const channel = cfg.notify.larkProfile || roster.feishuChannelProfile || '未配置';
-  const asstText = formatAssistantLabel(asst);
-  const fdText = formatAssistantLabel(fd);
+  const cloud = engines.cloudTarget ? ' · ' + engines.cloudTarget.bot + ' / ' + engines.cloudTarget.env_id : '';
 
   const botRows = roster.bots.map(b => {
     const dirDesc = b.mode === 'fixed'
@@ -311,9 +309,10 @@ export function renderBotRosterMarkdown(roster: BotRosterSnapshot, cfg: DeckConf
     ...dirRows,
     '',
     '### 指挥台后台引擎配置（`~/deck/config.json`）',
-    `- **代码 / Agent 卡片总结 & 3 行提醒提炼**：\`${asstText}\``,
-    `- **飞书消息 AI 归纳**：\`${fdText}\``,
-    `- **飞书个人读取 & 私聊提醒通道**：\`${channel}\``,
+    '- 本地研发摘要使用 ' + engines.assistant,
+    '- 只读预排查使用 ' + engines.preRunner,
+    '- 飞书消息与故事线使用 ' + engines.feishuDigest + cloud,
+    '- 飞书读取通道为 ' + engines.profile + '，私聊提醒通道为 ' + channel,
   ].join('\n');
 }
 

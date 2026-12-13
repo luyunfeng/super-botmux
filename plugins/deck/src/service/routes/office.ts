@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DeckServerOptions } from '../server.js';
+import { personalProfile } from '../../core/config.js';
+import { resolveFeishuDigestSpec } from '../../core/assistant.js';
 import { feishuText } from '../../core/feishu-text.js';
 import { HttpError, isStr, readJson, sendJson } from './http.js';
 import type { PersonalFeishuSnapshot } from '../../scan/feishu-personal.js';
@@ -40,6 +42,9 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
   // ── Personal Feishu cache & proactive doubao triage (5 min fetch / 30 min patrol) ──
   const PERSONAL_TTL_MS = 5 * 60_000;
   const TRIAGE_PATROL_MS = 30 * 60_000;
+  const profile = () => personalProfile(opts.loadConfig());
+  const digestKey = (cfg = opts.loadConfig()) => JSON.stringify([personalProfile(cfg), cfg.feishuDigest]);
+  let cacheProfile = profile();
   let personalCache: PersonalFeishuSnapshot | undefined;
   let personalInflight: Promise<PersonalFeishuSnapshot | undefined> | undefined;
   let triageInflight: Promise<void> | undefined;
@@ -110,11 +115,19 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
 
   const loadPersonal = (force = false, waitForScan = false): Promise<PersonalFeishuSnapshot | undefined> => {
     if (!opts.fetchPersonal) return Promise.resolve(undefined);
+    const currentProfile = profile();
+    if (currentProfile !== cacheProfile) {
+      cacheProfile = currentProfile;
+      personalCache = undefined;
+      // Discard a late scan before fetching with the new application identity.
+      if (personalInflight) return personalInflight.then(() => loadPersonal(true, waitForScan));
+    }
     const fresh = personalCache && now() - personalCache.at < PERSONAL_TTL_MS;
     if (!force && fresh) return Promise.resolve(personalCache);
     if (!personalInflight) {
       personalInflight = opts.fetchPersonal()
         .then(snap => {
+          if (currentProfile !== profile()) return undefined;
           // Persist direct replies before waiting on optional language-model triage.
           const st = loadPersonalActionsState(opts.deckHome);
           const { previous, retained, unavailable } = prepareTriage(snap, devStoryContext(), st.triage);
@@ -144,12 +157,14 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
     triageInflight = (async () => {
       const snap = await loadPersonal(forceFetch, true);
       if (!snap) return;
-      if (opts.triagePersonal || (triageOpts?.digest && opts.digestPersonal)) {
+      const cfg = opts.loadConfig();
+      const requested = digestKey(cfg);
+      if (resolveFeishuDigestSpec(cfg) && (opts.triagePersonal || (triageOpts?.digest && opts.digestPersonal))) {
         const st = loadPersonalActionsState(opts.deckHome);
         const dev = devStoryContext(opts.engine.current());
         const hot = loadHotMemory(opts.deckHome).entries;
         const repos = discoverRepoMemories(trackedRepoRoots(), 12);
-        const plan = prepareTriage(snap, dev, st.triage, { hot, repos, engine: opts.loadConfig().feishuDigest });
+        const plan = prepareTriage(snap, dev, st.triage, { hot, repos, engine: cfg.feishuDigest });
         const { delta, context, scope, records, fingerprint, previous, retained } = plan;
         const metrics = { ...(st.triage?.metrics ?? { skippedUnchangedCount: 0, estimatedSavedCalls: 0, estimatedSavedTokens: 0 }) };
         // Estimate input tokens only, at about three UTF-8 bytes per token.
@@ -170,11 +185,11 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
         catch (err) { console.error('[deck] personal triage failed:', (err as Error).message); }
         // Do not commit a failed or superseded pass. The quick scan has
         // already saved local actions and the next patrol will retry the delta.
-        if (personalCache !== snap) return;
+        if (personalCache !== snap || requested !== digestKey()) return;
         if (triageOpts?.digest && !result?.digest && (!opts.triagePersonal || !previous?.digest) && opts.digestPersonal) {
           // The legacy text-only fallback must obey the same delta boundary.
           const digest = await opts.digestPersonal(delta).catch(() => undefined);
-          if (personalCache !== snap) return;
+          if (personalCache !== snap || requested !== digestKey()) return;
           if (digest) {
             snap.digest = { text: digest, updatedAt: now() };
             // A text-only success cannot mark a failed structured pass as complete.

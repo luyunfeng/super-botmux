@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import type { PersonalFeishuSnapshot, PersonalMessageItem } from '../scan/feishu-personal.js';
 import type { RepoMemorySummary } from './personal-memory.js';
-import type { DeckSnapshot, EngineConfig } from '../types.js';
+import type { DeckSnapshot, FeishuEngineConfig } from '../types.js';
 import type { DevStoryContext, PersonalActionItem, TriageCheckpoint } from './personal-actions.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -30,7 +30,7 @@ function messageFields(m: PersonalMessageItem) {
 
 export function prepareTriage(
   snap: PersonalFeishuSnapshot, dev: DevStoryContext, last?: TriageCheckpoint,
-  background?: { hot: string[]; repos: RepoMemorySummary[]; engine?: EngineConfig },
+  background?: { hot: string[]; repos: RepoMemorySummary[]; engine?: FeishuEngineConfig },
 ) {
   const scope = hash([snap.profile, snap.ownerName]);
   const previous = last?.scope === scope ? last : undefined;
@@ -54,7 +54,7 @@ export function prepareTriage(
   if (background) {
     const { engine } = background;
     changed('context', [
-      engine?.enabled, engine?.cli, engine?.model, engine?.effort, [...(snap.watchTags ?? [])].sort()]);
+      engine?.enabled, engine?.cli, engine?.model, engine?.effort, engine?.bot, engine?.env_id, engine?.profile, [...(snap.watchTags ?? [])].sort()]);
   }
   const delta: PersonalFeishuSnapshot = {
     profile: snap.profile, ownerName: snap.ownerName, at: snap.at, watchTags: snap.watchTags,

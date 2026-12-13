@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { formatAssistantLabel, resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
 import { createExec } from '../core/exec.js';
-import { loadConfig, saveConfig, updateConfig } from '../core/config.js';
+import { loadConfig, personalProfile, saveConfig, updateConfig } from '../core/config.js';
 import { parseAgentSummaryOutput } from '../core/agent-summaries.js';
 import { parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
 import { loadHotMemory } from '../core/personal-memory.js';
@@ -20,7 +20,7 @@ import { createEngine } from '../engine/reconcile.js';
 import { buildRecap, recapRange } from '../engine/recap.js';
 import { createFeishuHandlers, createNotifier } from '../feishu/index.js';
 import { startDeckServer, type DeckServer } from './server.js';
-import { resolveDeckFeishuH5Config } from './feishu-h5-auth.js';
+import { dashboardConnection, deckWebLink, resolveDeckFeishuH5Config } from './feishu-h5-auth.js';
 
 async function main(): Promise<void> {
   const deckHome = resolveDeckHome(process.env);
@@ -42,10 +42,18 @@ async function main(): Promise<void> {
     statePath: join(deckHome, 'state', 'scan.json'),
   });
 
+  const botmuxEnvPath = join(homedir(), '.botmux', '.env');
+  const feishuH5 = resolveDeckFeishuH5Config({
+    botsJsonPath,
+    preferredBot: config().notify.larkProfile ?? 'default',
+    envFilePath: botmuxEnvPath,
+  });
+
   let server: DeckServer | undefined;
   const webUrl = (): string | undefined => {
     const base = config().web.publicUrl;
-    return base && server ? `${base.replace(/\/+$/, '')}/?t=${server.webToken}` : undefined;
+    if (!base || !server) return undefined;
+    return deckWebLink(base, feishuH5.enabled, server.webToken);
   };
   const runFlashPrompt = (prompt: string): Promise<string | undefined> =>
     runAssistantPrompt(exec, config(), prompt);
@@ -96,20 +104,21 @@ async function main(): Promise<void> {
   const notifier = createNotifier({ exec, config, store, statePath: join(deckHome, 'state', 'notify.json'), webUrl, registry });
   const fetchPersonal = (): Promise<PersonalFeishuSnapshot> => {
     const cfg = config();
-    const profile = cfg.notify.larkProfile || 'default';
+    const profile = personalProfile(cfg);
     const watchTags = cfg.feishuWatchTags ?? [];
     return fetchPersonalFeishu(exec, profile, Date.now(), watchTags);
   };
-  let cachedSelfOpenId: string | undefined;
+  let cachedSelf: { profile: string; openId: string } | undefined;
   const fetchRecentDocs = async (scanOpts?: { since?: string; maxPages?: number }) => {
-    const profile = config().notify.larkProfile || 'default';
+    const profile = personalProfile(config());
     const res = await fetchRecentOpenedFeishuDocs(exec, {
       profile,
       since: scanOpts?.since ?? '30d',
       maxPages: scanOpts?.maxPages ?? 3,
-      selfOpenId: cachedSelfOpenId,
+      selfOpenId: cachedSelf?.profile === profile ? cachedSelf.openId : undefined,
     });
-    if (res.selfOpenId) cachedSelfOpenId = res.selfOpenId;
+    if (profile !== personalProfile(config())) return { docs: [], error: '已切换飞书读取通道，请重新同步' };
+    if (res.selfOpenId) cachedSelf = { profile, openId: res.selfOpenId };
     return { docs: res.docs, ...(res.error ? { error: res.error } : {}) };
   };
   const digestPersonal = async (snap: PersonalFeishuSnapshot): Promise<string | undefined> => {
@@ -183,33 +192,13 @@ async function main(): Promise<void> {
     };
   };
 
-  const botmuxEnvPath = join(homedir(), '.botmux', '.env');
-  const feishuH5 = resolveDeckFeishuH5Config({
-    botsJsonPath,
-    preferredBot: config().notify.larkProfile ?? 'default',
-    envFilePath: botmuxEnvPath,
-  });
-  let botmuxH5Enabled = process.env.BOTMUX_DASHBOARD_FEISHU_H5_ENABLED?.toLowerCase() === 'true';
-  let botmuxPort = Number(process.env.BOTMUX_DASHBOARD_PORT || 7891) || 7891;
-  if (existsSync(botmuxEnvPath)) {
-    try {
-      const envText = readFileSync(botmuxEnvPath, 'utf8');
-      if (/^\s*BOTMUX_DASHBOARD_FEISHU_H5_ENABLED\s*=\s*true\b/im.test(envText)) botmuxH5Enabled = true;
-      const pm = /^\s*BOTMUX_DASHBOARD_PORT\s*=\s*(\d+)/m.exec(envText);
-      if (pm?.[1]) botmuxPort = Number(pm[1]) || botmuxPort;
-    } catch { /* ignore unreadable .env */ }
-  }
+  let envText = '';
+  try { envText = readFileSync(botmuxEnvPath, 'utf8'); } catch { /* optional */ }
+  const botmuxDashboard = dashboardConnection(envText, process.env);
   try {
     const activePort = Number(readFileSync(join(homedir(), '.botmux', '.dashboard-port'), 'utf8').trim());
-    if (Number.isInteger(activePort) && activePort > 0 && activePort <= 65535) botmuxPort = activePort;
+    if (Number.isInteger(activePort) && activePort > 0 && activePort <= 65535) botmuxDashboard.port = activePort;
   } catch { /* use configured port until the dashboard is running */ }
-  let botmuxBaseUrl = `http://127.0.0.1:${botmuxPort}`;
-  if (config().web.publicUrl) {
-    try {
-      const u = new URL(config().web.publicUrl!);
-      botmuxBaseUrl = `${u.protocol}//${u.hostname}:${botmuxPort}`;
-    } catch { /* fallback */ }
-  }
 
   server = await startDeckServer({
     registry,
@@ -220,11 +209,7 @@ async function main(): Promise<void> {
     botsJsonPath,
     callbackToken: process.env.BOTMUX_PLUGIN_CARD_ACTION_TOKEN,
     feishuH5,
-    botmuxDashboard: {
-      baseUrl: botmuxBaseUrl,
-      port: botmuxPort,
-      h5Enabled: botmuxH5Enabled,
-    },
+    botmuxDashboard,
     store,
     engine,
     feishu,

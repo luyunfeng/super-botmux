@@ -6,6 +6,7 @@ import {
   buildAssistantCommand,
   cleanAssistantOutput,
   resolveAssistantSpec,
+  resolvePreRunnerSpec,
   resolveFeishuDigestSpec,
   runAssistantPrompt,
   runFeishuDigestPrompt,
@@ -97,8 +98,9 @@ describe('agent summaries & feishu adopt ordering', () => {
 });
 
 describe('default assistant config & runner', () => {
-  it('defaults both engines to Doubao 2.1 Pro (high effort) and respects off / agy / claude / codex', () => {
-    expect(resolveAssistantSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5', effort: 'high' });
+  it('uses separate development and Feishu defaults and respects engine switches', () => {
+    expect(resolveAssistantSpec(DEFAULT_CONFIG)).toEqual({ cli: 'agy', model: 'gemini-4-hydrogen-low' });
+    expect(resolvePreRunnerSpec(DEFAULT_CONFIG)).toEqual({ cli: 'agy', model: 'gemini-4-neon-medium' });
     expect(resolveFeishuDigestSpec(DEFAULT_CONFIG)).toEqual({ cli: 'doubao', model: '5', effort: 'high' });
 
     const offCfg: DeckConfig = setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'off');

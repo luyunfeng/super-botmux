@@ -144,10 +144,33 @@ it.runIf(existsSync(executablePath))('runs H5, hub, tabs, settings, drawer and c
     await page.locator('#btn-settings').click();
     expect(await page.locator('#go-base').getAttribute('href')).toBe(focus);
     await page.locator('#base-overview [name=focusViewUrl]').fill(focus + '&demo=1');
+    const field = (scope: string, name: string) => page.locator('[data-engine=' + scope + '] [name=' + name + ']');
+    expect(await field('assistant', 'cli').inputValue()).toBe('agy');
+    expect(await field('preRunner', 'model').inputValue()).toBe('gemini-4-neon-medium');
+    expect(await field('feishuDigest', 'profile').inputValue()).toBe('doujie');
+    await field('feishuDigest', 'profile').fill('office-ro');
+    await field('assistant', 'cli').fill('local-team');
+    await field('assistant', 'model').fill('chat-v1');
+    await field('assistant', 'effort').fill('balanced');
+    await field('preRunner', 'cli').fill('codex');
+    await field('preRunner', 'enabled').uncheck();
+    await page.locator('[data-act=route-add]').click();
+    await page.locator('#route-rows input').nth(0).fill('gateway');
+    await page.locator('#route-rows input').nth(1).fill(dir);
     await page.locator('#engine-form [name=quietHours]').fill('10:30-11:00');
     await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/config') && r.request().method() === 'PATCH'),
       page.locator('#engine-form [type=submit]').click()]);
-    expect((await (await context.request.get(base + '/api/config')).json()).notify.quietHours).toEqual(['10:30-11:00']);
+    const stored = await (await context.request.get(base + '/api/config')).json();
+    expect(stored).toMatchObject({
+      assistant: { cli: 'local-team', model: 'chat-v1', effort: 'balanced' },
+      preRunner: { cli: 'codex', enabled: false },
+      feishuDigest: { cli: 'doubao', profile: 'office-ro', env_id: 'vm' },
+      projectRoutes: [{ match: 'gateway', repo: dir }],
+      notify: { quietHours: ['10:30-11:00'] },
+    });
+    const arch = await (await context.request.get(base + '/api/architecture')).json();
+    expect(arch.runtime.engines).toMatchObject({ assistant: 'local-team · chat-v1 (balanced)',
+      profile: 'office-ro', cloudTarget: { bot: 'doujie', env_id: 'vm' }, preRunner: '关闭' });
     await page.locator('#settings [data-act=settings-toggle]').click();
     await page.waitForSelector('#go-base[href$="demo=1"]');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

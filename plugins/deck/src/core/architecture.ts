@@ -2,10 +2,12 @@ import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { EntryRegistry } from '../adapters/registry.js';
+import { describeEngines } from './assistant.js';
+import { DEFAULT_CONFIG } from './config.js';
 import type { DeckSnapshot } from '../types.js';
 import history from './architecture-data.json' with { type: 'json' };
 
-export async function readArchitecture(registry: EntryRegistry, snapshot: DeckSnapshot) {
+export async function readArchitecture(registry: EntryRegistry, snapshot: DeckSnapshot, config = DEFAULT_CONFIG) {
   const items = snapshot.items ?? snapshot.orcaItems ?? [];
   const adapters = registry.status().map(entry => ({
     ...entry,
@@ -38,5 +40,5 @@ export async function readArchitecture(registry: EntryRegistry, snapshot: DeckSn
     if (a.capabilities.scanAgents || a.capabilities.scanItems) stage.edges.push([id, 'collector']);
   }
   const baseline = Object.fromEntries(adapters.map(a => [a.id, Object.keys(a.capabilities).filter(k => a.capabilities[k as keyof typeof a.capabilities])]));
-  return { ...diagram, baseline, runtime: { at: snapshot.at, adapters, workspaces } };
+  return { ...diagram, baseline, runtime: { at: snapshot.at, engines: describeEngines(config), adapters, workspaces } };
 }

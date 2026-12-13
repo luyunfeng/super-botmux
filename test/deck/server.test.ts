@@ -578,3 +578,21 @@ it('uses the saved result for digest requests and forces a fresh pass for web an
   expect(calls).toBe(3);
   expect(digests).toBe(0);
 });
+
+it('keeps the read profile separate from app-scoped notification identity and preserves selected engines on reload', async () => {
+  updateConfig(dir, cfg => ({
+    ...cfg, notify: {...cfg.notify, larkProfile:'sender', ownerOpenId:'ou_sender'},
+    assistant:{cli:'claude',model:'sonnet'}, preRunner:{cli:'rg'},
+  }));
+  const { call } = await boot({loadConfig:()=>loadConfig(dir),updateConfig:fn=>updateConfig(dir,fn)});
+  const patch = (body: unknown) => call('/api/config', {method:'PATCH', body});
+  expect((await patch({feishuDigest:{profile:'office-read',bot:'office',env_id:'vm'}})).status).toBe(200);
+  const saved = loadConfig(dir);
+  expect(saved).toMatchObject({notify:{larkProfile:'sender',ownerOpenId:'ou_sender'},
+    feishuDigest:{profile:'office-read',bot:'office',env_id:'vm'}, assistant:{cli:'claude',model:'sonnet'},preRunner:{cli:'rg'}});
+  expect(saved.preRunner?.model).toBeUndefined();
+  for (const invalid of ['bad;name','--foo','a/b','']) {
+    expect((await patch({feishuDigest:{profile:invalid},assistant:{cli:'agy'}})).status).toBe(400);
+    expect(loadConfig(dir)).toEqual(saved);
+  }
+});

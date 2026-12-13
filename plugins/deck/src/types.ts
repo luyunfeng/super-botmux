@@ -195,6 +195,13 @@ export interface EngineConfig {
   effort?: AssistantEffort;
 }
 
+export interface FeishuEngineConfig extends EngineConfig {
+  /** Lark user profile for reading messages and documents. Sending uses notify.larkProfile. */
+  profile?: string;
+  bot?: string;
+  env_id?: 'vm';
+}
+
 export type BotRoleTier = 'hub' | 'project' | 'free' | 'ops' | 'legacy';
 
 export interface BotRoleNote {
@@ -234,8 +241,8 @@ export interface DeckConfig {
   tone: Tone;
   assistant?: EngineConfig;
   /** The Doubao route delegates to doujie on its cloud VM. */
-  feishuDigest?: EngineConfig & { bot?: 'doujie'; env_id?: 'vm' };
-  /** rg alone by default. An optional CLI drafts from read-only search results. */
+  feishuDigest?: FeishuEngineConfig;
+  /** Local rg supplies evidence. An isolated CLI drafts the response. */
   preRunner?: EngineConfig;
   /** Feishu sidebar feed-group tag names watched proactively by the personal triage engine (e.g. `['on track']`). */
   feishuWatchTags?: string[];

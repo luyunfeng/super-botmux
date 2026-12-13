@@ -957,22 +957,20 @@ function toast(msg, kind) {
 function showFatal() { S.fatal = true; $('#fatal').hidden = false; }
 const kindChip = k => '<span class="chip kind">' + esc(KIND_LABEL[k] || k || '其他') + '</span>';
 function kindOptions(sel) { return KINDS.map(k => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + KIND_LABEL[k] + '</option>').join(''); }
-const ASSISTANT_DEFAULT_MODEL = { doubao: '5', agy: 'gemini-4-hydrogen-low', claude: '', codex: '', off: '' };
 const EFFORT_LABEL = { high: '深度思考', medium: '均衡', low: '快速' };
-function assistantConfig() {
-  const a = (S.config && S.config.assistant) || {};
-  const cli = a.enabled === false || a.model === 'off' ? 'off' : a.cli || 'doubao';
-  const model = a.model !== undefined ? a.model : (cli === 'agy' ? ((S.config && S.config.notify && S.config.notify.summaryModel) || 'gemini-4-hydrogen-low') : (ASSISTANT_DEFAULT_MODEL[cli] || ''));
-  const effort = a.effort || (cli === 'doubao' ? 'high' : '');
-  return { cli, model: model || '', effort };
+function engineDefaults(key, cli) {
+  const defaults = S.config?.engineDefaults || {};
+  const own = defaults[key];
+  return (own && (!cli || cli === own.cli) ? own : Object.values(defaults).find(d => d.cli === cli)) || {};
 }
-function feishuDigestConfig() {
-  const f = (S.config && S.config.feishuDigest) || {};
-  const cli = f.enabled === false || f.model === 'off' ? 'off' : f.cli || 'doubao';
-  const model = f.model !== undefined ? f.model : (ASSISTANT_DEFAULT_MODEL[cli] || '');
-  const effort = f.effort || (cli === 'doubao' ? 'high' : '');
-  return { cli, model: model || '', effort };
+function engineConfig(key) {
+  const spec = S.config?.[key] || {};
+  const def = engineDefaults(key, spec.cli);
+  const cli = spec.enabled === false || spec.model === 'off' ? 'off' : spec.cli || def.cli || 'off';
+  return { cli, model: spec.model ?? def.model ?? '', effort: spec.effort || def.effort || '' };
 }
+function assistantConfig() { return engineConfig('assistant'); }
+function feishuDigestConfig() { return engineConfig('feishuDigest'); }
 function formatEngineLabel(cfg) {
   if (!cfg || cfg.cli === 'off') return '已关闭（仅本地兜底）';
   const baseText = cfg.model ? cfg.cli + ' · ' + cfg.model : cfg.cli;
@@ -1282,7 +1280,7 @@ function viewOverview() {
     }).join('') + '</div>' : '';
   const triageMeta = PA.updatedAt
     ? '主动提炼 · ' + (PA.engine || 'doubao') + ' · ' + ago(PA.updatedAt)
-    : '每 30 分钟由豆包引擎自动提炼会议与飞书待办';
+    : '每 30 分钟由飞书引擎提炼会议与待办';
   const inboxPanel = '<section class="panel" aria-label="需要你">' +
     '<div class="ph queue-head"><h2>' + icon('inbox', 20) + '需要你</h2><span class="src">' + esc(triageMeta) + '</span>' +
     '<div class="right">' + ignoredToggle +
@@ -1665,6 +1663,7 @@ function viewBots() {
 
   const asst = assistantConfig();
   const fd = feishuDigestConfig();
+  const runner = engineConfig('preRunner');
   const cfg = S.config || {};
   const nCfg = cfg.notify || {};
   const feishuProf = nCfg.larkProfile || R.feishuChannelProfile || '未配置';
@@ -1673,7 +1672,7 @@ function viewBots() {
   const fdWho = fd.cli === 'off'
     ? '已关闭（仅统计条数）'
     : fd.cli === 'doubao'
-      ? '豆姐 doujie（doubao · 云主机 vm）'
+      ? (cfg.feishuDigest?.bot || cfg.engineDefaults?.feishuDigest?.bot) + ' · 云端目标 ' + cfg.engineDefaults?.feishuDigest?.env_id
       : ('自定义引擎 (' + fd.cli + ')');
   const dutyRows = [
     {
@@ -1684,7 +1683,14 @@ function viewBots() {
       ctl: '<span class="chip kind">跟随上方默认引擎</span>',
     },
     {
-      task: '上班故事线 &amp; 飞书消息巡检 / AI 归纳',
+      task: '只读预排查',
+      who: '本地 CLI',
+      engine: formatEngineLabel(runner),
+      scope: '匹配项目路由后检索仓库。隔离环境中的 CLI 只拟回复草稿。',
+      ctl: '<button class="btn sm" data-act="settings-toggle">配置预跑与路由</button>',
+    },
+    {
+      task: '飞书消息归纳与故事线',
       who: fdWho,
       engine: formatEngineLabel(fd),
       scope: '结合 4000 字长期热记忆，把标签群、会议纪要、@我、私聊与待办串成上班故事线并筛出待处理事项',
@@ -1711,8 +1717,8 @@ function viewBots() {
     },
     {
       task: '个人飞书数据聚合（标签群 / 会议 / 日历 / @我 / 私聊 / 待办 / 审批）',
-      who: (channelBot ? channelBot.name : feishuProf) + ' 应用通道（你的个人身份）',
-      engine: 'lark-cli --profile ' + feishuProf + ' --as user',
+      who: '飞书读取通道（个人身份）',
+      engine: 'lark-cli --profile ' + (cfg.feishuDigest?.profile || feishuProf) + ' --as user',
       scope: feishuGaps.length ? ('待补权限：' + feishuGaps.map(g => g.area).join('、')) : '全部联通，重点盯防飞书标签：' + ((cfg.feishuWatchTags || []).join('、')),
       ctl: '<div style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap"><input id="bots-watch-tags" style="width:140px;padding:3px 7px;font-size:12px" value="' + esc((cfg.feishuWatchTags || []).join(', ')) + '" placeholder="标签名"><button class="btn sm" data-act="bots-tags-save">保存标签</button></div>',
     },
@@ -1738,7 +1744,7 @@ function viewBots() {
     '<div class="pb">' +
     (S.showCfgJson ? '<div style="margin:4px 0 10px"><div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)"><span>当前生效的 <code>' + esc(R.configFile || '~/deck/config.json') + '</code>（实时同步，已脱敏）</span><button class="btn sm" data-act="copy" data-text="' + esc(cfgJsonText) + '">复制 JSON</button></div><pre style="max-height:260px">' + esc(cfgJsonText) + '</pre></div>' : '') +
     '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;margin:4px 0 10px;background:var(--surface-muted);border:1px solid var(--border);border-radius:8px">' +
-      '<b style="font-size:12.5px">默认总结与派活 CLI：</b>' +
+      '<b style="font-size:12.5px">本地研发摘要 CLI</b>' +
       '<div class="seg" role="group">' +
         [['doubao', '豆包 Pro (合规)'], ['agy', 'Antigravity (agy)'], ['claude', 'Claude'], ['codex', 'Codex'], ['off', '关闭 AI 总结']].map(([k, l]) =>
           '<button data-act="cfg-asst-cli" data-cli="' + k + '" aria-pressed="' + (asst.cli === k) + '">' + l + '</button>'
@@ -1752,7 +1758,7 @@ function viewBots() {
         : '') +
       (asst.cli !== 'off'
         ? '<div style="display:inline-flex;gap:6px;align-items:center;flex:1 1 200px"><span class="muted" style="font-size:12px;white-space:nowrap">模型：</span>' +
-          '<input id="bots-asst-model" class="mono" style="padding:4px 8px;font-size:12px" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'doubao' ? '5 (Doubao 2.1 Pro)' : asst.cli === 'agy' ? 'gemini-4-hydrogen-low' : '留空走该 CLI 默认模型') + '">' +
+          '<input id="bots-asst-model" class="mono" style="padding:4px 8px;font-size:12px" value="' + esc(asst.model) + '" placeholder="' + esc(asst.cli === 'doubao' ? '5 (Doubao 2.1 Pro)' : asst.cli === 'agy' ? engineDefaults('assistant', 'agy').model : '留空走该 CLI 默认模型') + '">' +
           '<button class="btn sm primary" data-act="bots-asst-model-save">保存模型</button></div>'
         : '') +
     '</div>' +
@@ -2365,27 +2371,34 @@ function routeEditor(row = {}) {
 function engineSettings(c) {
   const list = (id, items) => '<datalist id="' + id + '">' + items.map(i => '<option value="' + esc(i) + '"></option>').join('') + '</datalist>';
   const engines = [
-    ['feishuDigest', '飞书内部事务与个人消息', '默认由豆姐 doujie 在云主机处理（doubao · env_id: vm）。'],
-    ['assistant', '研发摘要引擎', '总结研发会话和终端上下文。'],
-    ['preRunner', '只读预跑引擎', 'rg 只检索项目。选择其他 CLI 后，另用标题和命中路径拟草稿。'],
+    ['feishuDigest', '飞书内部事务与个人消息', '消息归纳、会议待办与故事线默认交给豆姐。读取 profile 与私聊提醒通道分开配置。'],
+    ['assistant', '本地研发摘要', '根据会话和屏幕内容总结研发进度。默认用 agy 调用 Gemini。'],
+    ['preRunner', '本地只读预排查', 'rg 检索项目记忆和代码。选择其他 CLI 时，隔离运行的模型根据标题和命中路径拟草稿，不会发送。'],
   ];
-  const clis = ['doubao', 'agy', 'claude', 'codex'];
+  const clis = ['agy', 'codex', 'claude', 'doubao'];
+  const defaults = c.engineDefaults || {};
+  const models = [...new Set([...Object.values(defaults).map(d => d.model), 'haiku', 'sonnet'].filter(Boolean))];
   return '<form id="engine-form"><h3 class="sec-title">引擎与通道配置</h3>' +
     list('engine-cli', clis) + list('runner-cli', ['rg', ...clis]) +
     list('engine-effort', ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) +
-    list('engine-model', ['5', 'gemini-4-hydrogen-low', 'haiku', 'sonnet']) +
+    list('engine-model', models) +
     engines.map(([key, title, hint]) => {
       const item = c[key] || {};
       const active = item.enabled !== false && item.cli !== 'off' && item.model !== 'off';
-      const cli = item.cli && item.cli !== 'off' ? item.cli : key === 'preRunner' ? 'rg' : 'doubao';
-      const model = item.model === 'off' ? '' : item.model ?? ASSISTANT_DEFAULT_MODEL[cli] ?? '';
+      const cli = item.cli && item.cli !== 'off' ? item.cli : defaults[key]?.cli || '';
+      const model = item.model === 'off' ? '' : item.model ?? engineDefaults(key, cli).model ?? '';
+      const cloud = key === 'feishuDigest' ? '<div class="engine-grid cloud-grid">' +
+        '<label>飞书读取 profile<input name="profile" required maxlength="80" value="' + esc(item.profile || defaults[key]?.profile) + '"></label>' +
+        '<label>豆包助手<input name="bot" required maxlength="80" value="' + esc(item.bot || defaults[key]?.bot) + '"></label>' +
+        '<label>云端 env_id<input name="env_id" readonly value="' + esc(defaults[key]?.env_id) + '"></label></div>' +
+        '<p class="muted" data-cloud-info>' + (cli === 'doubao' ? '云主机是请求目标。当前 CLI 不返回环境确认。' : '当前 CLI 不使用豆包云主机。') + '</p>' : '';
       const field = key === 'feishuDigest'
         ? '<select name="cli">' + clis.map(k => '<option' + (k === cli ? ' selected' : '') + '>' + k + '</option>').join('') + '</select>'
         : '<input required name="cli" list="' + (key === 'preRunner' ? 'runner-cli' : 'engine-cli') + '" value="' + esc(cli) + '">';
       return '<section data-engine="' + key + '"><label class="line"><b>' + title + '</b><input name="enabled" type="checkbox"' + (active ? ' checked' : '') + '></label>' +
         '<div class="muted">' + hint + '</div><div class="engine-grid"><label>CLI' + field + '</label>' +
         '<label>模型<input name="model" list="engine-model" placeholder="默认" value="' + esc(model) + '"></label>' +
-        '<label>思考强度<input name="effort" list="engine-effort" placeholder="默认" value="' + esc(item.effort) + '"></label></div></section>';
+        '<label>思考强度<input name="effort" list="engine-effort" placeholder="默认" value="' + esc(item.effort || engineDefaults(key, cli).effort) + '"></label></div>' + cloud + '</section>';
     }).join('') +
     '<p class="muted">研发和预跑可手填受信任的 CLI 名称。自定义程序需支持 -p 提示词，以及选填的 --model 和 --effort。</p>' +
     (c.baseOverview ? '<section id="base-overview"><label class="line"><b>多维表格总览</b><input name="enabled" type="checkbox"' + (c.baseOverview.enabled ? ' checked' : '') + '></label>' +
@@ -2412,7 +2425,17 @@ function engineChanges(form) {
     const enabled = $('[name=enabled]', row).checked;
     const model = $('[name=model]', row).value.trim();
     const effort = $('[name=effort]', row).value.trim();
-    if (row.dataset.changed) patch[key] = { enabled, cli, model, effort };
+    if (!row.dataset.changed) continue;
+    const changes = {};
+    if ($('[name=enabled]', row).dataset.changed) changes.enabled = enabled;
+    if ($('[name=cli]', row).dataset.changed) Object.assign(changes, { cli, model, effort });
+    else {
+      if ($('[name=model]', row).dataset.changed) changes.model = model;
+      if ($('[name=effort]', row).dataset.changed) changes.effort = effort;
+    }
+    for (const field of $$('[name=profile][data-changed], [name=bot][data-changed]', row)) changes[field.name] = field.value.trim();
+    if (enabled && (S.config[key]?.cli === 'off' || S.config[key]?.model === 'off')) Object.assign(changes, { cli, model, effort });
+    if (Object.keys(changes).length) patch[key] = changes;
   }
   const routes = $('#route-rows', form);
   if (routes.dataset.changed) patch.projectRoutes = $$('.route-row', routes).map(row => {
@@ -3002,7 +3025,7 @@ const ACT = {
   'cfg-tone'(el) { return patchConfig({ tone: el.dataset.tone }); },
   async 'cfg-asst-cli'(el) {
     const cli = el.dataset.cli;
-    const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
+    const defModel = engineDefaults('assistant', cli).model || null;
     const patch = { cli, enabled: cli !== 'off', model: defModel, effort: cli === 'doubao' ? 'high' : null };
     await patchConfig({ assistant: patch }, { toast: cli === 'off' ? '已关闭默认助手' : '默认助手已切换为 ' + cli });
     if (S.tab === 'bots' || S.tab === 'overview') renderView();
@@ -3156,8 +3179,12 @@ document.addEventListener('change', e => {
   if (t.name === 'cli' && t.closest('[data-engine]')) {
     const row = t.closest('[data-engine]');
     const cli = t.value.trim();
-    $('[name=model]', row).value = Object.hasOwn(ASSISTANT_DEFAULT_MODEL, cli) ? ASSISTANT_DEFAULT_MODEL[cli] : '';
-    $('[name=effort]', row).value = cli === 'doubao' ? 'high' : '';
+    const defaults = engineDefaults(row.dataset.engine, cli);
+    $('[name=model]', row).value = defaults.model || '';
+    $('[name=effort]', row).value = defaults.effort || '';
+    const status = $('[data-cloud-info]', row);
+    if (status) status.textContent = cli === 'doubao' ? '云主机是请求目标。当前 CLI 不返回环境确认。' : '当前 CLI 不使用豆包云主机。';
+    t.dataset.changed = '1';
     markEngineChange(row);
     return;
   }
@@ -3171,7 +3198,7 @@ document.addEventListener('change', e => {
   if (ch === 'issues') { S.onlyIssues = t.checked; try { localStorage.setItem('deck.onlyIssues', t.checked ? '1' : '0'); } catch (x) { /* ignore */ } renderView(); }
   else if (ch === 'fd-cli') {
     const cli = t.value;
-    const defModel = ASSISTANT_DEFAULT_MODEL[cli] || null;
+    const defModel = engineDefaults('feishuDigest', cli).model || null;
     const patch = { cli, enabled: cli !== 'off', model: defModel, effort: cli === 'doubao' ? 'high' : null };
     patchConfig({ feishuDigest: patch }, { toast: cli === 'off' ? '已关闭飞书 AI 归纳' : '飞书故事线 & 归纳引擎已切换为 ' + cli });
   }
@@ -3188,6 +3215,7 @@ document.addEventListener('change', e => {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.closest('#engine-form')) {
+    t.dataset.changed = '1';
     markEngineChange(t.closest('[data-engine], #route-rows') || t);
     return;
   }

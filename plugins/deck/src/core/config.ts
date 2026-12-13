@@ -1,7 +1,7 @@
 // ~/deck/config.json: defaults, tolerant loading, validated dotted-key edits.
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type BaseOverview, type DeckConfig, type EngineConfig } from '../types.js';
+import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type BaseOverview, type DeckConfig, type FeishuEngineConfig } from '../types.js';
 import { canonicalPath, withFileLock, writeFileAtomic } from './paths.js';
 
 const baseToken = 'O559bs25ka87zosUA5Wcr9WInsg';
@@ -11,6 +11,16 @@ export const DEFAULT_BASE_OVERVIEW: BaseOverview = {
   focusViewUrl: baseUrl + '?table=tblV4HYYdQc3zLUN&view=vew68nwq2J',
   dashboardId: 'blkk0bwaqRInSk8R',
 };
+
+export const DEFAULT_ENGINES = {
+  assistant: { enabled: true, cli: 'agy', model: 'gemini-4-hydrogen-low', effort: '' },
+  preRunner: { enabled: true, cli: 'agy', model: 'gemini-4-neon-medium', effort: '' },
+  feishuDigest: { enabled: true, cli: 'doubao', model: '5', effort: 'high', bot: 'doujie', profile: 'doujie', env_id: 'vm' },
+} as const;
+
+export function personalProfile(cfg: DeckConfig): string {
+  return cfg.feishuDigest?.profile?.trim() || cfg.notify?.larkProfile?.trim() || DEFAULT_ENGINES.feishuDigest.profile;
+}
 
 export const DEFAULT_CONFIG: DeckConfig = {
   baseOverview: DEFAULT_BASE_OVERVIEW,
@@ -24,21 +34,7 @@ export const DEFAULT_CONFIG: DeckConfig = {
   staleDays: 5,
   timezone: 'Asia/Shanghai',
   tone: 'snark',
-  preRunner: { enabled: true, cli: 'rg', model: '', effort: '' },
-  assistant: {
-    enabled: true,
-    cli: 'doubao',
-    model: '5',
-    effort: 'high',
-  },
-  feishuDigest: {
-    enabled: true,
-    bot: 'doujie',
-    env_id: 'vm',
-    cli: 'doubao',
-    model: '5',
-    effort: 'high',
-  },
+  ...DEFAULT_ENGINES,
   feishuWatchTags: ['on track'],
   botRoles: {},
   notify: {
@@ -94,13 +90,19 @@ export function loadConfig(home: string): DeckConfig {
   }
   if (!isObject(file)) return structuredClone(DEFAULT_CONFIG);
   const defaults = structuredClone(DEFAULT_CONFIG);
-  for (const key of ['assistant', 'feishuDigest'] as const) {
+  // Keep previously selected read profiles. Do not reuse an app-scoped notification owner ID for reads.
+  if (isObject(file.notify) && typeof file.notify.larkProfile === 'string' && file.notify.larkProfile.trim()) {
+    defaults.feishuDigest!.profile = file.notify.larkProfile.trim();
+  }
+  for (const key of ['assistant', 'preRunner', 'feishuDigest'] as const) {
     const engine = file[key];
-    if (isObject(engine) && engine.cli && engine.cli !== 'doubao') {
+    if (isObject(engine) && engine.cli && engine.cli !== defaults[key]!.cli) {
       delete defaults[key]!.model;
       delete defaults[key]!.effort;
     }
   }
+  if (!file.assistant && isObject(file.notify) && typeof file.notify.summaryModel === 'string' && file.notify.summaryModel.trim())
+    defaults.assistant!.model = file.notify.summaryModel.trim();
   return normalizeConfig(merge(defaults, file) as DeckConfig);
 }
 
@@ -167,12 +169,15 @@ function validate(key: string, value: unknown): void {
 type EngineKey = 'assistant' | 'feishuDigest' | 'preRunner';
 
 /** Validate both Web and CLI edits. Custom executables are single names on PATH, never shell fragments. */
-export function patchEngine(cfg: DeckConfig, key: EngineKey, patch: unknown): EngineConfig {
+export function patchEngine(cfg: DeckConfig, key: EngineKey, patch: unknown): FeishuEngineConfig {
   if (!isObject(patch)) throw new Error(key + ' 必须是对象');
-  const out: Partial<EngineConfig> = {};
+  const out: Partial<FeishuEngineConfig> = {};
   for (const [field, raw] of Object.entries(patch)) {
     const v = typeof raw === 'string' ? raw.trim() : raw;
     if (field === 'enabled' && typeof v === 'boolean') out.enabled = v;
+    else if (key === 'feishuDigest' && (field === 'profile' || field === 'bot') && typeof v === 'string' &&
+      /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(v)) out[field] = v;
+    else if (key === 'feishuDigest' && field === 'env_id' && v === DEFAULT_ENGINES.feishuDigest.env_id) out.env_id = v;
     else if (field === 'cli' && typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,79}$/.test(v)
       && (key !== 'feishuDigest' || ASSISTANT_CLIS.some(c => c === v))) out.cli = v;
     else if (field === 'model' && (v === null || (typeof v === 'string' && !/^-|[\s\0]/.test(v) && v.length <= 128))) out.model = v ?? '';
@@ -180,13 +185,14 @@ export function patchEngine(cfg: DeckConfig, key: EngineKey, patch: unknown): En
       && (key !== 'feishuDigest' || ASSISTANT_EFFORTS.some(e => e === v))))) out.effort = v ?? '';
     else throw new Error(key + '.' + field + ' 不可修改或格式不对');
   }
-  const cur = cfg[key] ?? { cli: key === 'preRunner' ? 'rg' : 'doubao' };
+  const cur = cfg[key] ?? { cli: DEFAULT_ENGINES[key].cli };
   const updated = { ...cur, ...out };
   if (out.cli && out.cli !== cur.cli) {
     if (out.model === undefined) delete updated.model;
     if (out.effort === undefined) delete updated.effort;
   }
-  if (updated.cli !== 'doubao') {
+  // Keep explicit empty strings for built-in defaults so reload cannot resurrect a cleared model.
+  if (updated.cli !== DEFAULT_ENGINES[key].cli && updated.cli !== 'doubao') {
     if (!updated.model) delete updated.model;
     if (!updated.effort) delete updated.effort;
   }

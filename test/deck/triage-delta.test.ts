@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { loadConfig } from '../../plugins/deck/src/core/config.js';
+import { loadConfig, updateConfig } from '../../plugins/deck/src/core/config.js';
 import {
   dismissPersonalAction, loadPersonalActionsState, officePriority, parsePersonalTriageOutput, visiblePersonalActions,
 } from '../../plugins/deck/src/core/personal-actions.js';
@@ -204,4 +204,28 @@ it('does not let a later broadcast mask a repeated direct P0 request in the same
   const group = state().items.filter(x => x.groupKey === 'at-chat:team');
   expect(group.map(x => x.id)).toEqual(['at:second']);
   expect(officePriority(group[0], now())).toBe('P0');
+});
+
+it('discards office results from a superseded engine and does not call the model while disabled', async () => {
+  const { patrol, model, state } = fixture();
+  model.mockImplementationOnce(async () => {
+    updateConfig(home, cfg => ({ ...cfg, feishuDigest: {cli:'doubao',enabled:false} }));
+    return {digest:'obsolete',items:[]};
+  });
+  await patrol();
+  expect(state().triage).toBeUndefined();
+  await patrol();
+  expect(model).toHaveBeenCalledTimes(1);
+  updateConfig(home, cfg => ({ ...cfg, feishuDigest: {cli:'doubao',profile:'new-office',enabled:true} }));
+  await patrol();
+  expect(model).toHaveBeenCalledTimes(2);
+  expect(state().triage?.digest?.text).not.toBe('obsolete');
+});
+
+it('invalidates personal snapshots on profile change without returning the previous profile', async () => {
+  const { office, snap } = fixture();
+  expect((await office.loadPersonal())?.profile).toBe('test');
+  updateConfig(home, cfg => ({ ...cfg, feishuDigest: {cli:'doubao',profile:'other'} }));
+  snap.profile = 'other';
+  expect((await office.loadPersonal())?.profile).toBe('other');
 });
