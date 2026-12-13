@@ -1,3 +1,4 @@
+import { canonicalPath } from './paths.js';
 // Journal: journal/<YYYY-MM-DD>.jsonl, one event per line, day in the configured zone.
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -52,9 +53,10 @@ function matches(ev: DeckEvent, q: EventQuery, card: string | undefined, needle:
   if (q.since !== undefined && ev.ts < q.since) return false;
   if (q.until !== undefined && ev.ts > q.until) return false;
   if (card && ev.card !== card) return false;
-  if (q.kinds?.length && !q.kinds.includes(ev.kind)) return false;
+  if (q.kinds?.length && !q.kinds.includes(ev.kind) && !(q.kinds.includes('*.item') && ev.kind.endsWith('.item'))) return false;
   if (q.agent && ev.agent !== q.agent) return false;
-  if (q.repo && ev.repo !== q.repo) return false;
+  if (q.source && ev.source !== q.source) return false;
+  if (q.repo && (!ev.repo || canonicalPath(ev.repo) !== canonicalPath(q.repo))) return false;
   if (needle && !`${ev.text}\n${ev.detail ?? ''}`.toLowerCase().includes(needle)) return false;
   return true;
 }

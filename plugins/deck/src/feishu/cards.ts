@@ -1,6 +1,6 @@
 // Pure Feishu card builders (schema 2.0). Every callback uses a `deck.` action.
 import type { AgentStatus, AgentView, BranchFlag, BranchView, DeckSnapshot, Recap, RecapRangeName } from '../types.js';
-import { HERDR_KIND_TO_BOTMUX_CLI } from '../types.js';
+import { needsUser } from '../types.js';
 import type { PersonalActionItem, PersonalActionSource, PersonalStoryEntry, StoryStatus } from '../core/personal-actions.js';
 import type { ArchiveMemoryEntry, ArchiveWeekSummary, HotMemorySnapshot, RepoMemoryHit, RepoMemorySummary } from '../core/personal-memory.js';
 import { ago, dayKey, duration } from '../core/time.js';
@@ -199,16 +199,17 @@ function card(
 const STATUS_TEXT: Record<AgentStatus, string> = {
   working: '工作中',
   blocked: '等你',
+  needs_you: '需要你处理',
   done: '刚完成一轮',
   idle: '空闲',
   unknown: '状态未知',
   exited: '已退出',
 };
 
-const STATUS_ORDER: Record<AgentStatus, number> = { blocked: 0, done: 1, working: 2, idle: 3, unknown: 4, exited: 4 };
+const STATUS_ORDER: Record<AgentStatus, number> = { blocked: 0, needs_you: 0, done: 1, working: 2, idle: 3, unknown: 4, exited: 4 };
 
 function statusTemplate(status: AgentStatus): Template {
-  if (status === 'blocked') return 'red';
+  if (needsUser(status)) return 'red';
   if (status === 'done') return 'green';
   if (status === 'working') return 'blue';
   return 'grey';
@@ -216,7 +217,7 @@ function statusTemplate(status: AgentStatus): Template {
 
 function statusPhrase(a: AgentView, now: number): string {
   const base = STATUS_TEXT[a.status];
-  if (a.statusSince && (a.status === 'blocked' || a.status === 'done')) {
+  if (a.statusSince && (needsUser(a.status) || a.status === 'done')) {
     return `${base} ${duration(now - a.statusSince)}`;
   }
   return base;
@@ -230,7 +231,7 @@ export function agentLabel(a: AgentView): string {
 }
 
 function agentAdoptCommand(a: AgentView): string | undefined {
-  if (a.source !== 'herdr' || !a.adoptHint?.bots.length) return undefined;
+  if (!a.adoptHint?.bots.length) return undefined;
   const bot = a.adoptHint.bots[0].replace(/`/g, '');
   return `@${bot} ${a.adoptHint.command}`;
 }
@@ -240,10 +241,11 @@ function agentBlock(a: AgentView, now: number): El {
   const displayName = a.summary?.title || a.name || a.cli;
   const codeTag = a.summary?.title && a.name && a.summary.title !== a.name ? ` (${esc(a.name)})` : '';
   const turns = a.turnsToday ? ` · 今日 ${a.turnsToday} 轮` : '';
-  const head = [`**${esc(displayName)}**${codeTag}`, where ? esc(where) : '', statusPhrase(a, now) + turns].filter(Boolean).join(' · ');
+  const head = [`**${esc(displayName)}**${codeTag}`, esc(a.sourceLabel || a.source), where ? esc(where) : '', esc(a.branch || ''), statusPhrase(a, now) + turns].filter(Boolean).join(' · ');
   const linked = a.card ? `卡片 ${a.card}` : '未关联卡片';
-  const brief = a.summary?.brief
-    ? `${esc(truncate(oneLine(a.summary.brief), 100))}\n`
+  const summary = a.summary?.brief || a.lastSaid;
+  const brief = summary
+    ? `${esc(truncate(oneLine(summary), 100))}\n`
     : (a.title ? `${esc(truncate(oneLine(a.title), 80))} · ` : '');
   const needLine = a.summary?.nextInput && !/不用管|无需/.test(a.summary.nextInput)
     ? `\n👉 **待你输入**：${esc(truncate(oneLine(a.summary.nextInput), 80))}`
@@ -269,18 +271,21 @@ export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<s
     { value: String(doneToday), label: '今日完成', color: 'turquoise' },
   ]));
 
-  els.push(sectionHeader('bell_outlined', 'blue', '需要你', snapshot.attention.length ? `${snapshot.attention.length} 项` : undefined));
-  const attention = snapshot.attention.slice(0, 5);
+  els.push(sectionHeader('bell_outlined', 'blue', '需要你', (snapshot.attentionInbox ?? snapshot.attention).length ? `${(snapshot.attentionInbox ?? snapshot.attention).length} 项` : undefined));
+  const attention = (snapshot.attentionInbox ?? snapshot.attention).slice(0, 5);
   if (!attention.length) {
     els.push(bentoBox([md('<font color=\'grey\'>现在没有要你处理的事。</font>')], { bg: 'grey-50', border: 'grey-200' }));
   } else {
     for (const item of attention) {
-      const sev = item.severity === 'high' ? '高' : item.severity === 'medium' ? '中' : '低';
+      const sev = 'priority' in item ? item.priority : item.severity === 'high' ? '高' : item.severity === 'medium' ? '中' : '低';
       const detail = item.detail ? `\n<font color='grey'>${esc(truncate(oneLine(item.detail), 90))}</font>` : '';
       const boxEls: El[] = [
         md(`<text_tag color='${item.severity === 'high' ? 'red' : 'blue'}'>${sev}</text_tag> **${esc(truncate(oneLine(item.title), 80))}**${detail}`),
       ];
-      if (item.agent && snapshot.agents.some(a => a.key === item.agent)) {
+      if ('officeId' in item && item.officeId) {
+        boxEls.push(row([button('取消关注', { action: 'deck.pa_dismiss', id: item.officeId }, 'default', { size: 'small' })]));
+      }
+      if (item.agent && snapshot.agents.some(a => a.key === item.agent && (a.capabilities?.readScreen || a.feishuUrl))) {
         boxEls.push(row([button('看屏幕', { action: 'deck.peek', agent: item.agent }, 'primary', { size: 'small' })], '4px 0px 0px 0px'));
       }
       els.push(bentoBox(boxEls, {
@@ -291,6 +296,12 @@ export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<s
     }
   }
 
+  for (const source of new Set(snapshot.agents.map(a => a.source))) {
+    const agents = snapshot.agents.filter(a => a.source === source);
+    if (agents.length) els.push(md(agents.slice(0, 3).map(a =>
+      [esc(a.sourceLabel || a.source), esc(a.name || a.cli), esc(a.branch || ''), STATUS_TEXT[a.status]].filter(Boolean).join(' · ')
+    ).join('\n')));
+  }
   els.push(sectionHeader('time_outlined', 'blue', '进行中'));
   const doing = snapshot.cards.filter(c => c.status === 'doing').slice(0, 6);
   if (!doing.length) {
@@ -327,8 +338,8 @@ export function boardCard(snapshot: DeckSnapshot, opts: BoardCardOpts): Record<s
 
   const tags: Array<{ text: string; color: string }> = [];
   if (personalCnt > 0) tags.push({ text: `待处理 ${personalCnt}`, color: 'blue' });
-  if (snapshot.attention.some(a => a.severity === 'high')) tags.push({ text: '需关注', color: 'red' });
-  return card('Super Agent 指挥台', snapshot.attention.some(a => a.severity === 'high') ? 'red' : 'blue', els, {
+  if ((snapshot.attentionInbox ?? snapshot.attention).some(a => a.severity === 'high')) tags.push({ text: '需关注', color: 'red' });
+  return card('Super Agent 指挥台', (snapshot.attentionInbox ?? snapshot.attention).some(a => a.severity === 'high') ? 'red' : 'blue', els, {
     subtitle: snapshot.quip || '总控中转 · 现场调度',
     icon: 'myai_colorful',
     tags,
@@ -357,9 +368,13 @@ export function agentsCard(snapshot: DeckSnapshot, page: number, now: number): R
   if (!sorted.length) els.push(md('现在没有在跑的 Agent。'));
   for (const a of sorted.slice(p * AGENTS_PER_PAGE, (p + 1) * AGENTS_PER_PAGE)) {
     els.push(agentBlock(a, now));
-    const btns = [button('看屏幕', { action: 'deck.peek', agent: a.key }), button('接管说明', { action: 'deck.adopt', agent: a.key })];
+    const btns: El[] = [];
+    if (!a.capabilities || a.capabilities.readScreen || a.feishuUrl) {
+      btns.push(button(a.feishuUrl ? '查看话题' : '看屏幕', { action: 'deck.peek', agent: a.key }));
+    }
+    if (a.adoptHint) btns.push(button('接管说明', { action: 'deck.adopt', agent: a.key }));
     if (!a.card) btns.push(button('建卡', { action: 'deck.mkcard', agent: a.key }));
-    els.push(row(btns));
+    if (btns.length) els.push(row(btns));
   }
   const nav: El[] = [];
   if (p > 0) nav.push(button('上一页', { action: 'deck.view', view: 'agents', page: p - 1 }));
@@ -367,7 +382,7 @@ export function agentsCard(snapshot: DeckSnapshot, page: number, now: number): R
   nav.push(button('刷新', { action: 'deck.view', view: 'agents', page: p }), button('返回看板', { action: 'deck.view', view: 'board' }));
   els.push(hr(), row(nav));
   const title = pages > 1 ? `现场 Agent（${p + 1}/${pages}）` : '现场 Agent';
-  return card(title, sorted.some(a => a.status === 'blocked') ? 'red' : 'blue', els);
+  return card(title, sorted.some(a => needsUser(a.status)) ? 'red' : 'blue', els);
 }
 
 // ─── single agent ───────────────────────────────────────────────────────────
@@ -402,8 +417,8 @@ export function agentScreenCard(agent: AgentView, screen: string, now: number): 
   const els: El[] = [
     md(`${statusPhrase(agent, now)}${agent.title ? ` · ${esc(truncate(oneLine(agent.title), 80))}` : ''}`),
     md('```text\n' + (screenExcerpt(screen) || '（屏幕为空）') + '\n```'),
-    replyForm(agent.key),
-    row(KEYPAD.map(([label, keys]) => button(label, { action: 'deck.keys', agent: agent.key, keys, since: agent.statusSince ?? 'unknown' }))),
+    ...(!agent.capabilities || agent.capabilities.sendReply ? [replyForm(agent.key)] : []),
+    ...(!agent.capabilities?.sendKeys ? [] : [row(KEYPAD.map(([label, keys]) => button(label, { action: 'deck.keys', agent: agent.key, keys, since: agent.statusSince ?? 'unknown' })))]),
     row([
       button('刷新屏幕', { action: 'deck.peek', agent: agent.key }, 'primary'),
       button('返回现场', { action: 'deck.view', view: 'agents', page: 0 }),
@@ -422,14 +437,15 @@ export function agentAlertCard(
   const summary = opts.summary?.trim();
   if (summary) els.push(md(summary));
   els.push(agentBlock(agent, opts.now));
-  const showRaw = Boolean(excerpt) && (!summary || agent.status === 'blocked');
+  const showRaw = Boolean(excerpt) && (!summary || needsUser(agent.status));
   if (showRaw && excerpt) {
     els.push(md('```text\n' + screenExcerpt(excerpt).split('\n').slice(-12).join('\n') + '\n```'));
   }
-  els.push(replyForm(agent.key));
-  const btns = [button('看屏幕', { action: 'deck.peek', agent: agent.key }, 'primary')];
+  if (!agent.capabilities || agent.capabilities.sendReply) els.push(replyForm(agent.key));
+  const btns: El[] = [];
+  if (!agent.capabilities || agent.capabilities.readScreen) btns.push(button('看屏幕', { action: 'deck.peek', agent: agent.key }, 'primary'));
   if (opts.webUrl) btns.push(urlButton('打开网页版', opts.webUrl));
-  els.push(row(btns));
+  if (btns.length) els.push(row(btns));
   return card(opts.headline, opts.template ?? statusTemplate(agent.status), els);
 }
 
@@ -442,13 +458,13 @@ export function adoptCard(agent: AgentView): Record<string, unknown> {
     row([button('看屏幕', { action: 'deck.peek', agent: agent.key }, 'primary')]),
     hr(),
   ];
-  const pane = agent.paneId ?? agent.key.replace(/^herdr:/, '');
+  const command = agent.adoptHint?.command ?? '';
   if (agent.adoptHint?.bots.length) {
-    const lines = agent.adoptHint.bots.map(b => `- \`@${b.replace(/`/g, '')} /adopt ${pane}\``);
+    const lines = agent.adoptHint.bots.map(b => `- \`@${b.replace(/`/g, '')} ${command}\``);
     els.push(md(`**完整接管**（话题和窗格双向同步）\n在话题里发：\n${lines.join('\n')}`));
   } else {
-    const botmuxCli = HERDR_KIND_TO_BOTMUX_CLI[agent.cli] ?? agent.cli;
-    els.push(md(`**完整接管**\n现在没有机器人能接管它。需要一个 CLI 类型为 \`${botmuxCli}\` 的 botmux 机器人，再发 \`@机器人 /adopt ${pane}\`。\n不接管也能遥控。`));
+    const botmuxCli = agent.adoptHint?.cli ?? agent.cli;
+    els.push(md(`**完整接管**\n现在没有机器人能接管它。需要一个 CLI 类型为 \`${botmuxCli}\` 的 botmux 机器人，再发 \`@机器人 ${command}\`。\n不接管也能遥控。`));
   }
   els.push(row([button('返回现场', { action: 'deck.view', view: 'agents', page: 0 })]));
   return card('接管说明', 'purple', els);
@@ -537,6 +553,7 @@ const STORY_STATUS_META: Record<StoryStatus, { label: string; color: string; ico
 };
 
 const PA_SOURCE_META: Record<PersonalActionSource, { label: string; color: string; icon: string }> = {
+  'promise-debt': { label: '待兑现', color: 'orange', icon: 'time_outlined' },
   meeting: { label: '会议遗留', color: 'purple', icon: 'calendar_outlined' },
   approval: { label: '待审批', color: 'red', icon: 'approval_outlined' },
   at: { label: '群里 @我', color: 'blue', icon: 'chat_outlined' },
@@ -570,7 +587,7 @@ function storyTile(st: PersonalStoryEntry): El {
 
 export function storyCard(
   input: StoryCardInput,
-  opts: { now?: number; webUrl?: string; headline?: string } = {},
+  opts: { now?: number; webUrl?: string; assistantName?: string; headline?: string } = {},
 ): Record<string, unknown> {
   const now = opts.now ?? Date.now();
   const els: El[] = [];
@@ -658,7 +675,7 @@ export function storyCard(
   // 5. Doubao Memory Suggestions (highlighted blue-50 strip)
   const sugs = input.memorySuggestions.slice(0, 2);
   if (sugs.length) {
-    els.push(sectionHeader('pin_outlined', 'violet', '豆姐建议记住', '一键存入 4000 字热记忆'));
+    els.push(sectionHeader('pin_outlined', 'violet', (opts.assistantName ?? '助手') + '建议记住', '一键存入 4000 字热记忆'));
     sugs.forEach((s, i) => {
       els.push(bentoBox([
         md(esc(truncate(oneLine(s), 100))),
@@ -684,7 +701,7 @@ export function storyCard(
   if (opts.webUrl) nav.push(urlButton('打开网页版', opts.webUrl, 'default', { size: 'small' }));
   els.push(row(nav));
 
-  const title = (opts.headline ?? '豆姐故事线与待处理').replace(/^[✨📌✅\s]+/, '');
+  const title = (opts.headline ?? (opts.assistantName ?? '助手') + '故事线与待处理').replace(/^[✨📌✅\s]+/, '');
   const tags: Array<{ text: string; color: string }> = [
     { text: `故事线 ${stories.length}`, color: 'blue' },
     { text: `待处理 ${input.active.length}`, color: input.active.length > 0 ? 'violet' : 'neutral' },
@@ -775,7 +792,7 @@ export function memoryCard(
     els.push(sectionHeader('pin_outlined', 'blue', `热记忆（${input.hot.entries.length} 条）`, '每次串故事线自动带入'));
     if (!input.hot.entries.length) {
       els.push(bentoBox([
-        md('<font color=\'grey\'>热记忆还是空的。在上方直接输入记住，或在 `/deck story` 里一键收录豆姐建议。</font>'),
+        md('<font color=\'grey\'>热记忆还是空的。在上方直接输入记住，或在 `/deck story` 里一键收录助手建议。</font>'),
       ], { bg: 'grey-50', border: 'grey-200' }));
     } else {
       input.hot.entries.slice(0, 6).forEach((entry, idx) => {
@@ -828,4 +845,12 @@ export function memoryCard(
     icon: 'todo_colorful',
     tags: [{ text: `${input.hot.used}/${input.hot.limit} 字`, color: 'turquoise' }],
   });
+}
+
+export function inboxCard(items: import('../core/attention-inbox.js').InboxItem[]) {
+  const urgent = items[0]?.priority === 'P0';
+  const lines = items.slice(0, 15).map(x => '**' + esc(truncate(oneLine(x.title), 70)) + '**' +
+    (x.detail ? '\n' + esc(truncate(oneLine(x.detail), 110)) : ''));
+  if (items.length > lines.length) lines.push('其余 ' + (items.length - lines.length) + ' 项请打开指挥台查看');
+  return card(urgent ? 'P0 · 需要你处理' : 'P1 · 待处理 ' + items.length + ' 项', urgent ? 'red' : 'blue', [md(lines.join('\n\n'))]);
 }

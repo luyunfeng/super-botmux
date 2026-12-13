@@ -342,3 +342,13 @@ describe('botmux plugin commands', () => {
     }
   });
 });
+
+it('keeps the service-owned scene intact across CLI writes', async () => {
+  await run(['add', 'one']);
+  const path = join(home, 'BOARD.md');
+  writeFileSync(path, 'active scene and attention');
+  for (const args of [['add', 'two'], ['move','1','doing'], ['note','1','x'], ['link','1','--agent','x:1'], ['done','1']]) {
+    expect((await run(args)).code).toBe(0);
+    expect(readFileSync(path, 'utf8')).toBe('active scene and attention');
+  }
+});

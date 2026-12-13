@@ -1,3 +1,4 @@
+import { EntryRegistry } from '../adapters/registry.js';
 // Feishu entry points: the /deck command and `deck.*` card callbacks.
 import type {
   AgentView, Card, CardStatus, DeckSnapshot, FeishuDeps, FeishuHandlers, PluginCardActionRequest,
@@ -51,6 +52,7 @@ export const KEY_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 
 const HELP = [
+  '/deck dispatch <卡片号> <Agent 类型> [入口] · 派活',
   '指挥台用法：',
   '/deck  看板',
   '/deck story  上班故事线与会议/飞书待处理（可原地取消关注、转任务卡）',
@@ -83,6 +85,7 @@ const cardReply = (c: Record<string, unknown>): PluginCardActionResponse => ({ s
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
+  const registry = deps.registry ?? new EntryRegistry();
   const now = () => (deps.now ?? Date.now)();
   const tz = () => deps.config().timezone;
 
@@ -126,7 +129,7 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
         updatedAt: st.updatedAt,
         engine: st.engine,
       },
-      { now: now(), webUrl: deps.webUrl?.() },
+      { now: now(), webUrl: deps.webUrl?.(), assistantName: deps.config().assistantName },
     );
   };
 
@@ -190,6 +193,19 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
     const tail = args.slice(sub.length).trim();
     const actor = { source: 'feishu' as const };
 
+    if (sub === 'dispatch') {
+      const [card, requestedKind, backend] = rest;
+      const kinds = registry.dispatchEntry(backend)?.dispatchKinds ?? [];
+      const kind = requestedKind || (kinds.includes('codex') ? 'codex' : kinds[0]);
+      const cardId = normalizeCardId(card ?? '');
+      if (!cardId || !kind || !registry.dispatchEntry(backend, kind)) return text('用法：/deck dispatch <卡片号> <Agent 类型>，可选 ' + kinds.join('、'));
+      if (!deps.dispatch) return text('派活入口不可用');
+      const result = await within(deps.dispatch(cardId, kind, backend).then(r => {
+        if (!r.ok) journal({ kind: 'dispatch', source: 'feishu', card: cardId, text: r.message, tags: ['error'] });
+        return r;
+      }), SCREEN_WAIT_MS);
+      return text(result === TIMEOUT ? '正在派活，请查看卡片流水确认结果' : result.message);
+    }
     if (sub === 'add') {
       const title = oneLine(tail);
       if (!title) return text('用法：/deck add <标题>');
@@ -239,12 +255,12 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
 
   // ─── card callbacks ───────────────────────────────────────────────────────
 
-  function botmuxRedirect(agent: AgentView): PluginCardActionResponse {
+  function topicRedirect(agent: AgentView): PluginCardActionResponse {
     if (!agent.feishuUrl) return toast('info', IN_TOPIC);
     const c = {
       schema: '2.0',
       config: { update_multi: true, width_mode: 'fill' },
-      header: { title: { tag: 'plain_text', content: '这是 botmux 话题会话' }, template: 'grey' },
+      header: { title: { tag: 'plain_text', content: '飞书话题会话' }, template: 'grey' },
       body: {
         elements: [
           { tag: 'markdown', content: IN_TOPIC },
@@ -276,88 +292,9 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
     const actor = { source: 'feishu' as const };
     if (!name.startsWith('deck.')) return toast('warning', '未知操作');
 
-    const snap0 = await snapshot();
-    if (!snap0) return toast('warning', STARTING);
-    const snap = fresh(snap0);
-    const agent = snap.agents.find(a => a.key === str(value.agent));
-
+    if (name === 'deck.view' && value.view === 'story') return cardReply(buildStoryCard());
+    if (name === 'deck.view' && value.view === 'memory') return cardReply(buildMemoryCard(deps.engine.current()));
     switch (name) {
-      case 'deck.view': {
-        const c = await view(snap, value);
-        return c ? cardReply(c) : toast('warning', '未知视图');
-      }
-      case 'deck.peek': {
-        if (!agent) return toast('warning', AGENT_GONE);
-        if (agent.source === 'botmux') return botmuxRedirect(agent);
-        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
-        const screen = await within(deps.herdr.readScreen(agent.paneId, 60).catch(() => undefined), SCREEN_WAIT_MS);
-        if (screen === TIMEOUT || screen === undefined) return toast('error', '读取屏幕超时，稍后再试');
-        return cardReply(agentScreenCard(agent, screen, now()));
-      }
-      case 'deck.prompt': {
-        if (!agent) return toast('warning', AGENT_GONE);
-        if (agent.source === 'botmux') return botmuxRedirect(agent);
-        const input = str(req.action.formValue?.text).trim();
-        if (!input) return toast('warning', '请先写点内容');
-        if (input.length > 2000) return toast('warning', '内容太长，最多 2000 字');
-        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
-        // Journal when herdr actually answers, even after the guard expired: a late ack is still a delivery.
-        const sent = await within(deps.herdr.prompt(agent.paneId, input).then(() => {
-          journal({
-            kind: 'remote.prompt', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
-            text: '飞书回复：' + truncate(oneLine(input), 400),
-          });
-          return true;
-        }, () => false), SCREEN_WAIT_MS);
-        if (sent === TIMEOUT) return toast('info', PENDING);
-        if (!sent) return toast('error', '发送失败，请看屏幕确认');
-        return toast('success', `已发给 ${label(agent)}`);
-      }
-      case 'deck.keys': {
-        if (!agent) return toast('warning', AGENT_GONE);
-        if (agent.source === 'botmux') return botmuxRedirect(agent);
-        const raw = value.keys;
-        const keys = Array.isArray(raw) ? raw.map(str) : [str(raw)];
-        if (!keys.length || !keys.every(k => KEY_ALLOWLIST.has(k))) return toast('error', '这个按键不在允许范围内');
-        // Buttons carry the status the card was drawn with; a changed status means the key may hit another prompt.
-        if (value.since !== undefined && String(value.since) !== String(agent.statusSince ?? 'unknown')) {
-          return toast('warning', STALE);
-        }
-        if (!deps.herdr || !agent.paneId) return toast('error', 'Herdr 不可用');
-        const sent = await within(deps.herdr.sendKeys(agent.paneId, keys).then(() => {
-          journal({
-            kind: 'remote.keys', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
-            text: `飞书按键：${keys.join(' ')}`,
-          });
-          return true;
-        }, () => false), SCREEN_WAIT_MS);
-        if (sent === TIMEOUT) return toast('info', PENDING);
-        if (!sent) return toast('error', '发送失败，请看屏幕确认');
-        return toast('success', `已发送 ${keys.join(' ')}`);
-      }
-      case 'deck.move': {
-        const id = normalizeCardId(str(value.card));
-        const status = str(value.status) as CardStatus;
-        if (!id || !CARD_STATUSES.includes(status)) return toast('warning', '参数不对');
-        try {
-          deps.store.updateCard(id, { status }, actor);
-        } catch {
-          return toast('warning', `找不到卡片 ${id}`);
-        }
-        return toast('success', `${id} 已移到${STATUS_LABEL[status]}`, board(fresh(snap0)));
-      }
-      case 'deck.mkcard': {
-        if (!agent) return toast('warning', AGENT_GONE);
-        if (agent.card) return toast('info', `已关联卡片 ${agent.card}`);
-        const c: Card = deps.store.createCard({
-          title: truncate(oneLine(agent.title) || `${label(agent)} 的任务`, 200),
-          repo: agent.repo, branch: agent.branch, agents: [agent.key],
-          status: agent.status === 'working' ? 'doing' : 'todo',
-        }, actor);
-        return toast('success', `已建卡 ${c.id}`, agentsCard(fresh(snap0), 0, now()));
-      }
-      case 'deck.adopt':
-        return agent ? cardReply(adoptCard(agent)) : toast('warning', AGENT_GONE);
       case 'deck.pa_dismiss': {
         const id = str(value.id).trim();
         if (!id) return toast('warning', '缺少待办标识');
@@ -418,21 +355,109 @@ export function createFeishuHandlers(deps: FeishuHandlerDeps): FeishuHandlers {
         } catch (err) {
           return toast('warning', err instanceof Error ? err.message : '写入记忆失败');
         }
-        return toast('success', '已存入长期热记忆', buildMemoryCard(snap));
+        return toast('success', '已存入长期热记忆', buildMemoryCard(deps.engine.current()));
       }
       case 'deck.mem_archive': {
         const idx = Number(value.i);
         try {
           const r = archiveHotMemory(deps.store.home, idx, now(), tz());
-          return toast('success', `已归档到 ${r.archivedWeek}，随时可跨周检索`, buildMemoryCard(snap));
+          return toast('success', `已归档到 ${r.archivedWeek}，随时可跨周检索`, buildMemoryCard(deps.engine.current()));
         } catch (err) {
           return toast('warning', err instanceof Error ? err.message : '归档失败');
         }
       }
       case 'deck.mem_search': {
         const query = str(req.action.formValue?.query).trim();
-        return cardReply(buildMemoryCard(snap, query || undefined));
+        return cardReply(buildMemoryCard(deps.engine.current(), query || undefined));
       }
+
+    }
+    const snap0 = await snapshot();
+    if (!snap0) return toast('warning', STARTING);
+    const snap = fresh(snap0);
+    const agent = snap.agents.find(a => a.key === str(value.agent));
+
+    switch (name) {
+      case 'deck.view': {
+        const c = await view(snap, value);
+        return c ? cardReply(c) : toast('warning', '未知视图');
+      }
+      case 'deck.peek': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.feishuUrl && !registry.get(agent.source)?.capabilities.readScreen) return topicRedirect(agent);
+        const { entry: client, address } = registry.route(agent);
+        if (!client?.capabilities.readScreen || !client.readScreen || !address) return toast('warning', agent.source + ' 暂无可操作的会话地址');
+        const screen = await within(client.readScreen(address, 60).catch(() => undefined), SCREEN_WAIT_MS);
+        if (screen === TIMEOUT || screen === undefined) return toast('error', '读取屏幕超时，稍后再试');
+        return cardReply(agentScreenCard({ ...agent, capabilities: client.capabilities }, screen, now()));
+      }
+      case 'deck.prompt': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.feishuUrl && !registry.get(agent.source)?.capabilities.sendReply) return topicRedirect(agent);
+        const input = str(req.action.formValue?.text).trim();
+        if (!input) return toast('warning', '请先写点内容');
+        if (input.length > 2000) return toast('warning', '内容太长，最多 2000 字');
+        const { entry: client, address } = registry.route(agent);
+        if (!client?.capabilities.sendReply || !client.sendReply || !address) return toast('warning', agent.source + ' 暂无可操作的会话地址');
+        // Journal when herdr actually answers, even after the guard expired: a late ack is still a delivery.
+        const sent = await within(client.sendReply(address, input).then(() => {
+          journal({
+            kind: 'remote.prompt', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
+            text: '飞书回复：' + truncate(oneLine(input), 400),
+          });
+          return true;
+        }, () => false), SCREEN_WAIT_MS);
+        if (sent === TIMEOUT) return toast('info', PENDING);
+        if (!sent) return toast('error', '发送失败，请看屏幕确认');
+        return toast('success', `已发给 ${label(agent)}`);
+      }
+      case 'deck.keys': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.feishuUrl && !registry.get(agent.source)?.capabilities.sendKeys) return topicRedirect(agent);
+        const raw = value.keys;
+        const keys = Array.isArray(raw) ? raw.map(str) : [str(raw)];
+        if (!keys.length || !keys.every(k => KEY_ALLOWLIST.has(k))) return toast('error', '这个按键不在允许范围内');
+        // Buttons carry the status the card was drawn with; a changed status means the key may hit another prompt.
+        if (value.since !== undefined && String(value.since) !== String(agent.statusSince ?? 'unknown')) {
+          return toast('warning', STALE);
+        }
+        const { entry, address } = registry.route(agent);
+        if (!entry?.capabilities.sendKeys || !entry.sendKeys || !address) return toast('info', '入口不支持快捷键');
+        const sent = await within(entry.sendKeys(address, keys).then(() => {
+          journal({
+            kind: 'remote.keys', source: 'feishu', agent: agent.key, agentLabel: label(agent), card: agent.card,
+            text: `飞书按键：${keys.join(' ')}`,
+          });
+          return true;
+        }, () => false), SCREEN_WAIT_MS);
+        if (sent === TIMEOUT) return toast('info', PENDING);
+        if (!sent) return toast('error', '发送失败，请看屏幕确认');
+        return toast('success', `已发送 ${keys.join(' ')}`);
+      }
+      case 'deck.move': {
+        const id = normalizeCardId(str(value.card));
+        const status = str(value.status) as CardStatus;
+        if (!id || !CARD_STATUSES.includes(status)) return toast('warning', '参数不对');
+        try {
+          deps.store.updateCard(id, { status }, actor);
+        } catch {
+          return toast('warning', `找不到卡片 ${id}`);
+        }
+        return toast('success', `${id} 已移到${STATUS_LABEL[status]}`, board(fresh(snap0)));
+      }
+      case 'deck.mkcard': {
+        if (!agent) return toast('warning', AGENT_GONE);
+        if (agent.card) return toast('info', `已关联卡片 ${agent.card}`);
+        const c: Card = deps.store.createCard({
+          title: truncate(oneLine(agent.title) || `${label(agent)} 的任务`, 200),
+          repo: agent.repo, branch: agent.branch, agents: [agent.key],
+          status: agent.status === 'working' ? 'doing' : 'todo',
+        }, actor);
+        return toast('success', `已建卡 ${c.id}`, agentsCard(fresh(snap0), 0, now()));
+      }
+      case 'deck.adopt':
+        if (agent && !agent.adoptHint) return toast('info', '暂无接管信息');
+        return agent ? cardReply(adoptCard(agent)) : toast('warning', AGENT_GONE);
       default:
         return toast('warning', '未知操作');
     }

@@ -1,11 +1,11 @@
 // Card files: cards/<id>.md. Pure file operations; events are the store's job.
-import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Card, CardKind, CardStatus } from '../types.js';
 import { BOARD_COLUMNS, CARD_KINDS, CARD_STATUSES } from '../types.js';
 import { cardNumber, normalizeCardId } from './ids.js';
 import { CARD_KEY_ORDER, parseFrontmatter, stringifyFrontmatter } from './frontmatter.js';
-import { writeFileAtomic } from './paths.js';
+import { canonicalPath, withFileLock, writeFileAtomic } from './paths.js';
 
 const cardsDir = (home: string) => join(home, 'cards');
 
@@ -27,9 +27,9 @@ export function parseCard(text: string): Card | undefined {
     title: str(data.title) ?? id,
     status,
     kind,
-    repo: str(data.repo),
+    repo: str(data.repo) && canonicalPath(str(data.repo)!),
     branch: str(data.branch),
-    worktree: str(data.worktree),
+    worktree: str(data.worktree) && canonicalPath(str(data.worktree)!),
     agents: strList(data.agents),
     links: strList(data.links),
     tags: strList(data.tags),
@@ -122,40 +122,11 @@ export function cardExists(home: string, id: string): boolean {
   return existsSync(cardPath(home, id));
 }
 
-const LOCK_WAIT_MS = 2_000;
-const LOCK_STALE_MS = 10_000;
-const LOCK_STEP_MS = 15;
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 /**
  * Cross-process mutex for one card's read-modify-write: `cards/.<id>.lock`, created with `wx`.
  * A lock older than 10 s belongs to a crashed holder and is removed. Gives up after 2 s.
  */
 export function withCardLock<T>(home: string, id: string, fn: () => T): T {
   const lock = join(cardsDir(home), `.${id}.lock`);
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      closeSync(openSync(lock, 'wx'));
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lock);
-          continue;
-        }
-      } catch { /* lock vanished: retry */ }
-      if (Date.now() >= deadline) throw new Error(`卡片 ${id} 正被另一个进程写入，请稍后重试。`);
-      sleepSync(LOCK_STEP_MS);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try { unlinkSync(lock); } catch { /* already gone */ }
-  }
+  return withFileLock(lock, fn);
 }

@@ -11,6 +11,7 @@ import { resolveDeckHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { inferTags } from '../core/text.js';
 import { shortStamp } from '../core/time.js';
+import { loadDocMemory, queryDocMemory } from '../core/doc-memory.js';
 
 export interface McpDeps {
   store: Store;
@@ -38,11 +39,11 @@ export function createMcpHandler(deps: McpDeps) {
   const { store, exec, env } = deps;
 
   const context = (args: Record<string, unknown>): Promise<AgentContext> =>
-    detectContext({ cwd: str(args.cwd) ?? deps.cwd, env, exec });
+    detectContext({ entries: loadConfig(store.home).entries, cwd: str(args.cwd) ?? deps.cwd, env, exec });
 
   const actor = (ctx: AgentContext): Actor => ({
     source: 'agent',
-    agent: env.BOTMUX_SESSION_ID ? `botmux:${env.BOTMUX_SESSION_ID}` : ctx.agent,
+    agent: ctx.agent,
     agentLabel: ctx.agentLabel,
   });
 
@@ -176,12 +177,39 @@ export function createMcpHandler(deps: McpDeps) {
           : `${updated.id} ${STATUS_LABEL[card.status]} → ${STATUS_LABEL[updated.status]}`;
       },
     },
+    {
+      name: 'deck_docs',
+      description: '检索用户文档记忆（按关键词、标签或来源快速找回最近看过/写过的文档链接，不含正文）。',
+      inputSchema: props({
+        q: { type: 'string', description: '关键词（匹配标题、标签、作者、备注或链接）' },
+        tag: { type: 'string', description: '按标签筛选，例如 AI工具与Agent、会议纪要、产品PRD、技术方案' },
+        scope: { type: 'string', enum: ['all', 'mine', 'external', 'pinned'], description: '范围筛选，默认 all' },
+        limit: { type: 'number', description: '最多返回条数，默认 20' },
+      }),
+      async run(args) {
+        const state = loadDocMemory(store.home);
+        const scopeRaw = str(args.scope);
+        const scope = (scopeRaw === 'mine' || scopeRaw === 'external' || scopeRaw === 'pinned') ? scopeRaw : 'all';
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
+        const res = queryDocMemory(state, { q: str(args.q), tag: str(args.tag), scope, limit });
+        if (!res.items.length) return `未匹配到文档记忆（当前共收录 ${state.items.length} 篇）。`;
+        const tz = loadConfig(store.home).timezone;
+        const lines = res.items.map(d => {
+          const who = d.source === 'external' ? '外链' : (d.isMine ? '我的' : `外部/${d.ownerName || '他人'}`);
+          const pin = d.pinned ? '★ ' : '';
+          const note = d.note ? ` · ${d.note}` : '';
+          return `- ${pin}[${d.tag}] ${d.title} (${d.docType}, ${who}, ${shortStamp(d.lastOpenedAt, tz)})${note}\n  ${d.url}`;
+        });
+        return `匹配 ${res.total} 篇（展示前 ${res.items.length} 篇）：\n${lines.join('\n')}`;
+      },
+    },
   ];
 
-  const byName = new Map(tools.map(t => [t.name, t]));
+  const availableTools = () => loadConfig(store.home).allowPersonalTools === true
+    ? tools : tools.filter(t => t.name !== 'deck_docs');
 
   async function call(params: Record<string, unknown>) {
-    const tool = byName.get(String(params.name));
+    const tool = availableTools().find(t => t.name === params.name);
     if (!tool) return { content: [{ type: 'text', text: `没有这个工具：${String(params.name)}` }], isError: true };
     try {
       const text = await tool.run((params.arguments as Record<string, unknown>) ?? {});
@@ -211,7 +239,7 @@ export function createMcpHandler(deps: McpDeps) {
           return reply({});
         case 'tools/list':
           return reply({
-            tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            tools: availableTools().map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
           });
         case 'tools/call':
           return reply(await call(msg.params ?? {}));

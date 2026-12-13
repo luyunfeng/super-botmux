@@ -1,5 +1,6 @@
 // Personal Feishu aggregator for deck: calendar, @me mentions, DMs, flags, tasks, approvals.
 // Runs locally via `lark-cli --as user` with bounded single-page queries and in-memory TTL caching.
+import { DEFAULT_CONFIG } from '../core/config.js';
 import type { Exec } from '../types.js';
 import { oneLine, truncate } from '../core/text.js';
 
@@ -26,6 +27,8 @@ export interface PersonalMessageItem {
   ts: number;
   deadlineAt?: number;
   needsReply?: boolean;
+  bot?: boolean;
+  mentioned?: boolean;
   url?: string;
 }
 
@@ -54,6 +57,7 @@ export interface PersonalFeishuSnapshot {
   ownerName?: string;
   watchTags?: string[];
   timeline: PersonalTimelineItem[];
+  sentByMe?: PersonalMessageItem[];
   atMe: PersonalMessageItem[];
   dms: PersonalMessageItem[];
   flags: PersonalMessageItem[];
@@ -171,7 +175,7 @@ export async function fetchPersonalFeishu(
   exec: Exec,
   profile: string,
   now = Date.now(),
-  watchTags: string[] = ['on track'],
+  watchTags: string[] = DEFAULT_CONFIG.feishuWatchTags ?? [],
 ): Promise<PersonalFeishuSnapshot> {
   const gaps: PersonalFeishuSnapshot['gaps'] = [];
   const timeline: PersonalTimelineItem[] = [];
@@ -217,6 +221,8 @@ export async function fetchPersonalFeishu(
   const dayStart = Date.parse(`${bjDate(now)}T00:00:00+08:00`);
   const calStart = bjIsoNoMs(dayStart);
   const calEnd = bjIsoNoMs(dayStart + 48 * HOUR);
+  const sentByMe: PersonalMessageItem[] = [];
+  const isBot = (r: Row) => r.is_bot === true || r.sender?.is_bot === true || /^(app|bot)$/i.test(r.sender?.sender_type ?? r.sender?.type ?? r.sender_type ?? '') || senderName(r) === '机器人';
   const msgSince = bjIsoNoMs(now - 48 * HOUR);
   const tagMsgSince = bjIsoNoMs(now - 72 * HOUR);
   const vcSince = bjIsoNoMs(now - 7 * 24 * HOUR);
@@ -224,6 +230,22 @@ export async function fetchPersonalFeishu(
   const normalizedTags = watchTags.map(t => t.trim()).filter(Boolean);
 
   await Promise.all([
+    // sent_by_me: this CLI exposes the authenticated user's open_id via --sender.
+    (async () => {
+      if (!ownerOpenId) return;
+      const reply = await callLark('本人已发', ['im', '+messages-search', '--sender', ownerOpenId,
+        '--start', bjIsoNoMs(now - 24 * HOUR), '--page-size', '50', '--page-all', '--page-limit', '10', '--no-reactions']);
+      if (!reply) return;
+      for (const r of rowsOf(reply, ['messages', 'items'])) {
+        const sid = r.sender?.id?.open_id ?? r.sender?.open_id ?? r.sender?.id;
+        const ts = parseTs(r.create_time);
+        const text = extractText(r.content ?? r.body?.content);
+        if (!text || !r.message_id || r.deleted || !ts || ts < now - 24 * HOUR || (sid && sid !== ownerOpenId) || isBot(r)) continue;
+        const url = messageUrl(r);
+        sentByMe.push({ id: String(r.message_id), bucket: r.chat_type === 'p2p' ? 'dm' : 'at',
+          chatId: r.chat_id, threadId: extractThreadId(r, url), chatName: extractChatName(r), text: truncate(text, 300), ts, url });
+      }
+    })(),
     // 1. Calendar (today + tomorrow)
     (async () => {
       const reply = await callLark('个人日历', ['calendar', '+agenda', '--start', calStart, '--end', calEnd]);
@@ -263,7 +285,7 @@ export async function fetchPersonalFeishu(
         const threadId = extractThreadId(r, url);
         const item: PersonalMessageItem = {
           id: String(r.message_id),
-          bucket: 'at',
+          bucket: 'at', bot: isBot(r), mentioned: true,
           chatId: typeof r.chat_id === 'string' ? r.chat_id : undefined,
           ...(chatName ? { chatName } : {}),
           ...(threadId ? { threadId } : {}),
@@ -303,7 +325,7 @@ export async function fetchPersonalFeishu(
         const threadId = extractThreadId(r, url);
         dms.push({
           id: String(r.message_id),
-          bucket: 'dm',
+          bucket: 'dm', bot: isBot(r),
           chatId: typeof r.chat_id === 'string' ? r.chat_id : undefined,
           ...(threadId ? { threadId } : {}),
           sender: senderName(r),
@@ -479,7 +501,7 @@ export async function fetchPersonalFeishu(
       for (const m of byId.values()) meetings.push(m);
     })(),
 
-    // 8. Tagged high-signal groups (e.g. Feishu sidebar tag "on track") — captures full context even without @me
+    // 8. Tagged high-signal groups — captures full context even without @me
     (async () => {
       if (!normalizedTags.length) return;
       const listReply = await callLark('飞书标签群', ['im', '+feed-group-list']);
@@ -518,7 +540,7 @@ export async function fetchPersonalFeishu(
               const threadId = extractThreadId(r, url);
               msgs.push({
                 id: String(r.message_id),
-                bucket: 'at',
+                bucket: 'at', bot: isBot(r), mentioned: false,
                 chatId,
                 chatName,
                 ...(threadId ? { threadId } : {}),
@@ -561,6 +583,7 @@ export async function fetchPersonalFeishu(
     ...(ownerName ? { ownerName } : {}),
     watchTags: normalizedTags,
     timeline,
+    sentByMe,
     atMe,
     dms,
     flags,

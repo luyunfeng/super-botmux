@@ -88,7 +88,7 @@ export interface CardPatch {
 
 // ─── Journal ────────────────────────────────────────────────────────────────
 
-export type EventSource = 'user' | 'agent' | 'herdr' | 'git' | 'botmux' | 'feishu' | 'deck';
+export type EventSource = string;
 
 export type EventKind =
   | 'card.created'
@@ -98,6 +98,7 @@ export type EventKind =
   | 'note'
   | 'report'
   | 'question'
+  | `${string}.item`
   | 'agent.turn'
   | 'agent.blocked'
   | 'agent.started'
@@ -139,6 +140,7 @@ export interface DeckEvent {
 export type NewDeckEvent = Omit<DeckEvent, 'id' | 'ts'> & { ts?: number };
 
 export interface EventQuery {
+  source?: string;
   since?: number;
   until?: number;
   card?: string;
@@ -181,10 +183,17 @@ export interface Store {
 
 export type Tone = 'snark' | 'plain';
 
-export type AssistantCli = 'agy' | 'doubao' | 'claude' | 'codex' | 'off';
-export const ASSISTANT_CLIS: readonly AssistantCli[] = ['agy', 'doubao', 'claude', 'codex', 'off'];
-export type AssistantEffort = 'low' | 'medium' | 'high';
-export const ASSISTANT_EFFORTS: readonly AssistantEffort[] = ['low', 'medium', 'high'];
+export type AssistantCli = string;
+export const ASSISTANT_CLIS = ['agy', 'doubao', 'claude', 'codex', 'off'] as const;
+export type AssistantEffort = string;
+export const ASSISTANT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+export interface EngineConfig {
+  enabled?: boolean;
+  cli: AssistantCli;
+  model?: string;
+  effort?: AssistantEffort;
+}
 
 export type BotRoleTier = 'hub' | 'project' | 'free' | 'ops' | 'legacy';
 
@@ -198,6 +207,11 @@ export interface BotRoleNote {
 
 /** `~/deck/config.json`. Every field has a default; see core/config.ts. */
 export interface DeckConfig {
+  entries?: string[];
+  allowPersonalTools?: boolean;
+  assistantName?: string;
+  projectRoutes?: Array<{ match: string; repo: string; branch?: string; test?: string[] }>;
+  docRules?: Array<{ tag: string; keywords: string[] }>;
   /** Explicitly tracked repo roots or parent watch directories (absolute). */
   repos: string[];
   ignoreRepos: string[];
@@ -209,20 +223,11 @@ export interface DeckConfig {
   timezone: string;
   /** Default `snark`. */
   tone: Tone;
-  /** Default assistant used for one-click context summary, alert digests, and card dispatch default. */
-  assistant?: {
-    cli: AssistantCli;
-    /** Optional model override (e.g. `5` for Doubao 2.1 Pro). Empty/absent uses CLI default. */
-    model?: string;
-    /** Reasoning effort for CLI engines that support it (e.g. doubao: low | medium | high). */
-    effort?: AssistantEffort;
-  };
-  /** Dedicated assistant for Feishu personal message AI digest & work storyline (defaults to doubao / model 5 / high). */
-  feishuDigest?: {
-    cli: AssistantCli;
-    model?: string;
-    effort?: AssistantEffort;
-  };
+  assistant?: EngineConfig;
+  /** The Doubao route delegates to doujie on its cloud VM. */
+  feishuDigest?: EngineConfig & { bot?: 'doujie'; env_id?: 'vm' };
+  /** rg alone by default. An optional CLI drafts from read-only search results. */
+  preRunner?: EngineConfig;
   /** Feishu sidebar feed-group tag names watched proactively by the personal triage engine (e.g. `['on track']`). */
   feishuWatchTags?: string[];
   /** Division-of-labor metadata keyed by bot larkAppId (single source of truth in ~/deck/config.json). */
@@ -298,7 +303,11 @@ export interface AgentContext {
 
 // ─── Herdr ──────────────────────────────────────────────────────────────────
 
-export type AgentStatus = 'working' | 'blocked' | 'idle' | 'done' | 'unknown' | 'exited';
+export type AgentStatus = 'working' | 'needs_you' | 'blocked' | 'idle' | 'done' | 'unknown' | 'exited';
+
+export function needsUser(status: string): boolean {
+  return status === 'blocked' || status === 'needs_you';
+}
 
 export interface HerdrAgentRaw {
   paneId: string;
@@ -378,6 +387,8 @@ export interface BotmuxSessionRaw {
   cli?: string;
   backendType?: string;
   adopted?: boolean;
+  adoptedPane?: string;
+  threadId?: string;
   liveness?: string;
   /** `working` | `idle` | ... as reported. */
   turn?: string;
@@ -418,6 +429,8 @@ export interface WorktreeRaw {
   prunable: boolean;
   /** Count of changed tracked + untracked files; undefined when not checked. */
   dirty?: number;
+  dirtyAt?: number;
+  cleanup?: 'A' | 'B' | 'C';
   isMain: boolean;
 }
 
@@ -458,7 +471,24 @@ export interface AgentSummary {
 export interface AgentView {
   /** `herdr:<paneId>` or `botmux:<sessionId>`. */
   key: string;
-  source: 'herdr' | 'botmux';
+  source: string;
+  seq?: number;
+  responseHash?: string;
+  updatedAt?: number;
+  parentKey?: string;
+  workerCount?: number;
+  decision?: boolean;
+  adopted?: boolean;
+  adoptedPane?: string;
+  chatId?: string;
+  threadId?: string;
+  itemId?: string;
+  sourceLabel?: string;
+  capabilities?: import('./adapters/types.js').EntryAdapter['capabilities'];
+  /** Execution host reported by Orca. */
+  hostId?: string;
+  lastAsked?: string;
+  lastSaid?: string;
   /** claude | codex | agy | doubao | ... */
   cli: string;
   name?: string;
@@ -479,7 +509,7 @@ export interface AgentView {
   feishuUrl?: string;
   botName?: string;
   /** Present when some configured botmux bot can `/adopt` this pane. */
-  adoptHint?: { bots: string[]; command: string };
+  adoptHint?: { bots: string[]; command: string; cli?: string };
   lastTurnAt?: number;
   /** Agent turns recorded today. */
   turnsToday?: number;
@@ -512,6 +542,8 @@ export interface BranchView {
   upstream?: string;
   worktree?: string;
   dirty?: number;
+  dirtyAt?: number;
+  cleanup?: 'A' | 'B' | 'C';
   card?: string;
   agents: string[];
   flags: BranchFlag[];
@@ -520,6 +552,8 @@ export interface BranchView {
 }
 
 export type AttentionKind =
+  | `${string}-item`
+  | 'office' | 'dirty'
   | 'agent-blocked'
   | 'agent-done'
   | 'question'
@@ -549,7 +583,16 @@ export interface RepoView {
   error?: string;
 }
 
+export type HealthState = 'ok' | 'error' | 'absent' | 'partial' | 'pending';
 export interface DeckSnapshot {
+  attentionInbox?: import('./core/attention-inbox.js').InboxItem[];
+  errors?: string[];
+  entryLabels?: Record<string, string>;
+  dispatchKinds?: Record<string, readonly string[]>;
+  dispatchEntries?: string[];
+  items?: EntryItem[];
+  /** Compatibility with Deck's original Orca-only snapshot. */
+  orcaItems?: OrcaItem[];
   at: number;
   cards: Card[];
   agents: AgentView[];
@@ -558,25 +601,33 @@ export interface DeckSnapshot {
   attention: Attention[];
   counts: Record<CardStatus, number>;
   quip: string;
-  health: {
-    herdr: 'ok' | 'error' | 'absent';
-    botmux: 'ok' | 'error' | 'absent';
-    git: 'ok' | 'partial' | 'absent';
-    errors: string[];
-  };
+  health: Record<string, HealthState>;
 }
 
 // ─── Engine ─────────────────────────────────────────────────────────────────
 
+export interface EntryItem {
+  source?: string;
+  id: string;
+  bot: string;
+  title: string;
+  status: string;
+}
+
+export type OrcaItem = EntryItem;
+
+export interface OrcaClient extends Pick<HerdrClient, 'readScreen' | 'prompt'> {
+  scanWorkspaces(): Promise<{ agents: AgentView[]; localDirs: string[] }>;
+  listItems(): Promise<OrcaItem[]>;
+  createWorktree(repo: string, name: string, branch: string): Promise<{ path: string; branch: string }>;
+  launch(cwd: string, kind: string, prompt: string): Promise<string | undefined>;
+}
+
 export interface EngineDeps {
+  registry?: import('./adapters/registry.js').EntryRegistry;
   store: Store;
   config: () => DeckConfig;
   exec: Exec;
-  herdr?: HerdrClient;
-  /** Absolute path of the botmux CLI (BOTMUX_BIN); absent = skip botmux sessions. */
-  botmuxBin?: string;
-  /** Path of bots.json for adopt hints and repo discovery; absent = skip. */
-  botsJsonPath?: string;
   /** Persisted scan state (JSON). */
   statePath: string;
   now?: () => number;
@@ -684,9 +735,10 @@ export interface FeishuHandlers {
 }
 
 export interface FeishuDeps {
+  registry?: import('./adapters/registry.js').EntryRegistry;
+  dispatch?: (card: string, kind: string, backend?: string) => Promise<{ok: boolean; message: string}>;
   store: Store;
   engine: Engine;
-  herdr?: HerdrClient;
   config: () => DeckConfig;
   /** Web page URL with token for "open web" buttons; undefined when not reachable. */
   webUrl?: () => string | undefined;
@@ -700,11 +752,13 @@ export interface FeishuDeps {
 export interface Notifier {
   /** Called after every engine tick. Never throws. */
   onTick(result: TickResult): Promise<void>;
+  onOfficeTick?(result: TickResult): Promise<void>;
   /** Push an interactive storyline & personal-action card after triage (deduped unless force=true). Never throws. */
   notifyPersonalTriage?(opts?: { force?: boolean }): Promise<boolean>;
 }
 
 export interface NotifierDeps {
+  registry?: import('./adapters/registry.js').EntryRegistry;
   exec: Exec;
   config: () => DeckConfig;
   store: Store;
@@ -712,13 +766,15 @@ export interface NotifierDeps {
   statePath: string;
   now?: () => number;
   webUrl?: () => string | undefined;
-  /** Optional plain-language summary generator for turn/blocked alert cards. */
-  summarize?: (input: { agent: AgentView; status: 'done' | 'blocked'; excerpt: string }) => Promise<string | undefined>;
+
 }
 
 // ─── Board Markdown (AI-readable snapshot) ──────────────────────────────────
 
 export interface BoardInput {
+  items?: EntryItem[];
+  /** Compatibility with Deck's original Orca-only snapshot. */
+  orcaItems?: OrcaItem[];
   at: number;
   cards: Card[];
   attention?: Attention[];

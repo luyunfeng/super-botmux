@@ -63,7 +63,7 @@ describe('mcp handshake', () => {
     expect((await rpc('nope')).error.code).toBe(-32601);
   });
 
-  it('lists the five deck tools with JSON schemas', async () => {
+  it('lists the deck tools with JSON schemas', async () => {
     const { rpc } = setup();
     const tools = (await rpc('tools/list')).result.tools as { name: string; inputSchema: { type: string; required: string[] } }[];
     expect(tools.map(t => t.name).sort()).toEqual(['deck_add', 'deck_ask', 'deck_context', 'deck_log', 'deck_move']);

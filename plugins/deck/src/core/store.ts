@@ -5,7 +5,7 @@ import { cardsMtime, createCardFile, readAllCards, readCard, withCardLock, write
 import { loadConfig } from './config.js';
 import { normalizeCardId } from './ids.js';
 import { appendJournalEvent, queryJournal } from './journal.js';
-import { ensureDeckDirs } from './paths.js';
+import { canonicalPath, ensureDeckDirs } from './paths.js';
 
 export interface StoreOptions {
   home: string;
@@ -68,9 +68,9 @@ export function createStore(opts: StoreOptions): Store {
         title,
         status,
         kind,
-        repo: input.repo,
+        repo: input.repo && canonicalPath(input.repo),
         branch: input.branch,
-        worktree: input.worktree,
+        worktree: input.worktree && canonicalPath(input.worktree),
         agents: input.agents ?? [],
         links: input.links ?? [],
         tags: input.tags ?? [],
@@ -113,6 +113,8 @@ export function createStore(opts: StoreOptions): Store {
         if (value === undefined) continue;
         target[key] = value === null ? undefined : value;
       }
+      if (next.repo) next.repo = canonicalPath(next.repo);
+      if (next.worktree) next.worktree = canonicalPath(next.worktree);
       if (patch.title !== undefined && !patch.title.trim()) throw new Error('卡片标题不能为空。');
       const stamp = new Date(now()).toISOString();
       if (next.status === 'done' && old.status !== 'done') next.doneAt = stamp;

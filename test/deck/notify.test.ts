@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRegistry } from '../../plugins/deck/src/adapters/registry.js';
 import { createNotifier } from '../../plugins/deck/src/feishu/index.js';
 import { saveTriagedPersonalActions } from '../../plugins/deck/src/core/personal-actions.js';
 import type {
@@ -30,8 +31,10 @@ function tick(agents: AgentView[], newEvents: DeckEvent[] = []): TickResult {
 function setup(over: Partial<DeckConfig['notify']> = {}, exec?: (c: string, a: string[]) => Promise<ExecResult>) {
   let now = T0;
   const notify = { enabled: true, larkProfile: 'p1', ownerOpenId: 'ou_me', onBlocked: true, blockedAfterSec: 90, onTurnDone: false, quietHours: [], ...over };
+  const bodies: any[] = [];
   const calls: string[][] = [];
-  const run = vi.fn(async (cmd: string, args: string[]) => {
+  const run = vi.fn(async (cmd: string, args: string[], opts?: { input?: string }) => {
+    bodies.push(opts?.input ? JSON.parse(opts.input) : undefined);
     calls.push([cmd, ...args]);
     return exec ? exec(cmd, args) : ok;
   });
@@ -42,7 +45,8 @@ function setup(over: Partial<DeckConfig['notify']> = {}, exec?: (c: string, a: s
       agentTurns: [], unfiled: [], branchIssues: [], quip: '', markdown: '',
     }) as Recap,
   };
-  const make = () => createNotifier({
+  const make = (registry?: import('../../plugins/deck/src/adapters/registry.js').EntryRegistry) => createNotifier({
+    registry,
     exec: run,
     config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
     store: {
@@ -55,7 +59,7 @@ function setup(over: Partial<DeckConfig['notify']> = {}, exec?: (c: string, a: s
     webUrl: () => 'http://x/?t=1',
     recap,
   });
-  return { make, run, calls, setNow: (n: number) => { now = n; } };
+  return { make, run, calls, bodies, setNow: (n: number) => { now = n; } };
 }
 
 describe('notifier', () => {
@@ -77,12 +81,14 @@ describe('notifier', () => {
     expect(s.calls).toHaveLength(1);
     const [cmd, ...args] = s.calls[0];
     expect(cmd).toBe('lark-cli');
-    expect(args.slice(0, 9)).toEqual(['--profile', 'p1', 'im', '+messages-send', '--as', 'bot', '--user-id', 'ou_me', '--msg-type']);
-    expect(args[9]).toBe('interactive');
-    const card = JSON.parse(args[args.indexOf('--content') + 1]);
+    expect(args).toContain('/open-apis/im/v1/messages');
+    expect(args).not.toContainEqual(expect.stringContaining('?t=1'));
+    expect(s.bodies[0]).toMatchObject({ receive_id: 'ou_me', msg_type: 'interactive' });
+    const card = JSON.parse(s.bodies[0].content);
     expect(card.schema).toBe('2.0');
+    expect(s.bodies[0].content).toContain('http://x/?t=1');
     expect(JSON.stringify(card)).toContain('继续吗? (y/n)');
-    expect(args[args.indexOf('--idempotency-key') + 1]).toMatch(/^[0-9a-f]{1,50}$/);
+    expect(s.bodies[0].uuid).toMatch(/^[0-9a-f]{1,50}$/);
     await n.onTick(tick([blockedAgent(T0 - 120_000)]));
     expect(s.calls).toHaveLength(1);
   });
@@ -179,6 +185,8 @@ describe('notifier', () => {
     }));
     const s = setup({ onTurnDone: true });
     await s.make().onTick(tick([], turns));
+    expect(s.calls).toHaveLength(0);
+    await s.make(createRegistry({ herdr: {} as any })).onTick(tick([], turns));
     expect(s.calls).toHaveLength(5);
     const q = setup({ onTurnDone: true, quietHours: ['09:00-11:00'] });
     await q.make().onTick(tick([], turns));
@@ -194,7 +202,7 @@ describe('notifier', () => {
     await n.onTick(tick([]));
     await n.onTick(tick([]));
     expect(s.calls).toHaveLength(1);
-    expect(JSON.stringify(s.calls[0])).toContain('战报');
+    expect(JSON.stringify(s.bodies[0])).toContain('战报');
     s.setNow(Date.parse('2026-12-04T18:05:00+08:00'));
     await s.make().onTick(tick([]));
     expect(s.calls).toHaveLength(2);
@@ -228,51 +236,22 @@ describe('notifier', () => {
     await n.onTick(tick([blockedAgent(T0 - 120_000)]));
     await n.onTick(tick([blockedAgent(T0 - 100_000)]));
     expect(s.calls.filter(c => c.includes('auth'))).toHaveLength(1);
-    expect(s.calls.find(c => c.includes('+messages-send'))).toContain('ou_auto');
+    expect(s.bodies.filter(Boolean)[0].receive_id).toBe('ou_auto');
     const bad = setup({ ownerOpenId: undefined }, async () => ({ code: 1, stdout: '', stderr: 'no' }));
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await bad.make().onTick(tick([blockedAgent(T0 - 120_000)]));
-    expect(bad.calls.some(c => c.includes('+messages-send'))).toBe(false);
+    expect(bad.calls.some(c => c.includes('/open-apis/im/v1/messages'))).toBe(false);
     spy.mockRestore();
   });
 
-  it('uses plain-language summary on turn done, hides raw snippet, and falls back when summarize fails', async () => {
-    const calls: string[][] = [];
-    const run = vi.fn(async (cmd: string, args: string[]) => {
-      calls.push([cmd, ...args]);
-      return ok;
-    });
-    const notify = { enabled: true, larkProfile: 'p1', ownerOpenId: 'ou_me', onBlocked: true, blockedAfterSec: 90, onTurnDone: true, quietHours: [] };
+  it('sends the original excerpt for a finished turn', async () => {
+    const s = setup({ onTurnDone: true });
     const turn: DeckEvent = {
-      id: 't-sum-1', ts: T0, kind: 'agent.turn', source: 'herdr', agent: 'herdr:w1:p1', agentLabel: 'claude', text: '完成', detail: 'RAW_TERMINAL_LINE',
+      id: 'turn', ts: T0, kind: 'agent.turn', source: 'herdr', agent: 'herdr:w1:p1',
+      text: '完成一轮', detail: 'RAW_TERMINAL_LINE',
     };
-    const withSummary = createNotifier({
-      exec: run,
-      config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
-      store: { queryEvents: () => [], listCards: () => [] } as any,
-      statePath: join(dir, 'state', 'notify-sum.json'),
-      now: () => T0,
-      summarize: async () => '- **干了什么**：完成了接口校验\n- **现在怎样**：已自测通过\n- **要不要你管**：不用管',
-    });
-    await withSummary.onTick(tick([], [turn]));
-    expect(calls).toHaveLength(1);
-    const card1 = JSON.parse(calls[0][calls[0].indexOf('--content') + 1]);
-    expect(card1.header.template).toBe('green');
-    expect(JSON.stringify(card1)).toContain('完成了接口校验');
-    expect(JSON.stringify(card1)).not.toContain('RAW_TERMINAL_LINE');
-
-    const withFailure = createNotifier({
-      exec: run,
-      config: () => ({ timezone: 'Asia/Shanghai', tone: 'plain', notify }) as unknown as DeckConfig,
-      store: { queryEvents: () => [], listCards: () => [] } as any,
-      statePath: join(dir, 'state', 'notify-fail.json'),
-      now: () => T0,
-      summarize: async () => { throw new Error('summary boom'); },
-    });
-    await withFailure.onTick(tick([], [{ ...turn, id: 't-sum-2' }]));
-    expect(calls).toHaveLength(2);
-    const card2 = JSON.parse(calls[1][calls[1].indexOf('--content') + 1]);
-    expect(JSON.stringify(card2)).toContain('RAW_TERMINAL_LINE');
+    await s.make(createRegistry({ herdr: {} as any })).onTick(tick([], [turn]));
+    expect(s.bodies[0].content).toContain('RAW_TERMINAL_LINE');
   });
 
   it('skips fake-done turn notifications while background shell tasks are still running', async () => {
@@ -281,7 +260,7 @@ describe('notifier', () => {
       id: 't-bg', ts: T0, kind: 'agent.turn', source: 'herdr', agent: 'herdr:w1:p1', agentLabel: 'claude', text: '完成',
       detail: 'Running tests...\n2 task(s) running in background',
     };
-    await s.make().onTick(tick([], [fakeDone]));
+    await s.make(createRegistry({ herdr: {} as any })).onTick(tick([], [fakeDone]));
     expect(s.calls).toHaveLength(0);
   });
 
@@ -298,7 +277,7 @@ describe('notifier', () => {
     const n = s.make();
     expect(await n.notifyPersonalTriage?.()).toBe(true);
     expect(s.calls).toHaveLength(1);
-    const card = JSON.parse(s.calls[0][s.calls[0].indexOf('--content') + 1]);
+    const card = JSON.parse(s.bodies[0].content);
     expect(card.schema).toBe('2.0');
     expect(JSON.stringify(card)).toContain('确认方案上线窗口');
     expect(JSON.stringify(card)).toContain('deck.pa_dismiss');
@@ -316,4 +295,45 @@ describe('notifier', () => {
     expect(await off.make().notifyPersonalTriage?.()).toBe(false);
     expect(off.calls).toHaveLength(0);
   });
+});
+
+it('suppresses Orca turn alerts and deduplicates alerts for a continuing wait', async () => {
+  const { createRegistry } = await import('../../plugins/deck/src/adapters/registry.js');
+  const s = setup({ onTurnDone: true });
+  const n = s.make(createRegistry({ orca: {} as import('../../plugins/deck/src/types.js').OrcaClient }));
+  const a = { ...blockedAgent(T0 - 120_000), key: 'orca:1', source: 'orca' };
+  await n.onTick(tick([], [{ id: '1', ts: T0, kind: 'agent.turn', source: 'orca', agent: a.key, text: 'done' }]));
+  expect(s.calls).toHaveLength(0);
+  await n.onTick(tick([a]));
+  await n.onTick(tick([{ ...a, status: 'needs_you' }]));
+  expect(s.calls).toHaveLength(1);
+});
+
+it('hard quiet hours also block force pushes and recaps even when configured ranges are empty', async () => {
+  const s = setup({ dailyRecapAt:'09:00' });
+  for (const hours of [2,13]) {
+    s.setNow(T0 + hours * 3600000);
+    const n = s.make();
+    await n.onTick(tick([blockedAgent(T0)]));
+    expect(await n.notifyPersonalTriage?.({force:true})).toBe(false);
+  }
+  expect(s.run).not.toHaveBeenCalled();
+});
+
+it('batches P1 at two slots, sends urgent requests once and never pushes P2', async () => {
+  const s = setup();
+  const n = s.make();
+  const r = tick([]);
+  r.snapshot.attentionInbox = (['P0','P1','P2'] as const).map(priority => ({
+    id:priority, officeId:priority, correlationKey:priority, priority, firstSeen:T0, members:[priority],
+    severity:'medium', title:'item-' + priority, kind:'office',
+  }));
+  for (const hours of [-1,0,0,1,6,6]) {
+    s.setNow(T0 + hours * 3600000);
+    await n.onOfficeTick!(r);
+  }
+  expect(s.calls).toHaveLength(3);
+  expect(JSON.stringify(s.bodies[0])).toContain('item-P0');
+  expect(JSON.stringify(s.bodies[1])).toContain('item-P1');
+  expect(JSON.stringify(s.bodies)).not.toContain('item-P2');
 });

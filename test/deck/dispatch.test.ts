@@ -2,8 +2,9 @@ import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRegistry } from '../../plugins/deck/src/adapters/registry.js';
 import { buildDispatchPrompt, dispatchCard } from '../../plugins/deck/src/service/dispatch.js';
-import type { Card, DeckEvent, Exec, HerdrClient, NewDeckEvent } from '../../plugins/deck/src/types.js';
+import type { Card, DeckEvent, Exec, HerdrClient, OrcaClient, NewDeckEvent } from '../../plugins/deck/src/types.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'deck-dispatch-')); });
@@ -43,7 +44,7 @@ function setup(card: Card, opts: { branchExists?: boolean; liveNames?: string[] 
     },
     appendEvent: (e: NewDeckEvent) => { events.push(e); return e as DeckEvent; },
   } as any;
-  return { calls, rec, herdr, store, updates, events, exec };
+  return { calls, rec, herdr, registry: createRegistry({ herdr }), store, updates, events, exec };
 }
 
 describe('dispatchCard', () => {
@@ -223,4 +224,73 @@ describe('buildDispatchPrompt', () => {
       expect(p).toContain(part);
     }
   });
+});
+
+it('links an Orca dispatch to the card and skips Herdr tab creation', async () => {
+  const card = makeCard();
+  const s = setup(card);
+  const orca = {
+    async createWorktree() { throw new Error('unexpected worktree'); },
+      async scanWorkspaces() { return {agents: [], localDirs: []}; }, async listItems() { return []; },
+    async prompt() {}, async readScreen() { return ''; },
+    async launch(cwd: string, kind: string, prompt: string) {
+      expect(cwd).toBe(card.repo);
+      expect(kind).toBe('codex');
+      expect(prompt).toContain(card.id);
+      return 'session';
+    },
+  };
+  const result = await dispatchCard({ ...s, registry: createRegistry({ orca, herdr: s.herdr }), backend: 'orca', cardId: card.id, kind: 'codex' });
+  expect(result.ok).toBe(true);
+  expect(card).toMatchObject({ status: 'doing', agents: ['orca:session'] });
+  expect(s.events).toMatchObject([{ kind: 'dispatch', agent: 'orca:session' }]);
+  expect(s.rec.tabs).toEqual([]);
+});
+
+it('records the Orca-created checkout before launch so a retry reuses it', async () => {
+  const card = makeCard();
+  const s = setup(card);
+  const path = join(dir, 'orca-managed');
+  let creates = 0;
+  let launches = 0;
+  const orca = {
+    async createWorktree() {
+      creates++;
+      mkdirSync(path);
+      return {path, branch: 'fix/T42-2'};
+    },
+    async scanWorkspaces() { return {agents: [], localDirs: []}; },
+    async listItems() { return []; }, async prompt() {}, async readScreen() { return ''; },
+    async launch(cwd: string, _kind: string, prompt: string) {
+      expect(cwd).toBe(path);
+      expect(prompt).toContain('fix/T42-2');
+      if (++launches === 1) throw new Error('disconnected');
+      return 'new-agent';
+    },
+  };
+  const input = { ...s, registry: createRegistry({ orca, herdr: s.herdr }), backend: 'orca' as const, cardId: card.id, kind: 'codex', worktree: true };
+  expect((await dispatchCard(input)).ok).toBe(false);
+  expect(card).toMatchObject({worktree: path, branch: 'fix/T42-2', status: 'todo'});
+  expect((await dispatchCard(input)).ok).toBe(true);
+  expect(creates).toBe(1);
+  expect(card.agents).toEqual(['orca:new-agent']);
+});
+
+it('prefers Orca and releases the shared per-card dispatch lock after failure', async () => {
+  const card = makeCard();
+  const s = setup(card);
+  let launches = 0;
+  let fail!: () => void;
+  const orca = { async launch() {
+    if (++launches === 1) await new Promise<void>((_, reject) => { fail = () => reject(new Error('launch failed')); });
+    return 'session';
+  } } as OrcaClient;
+  const input = { ...s, cardId: card.id, kind: 'codex', registry: createRegistry({ orca, herdr: s.herdr }) };
+  const first = dispatchCard(input);
+  expect(await dispatchCard({ ...input, backend: 'herdr' })).toMatchObject({ ok: false, message: expect.stringContaining('正在派活') });
+  fail();
+  expect(await first).toMatchObject({ ok: false, message: expect.stringContaining('launch failed') });
+  expect(await dispatchCard(input)).toMatchObject({ ok: true, paneId: 'session' });
+  expect(card.agents).toEqual(['orca:session']);
+  expect(s.rec.tabs).toHaveLength(0);
 });

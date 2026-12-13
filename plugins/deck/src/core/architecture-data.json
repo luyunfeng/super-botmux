@@ -1,0 +1,348 @@
+{
+  "current": "P4",
+  "stages": [
+    {
+      "id": "P1",
+      "date": "2026.10 — 11 中旬",
+      "title": "早期试水与理性止损",
+      "story": "knowledge-base 积累通用知识。super-mario 的探索暴露出独立运维成本，随后转向 Botmux 插件。",
+      "metric": "1,027",
+      "unit": "次探索提交",
+      "active": [
+        "kb"
+      ],
+      "reduced": [],
+      "retired": [
+        "mario"
+      ],
+      "planned": [],
+      "edges": []
+    },
+    {
+      "id": "P2",
+      "date": "2026.11 底 — 12 初",
+      "title": "Herdr + Botmux + Deck 指挥台成型",
+      "story": "Herdr 观察终端，飞书 /deck 接入看板。豆姐每天 04:30 汇总进展，工作流水落到 ~/deck。",
+      "metric": "04:30",
+      "unit": "日报出刊",
+      "active": [
+        "herdr",
+        "botmux",
+        "bridge",
+        "workspace",
+        "tool",
+        "kb"
+      ],
+      "reduced": [],
+      "retired": [],
+      "planned": [],
+      "edges": [
+        [
+          "herdr",
+          "bridge"
+        ],
+        [
+          "botmux",
+          "bridge"
+        ],
+        [
+          "bridge",
+          "tool"
+        ]
+      ]
+    },
+    {
+      "id": "P3",
+      "date": "2026.12.10 — 12.12",
+      "title": "切入 Orca 与双控制面碰撞",
+      "story": "主力研发迁至 Orca，两个控制面各记一份账。假完成通知刷屏、Token 暴露，日报还漏掉当天完工的任务。",
+      "metric": "15.6k",
+      "unit": "行耦合代码",
+      "active": [
+        "orca",
+        "botmux",
+        "herdr",
+        "bridge",
+        "workspace",
+        "tool",
+        "kb"
+      ],
+      "reduced": [],
+      "retired": [],
+      "planned": [],
+      "edges": [
+        [
+          "herdr",
+          "bridge"
+        ],
+        [
+          "botmux",
+          "bridge"
+        ],
+        [
+          "bridge",
+          "tool"
+        ]
+      ]
+    },
+    {
+      "id": "P4",
+      "date": "2026.12.13 · 当前",
+      "title": "双入口零耦合插件化 + 三工作区清晰隔离",
+      "story": "桌面研发和飞书拍板独立接入。注册表与日报采集器各归其仓，解决 P1 级令牌暴露与假完成噪音。",
+      "metric": "90 s",
+      "unit": "Herdr 轮询间隔",
+      "active": [
+        "orca",
+        "botmux",
+        "registry",
+        "bridge",
+        "personal",
+        "collector",
+        "tool",
+        "workspace",
+        "kb",
+        "memory"
+      ],
+      "reduced": [
+        "herdr"
+      ],
+      "retired": [],
+      "planned": [
+        "new"
+      ]
+    },
+    {
+      "id": "P5",
+      "date": "Next · 路线",
+      "title": "多入口零侵入扩展",
+      "story": "为新入口各注册一个 Adapter 和一个 Collector。旧进程按需收敛，独立服务化留待实际负载决定。",
+      "metric": "1 + 1",
+      "unit": "适配器与采集器",
+      "active": [
+        "orca",
+        "botmux",
+        "registry",
+        "bridge",
+        "personal",
+        "collector",
+        "tool",
+        "workspace",
+        "kb",
+        "memory"
+      ],
+      "reduced": [
+        "herdr"
+      ],
+      "retired": [],
+      "planned": [
+        "new"
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "id": "orca",
+      "layer": 0,
+      "title": "Orca 桌面",
+      "path": "plugins/deck/src/adapters/orca.ts",
+      "role": "在桌面工作区研发，读取 Agent 和 Item。",
+      "fix": "独立扫描工作区与任务列表。",
+      "boundary": "只向注册表声明支持的操作。",
+      "adapter": "orca"
+    },
+    {
+      "id": "botmux",
+      "layer": 0,
+      "title": "Botmux 飞书 / 手机",
+      "path": "plugins/deck/src/adapters/botmux.ts",
+      "role": "在飞书话题中与 Agent 对话，通过 /deck 查看进展。",
+      "fix": "手机也能查看需要拍板的事项。",
+      "boundary": "按实际配置开放现场扫描。",
+      "adapter": "botmux"
+    },
+    {
+      "id": "herdr",
+      "layer": 0,
+      "title": "Herdr 终端",
+      "path": "plugins/deck/src/adapters/herdr.ts",
+      "role": "观察多终端 Agent，保留旧会话的派活能力。",
+      "fix": "默认轮询降到 90 秒。",
+      "boundary": "兼容入口按自己的时钟退避。",
+      "adapter": "herdr"
+    },
+    {
+      "id": "new",
+      "layer": 0,
+      "title": "＋ 新入口插件",
+      "path": "plugins/deck/src/adapters/types.ts",
+      "role": "为下一个入口实现 EntryAdapter。",
+      "fix": "扩展计划沿用现有注册机制。",
+      "boundary": "新入口只接公共接口。",
+      "adapter": null
+    },
+    {
+      "id": "mario",
+      "layer": 0,
+      "title": "super-mario",
+      "path": "super-mario/",
+      "role": "早期独立研发控制台。",
+      "fix": "1,027 次提交验证了多工具协作的运维成本。",
+      "boundary": "历史探索已停。",
+      "adapter": null
+    },
+    {
+      "id": "registry",
+      "layer": 1,
+      "title": "适配器注册表",
+      "path": "plugins/deck/src/adapters/registry.ts",
+      "role": "按能力分派操作，分别维护轮询时钟。",
+      "fix": "一个入口退避时，其余入口仍可扫描。",
+      "boundary": "适配器之间零反向耦合。",
+      "adapter": null
+    },
+    {
+      "id": "bridge",
+      "layer": 1,
+      "title": "研发观测与拍板",
+      "path": "plugins/deck/src/feishu/",
+      "role": "汇总研发现场，在飞书桥接提问与验收。",
+      "fix": "过滤假完成通知，减少重复打扰。",
+      "boundary": "完成判定由主人验收。",
+      "adapter": null
+    },
+    {
+      "id": "personal",
+      "layer": 1,
+      "title": "个人飞书",
+      "path": "plugins/deck/src/scan/feishu-personal.ts",
+      "role": "读取个人日程、会议和待办。",
+      "fix": "把个人事项与研发事件分开处理。",
+      "boundary": "个人令牌留在授权域内。",
+      "adapter": null
+    },
+    {
+      "id": "collector",
+      "layer": 1,
+      "title": "日报采集器",
+      "path": "doujie-hajimi-workspace/scripts/entry_collectors/",
+      "role": "各来源单独采集，汇入豆姐日报。",
+      "fix": "补采当日完工项。",
+      "boundary": "个人工作区维护采集器，工具仓不反向依赖。",
+      "adapter": null
+    },
+    {
+      "id": "tool",
+      "layer": 2,
+      "title": "super-botmux",
+      "path": "super-botmux/plugins/deck/",
+      "role": "维护通用工具、Deck 服务和入口契约。",
+      "fix": "入口实现从控制台拆出。",
+      "boundary": "不存个人业务记忆。",
+      "adapter": null
+    },
+    {
+      "id": "workspace",
+      "layer": 2,
+      "title": "个人开发工作空间",
+      "path": "doujie-hajimi-workspace/",
+      "role": "承载个人工作流、04:30 日报与采集配置。",
+      "fix": "个人自动化有独立维护位置。",
+      "boundary": "不复制工具代码或业务真源。",
+      "adapter": null
+    },
+    {
+      "id": "kb",
+      "layer": 2,
+      "title": "通用知识库",
+      "path": "knowledge-base/",
+      "role": "保存跨项目可以复用的长期知识。",
+      "fix": "知识库在早期工具停用后仍独立保留。",
+      "boundary": "项目私有决策留在业务仓。",
+      "adapter": null
+    },
+    {
+      "id": "memory",
+      "layer": 2,
+      "title": "业务仓 .memory/",
+      "path": "workbench-project/.memory/",
+      "role": "在项目内记录决策与项目上下文。",
+      "fix": "记忆随业务仓一起演进。",
+      "boundary": "三个工作区互不合并，业务仓保留项目真源。",
+      "adapter": null
+    }
+  ],
+  "workspaces": [
+    "super-botmux",
+    "doujie-hajimi-workspace",
+    "knowledge-base"
+  ],
+  "layers": [
+    "入口",
+    "插件与采集",
+    "工作区与业务真源"
+  ],
+  "edges": [
+    [
+      "orca",
+      "registry"
+    ],
+    [
+      "herdr",
+      "registry"
+    ],
+    [
+      "botmux",
+      "registry"
+    ],
+    [
+      "new",
+      "registry"
+    ],
+    [
+      "orca",
+      "collector"
+    ],
+    [
+      "botmux",
+      "collector"
+    ],
+    [
+      "registry",
+      "tool"
+    ],
+    [
+      "bridge",
+      "tool"
+    ],
+    [
+      "personal",
+      "tool"
+    ],
+    [
+      "collector",
+      "workspace"
+    ]
+  ],
+  "baseline": {
+    "orca": [
+      "scanAgents",
+      "scanItems",
+      "readScreen",
+      "sendReply",
+      "dispatch"
+    ],
+    "herdr": [
+      "scanAgents",
+      "readScreen",
+      "sendReply",
+      "sendKeys",
+      "focus",
+      "dispatch",
+      "notifyOnTurnDone"
+    ],
+    "botmux": [
+      "scanAgents（需配置）"
+    ]
+  }
+}

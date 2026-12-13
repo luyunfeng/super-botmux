@@ -1,23 +1,26 @@
+import { createServiceRegistry } from '../adapters/registry.js';
 // Process entry of the deck plugin service. Wires real modules into startDeckServer.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { formatAssistantLabel, resolveFeishuDigestSpec, runAssistantPrompt, runFeishuDigestPrompt } from '../core/assistant.js';
 import { createExec } from '../core/exec.js';
-import { loadConfig, saveConfig } from '../core/config.js';
-import { parseAgentSummaryOutput, upsertAgentSummary } from '../core/agent-summaries.js';
+import { loadConfig, saveConfig, updateConfig } from '../core/config.js';
+import { parseAgentSummaryOutput } from '../core/agent-summaries.js';
 import { buildPersonalTriagePrompt, parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
 import { discoverRepoMemories, loadHotMemory } from '../core/personal-memory.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
-import { createHerdrClient } from '../scan/herdr.js';
+import { dispatchCard } from './dispatch.js';
 import { fetchPersonalFeishu, type PersonalFeishuSnapshot } from '../scan/feishu-personal.js';
+import { fetchRecentOpenedFeishuDocs } from '../scan/feishu-docs.js';
 import { createEngine } from '../engine/reconcile.js';
 import { buildRecap, recapRange } from '../engine/recap.js';
 import { createFeishuHandlers, createNotifier } from '../feishu/index.js';
 import { startDeckServer, type DeckServer } from './server.js';
+import { resolveDeckFeishuH5Config } from './feishu-h5-auth.js';
 
 async function main(): Promise<void> {
   const deckHome = resolveDeckHome(process.env);
@@ -29,15 +32,13 @@ async function main(): Promise<void> {
 
   const exec = createExec();
   const store = createStore({ home: deckHome, tz: () => config().timezone });
-  const herdr = createHerdrClient(exec);
   const botsJsonPath = join(homedir(), '.botmux', 'bots.json');
+  const registry = createServiceRegistry(exec, botsJsonPath, process.env.BOTMUX_BIN, config().entries);
   const engine = createEngine({
+    registry,
     store,
     config,
     exec,
-    herdr,
-    botmuxBin: process.env.BOTMUX_BIN,
-    botsJsonPath,
     statePath: join(deckHome, 'state', 'scan.json'),
   });
 
@@ -48,40 +49,6 @@ async function main(): Promise<void> {
   };
   const runFlashPrompt = (prompt: string): Promise<string | undefined> =>
     runAssistantPrompt(exec, config(), prompt);
-  const summarize = async (input: { agent: { key: string; name?: string; cli: string; title?: string }; status: 'done' | 'blocked'; excerpt: string }): Promise<string | undefined> => {
-    if (!input.excerpt.trim()) return undefined;
-    const snippet = input.excerpt.split('\n').slice(-35).join('\n').slice(-2400);
-    const taskName = input.agent.name || input.agent.title || input.agent.cli;
-    const prompt = [
-      '你是给项目负责人看进度的大白话汇报助手。不要调用任何工具，直接根据下方终端输出，用自然简体中文写 3 行极简人话（总计不超过 110 字）：',
-      '严格禁止照抄命令行参数、文件路径、代码文件名（如 .tsx/.go）、测试名、pane ID 等技术黑话，必须翻译成业务人话。',
-      '固定格式：',
-      '- **干了什么**：一句话说清业务上改了什么或查出了什么',
-      '- **现在怎样**：已完成且检查通过 / 哪一步报错卡住了',
-      '- **要不要你管**：写“不用管”，或用一句话说清需要你拍板/回复什么',
-      '',
-      `任务名: ${taskName} | 状态: ${input.status}`,
-      `终端输出:\n${snippet}`,
-    ].join('\n');
-    const out = await runFlashPrompt(prompt);
-    if (!out) return undefined;
-    // Also refresh cached agent card brief at zero extra cost (never overwrites manual title).
-    try {
-      const doneLine = /干了什么[：:]\s*(.+)/.exec(out)?.[1]?.trim() ?? '';
-      const nowLine = /现在怎样[：:]\s*(.+)/.exec(out)?.[1]?.trim() ?? '';
-      const needLine = /要不要你管[：:]\s*(.+)/.exec(out)?.[1]?.trim() ?? '';
-      if (doneLine || nowLine) {
-        upsertAgentSummary(deckHome, input.agent.key, {
-          title: (doneLine || taskName).replace(/[。！？，、\s]+$/g, '').slice(0, 10),
-          brief: [doneLine, nowLine].filter(Boolean).join('；').slice(0, 160),
-          history: [doneLine, nowLine].filter(Boolean),
-          ...(needLine ? { nextInput: needLine.slice(0, 100) } : {}),
-          updatedAt: Date.now(),
-        });
-      }
-    } catch { /* best effort cache update */ }
-    return out.slice(0, 600);
-  };
   const summarizeAgent = async (input: {
     agent: { key: string; name?: string; cli: string; title: string; status: string; repo?: string; branch?: string; cwd?: string };
     screen?: string;
@@ -117,20 +84,33 @@ async function main(): Promise<void> {
     return [...roots];
   };
   const feishu = createFeishuHandlers({
+    registry,
+    dispatch: (cardId, kind, backend) => dispatchCard({ store, exec, registry, backend, cardId, kind }),
     store,
     engine,
-    herdr,
     config,
     webUrl,
     repoPaths,
     triggerPersonalTriage: () => { void server?.triggerPersonalTriage({ notifyForce: true }); },
   });
-  const notifier = createNotifier({ exec, config, store, statePath: join(deckHome, 'state', 'notify.json'), webUrl, summarize });
+  const notifier = createNotifier({ exec, config, store, statePath: join(deckHome, 'state', 'notify.json'), webUrl, registry });
   const fetchPersonal = (): Promise<PersonalFeishuSnapshot> => {
     const cfg = config();
     const profile = cfg.notify.larkProfile || 'default';
-    const watchTags = cfg.feishuWatchTags ?? ['on track'];
+    const watchTags = cfg.feishuWatchTags ?? [];
     return fetchPersonalFeishu(exec, profile, Date.now(), watchTags);
+  };
+  let cachedSelfOpenId: string | undefined;
+  const fetchRecentDocs = async (scanOpts?: { since?: string; maxPages?: number }) => {
+    const profile = config().notify.larkProfile || 'default';
+    const res = await fetchRecentOpenedFeishuDocs(exec, {
+      profile,
+      since: scanOpts?.since ?? '30d',
+      maxPages: scanOpts?.maxPages ?? 3,
+      selfOpenId: cachedSelfOpenId,
+    });
+    if (res.selfOpenId) cachedSelfOpenId = res.selfOpenId;
+    return { docs: res.docs, ...(res.error ? { error: res.error } : {}) };
   };
   const digestPersonal = async (snap: PersonalFeishuSnapshot): Promise<string | undefined> => {
     const atLines = snap.atMe.slice(0, 12).map(m => `- [@我] ${m.sender || '群成员'}: ${m.text}`);
@@ -204,25 +184,57 @@ async function main(): Promise<void> {
     };
   };
 
+  const botmuxEnvPath = join(homedir(), '.botmux', '.env');
+  const feishuH5 = resolveDeckFeishuH5Config({
+    botsJsonPath,
+    preferredBot: config().notify.larkProfile ?? 'default',
+    envFilePath: botmuxEnvPath,
+  });
+  let botmuxH5Enabled = false;
+  let botmuxPort = Number(process.env.BOTMUX_DASHBOARD_PORT || 7891) || 7891;
+  if (existsSync(botmuxEnvPath)) {
+    try {
+      const envText = readFileSync(botmuxEnvPath, 'utf8');
+      if (/^\s*BOTMUX_DASHBOARD_FEISHU_H5_ENABLED\s*=\s*true\b/im.test(envText)) botmuxH5Enabled = true;
+      const pm = /^\s*BOTMUX_DASHBOARD_PORT\s*=\s*(\d+)/m.exec(envText);
+      if (pm?.[1]) botmuxPort = Number(pm[1]) || botmuxPort;
+    } catch { /* ignore unreadable .env */ }
+  }
+  let botmuxBaseUrl = `http://127.0.0.1:${botmuxPort}`;
+  if (config().web.publicUrl) {
+    try {
+      const u = new URL(config().web.publicUrl!);
+      botmuxBaseUrl = `${u.protocol}//${u.hostname}:${botmuxPort}`;
+    } catch { /* fallback */ }
+  }
+
   server = await startDeckServer({
+    registry,
     port,
     host,
     deckHome,
     pluginHome,
     botsJsonPath,
     callbackToken: process.env.BOTMUX_PLUGIN_CARD_ACTION_TOKEN,
+    feishuH5,
+    botmuxDashboard: {
+      baseUrl: botmuxBaseUrl,
+      port: botmuxPort,
+      h5Enabled: botmuxH5Enabled,
+    },
     store,
     engine,
-    herdr,
     feishu,
     notifier,
     summarizeAgent,
     fetchPersonal,
+    fetchRecentDocs,
     digestPersonal,
     triagePersonal,
     restartService,
     exec,
     loadConfig: config,
+    updateConfig: fn => updateConfig(deckHome, fn),
     saveConfig: cfg => saveConfig(deckHome, cfg),
     recap: { recapRange, buildRecap },
     writeBoard: input => writeBoardFiles(deckHome, input),

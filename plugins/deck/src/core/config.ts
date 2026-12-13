@@ -1,22 +1,31 @@
 // ~/deck/config.json: defaults, tolerant loading, validated dotted-key edits.
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type DeckConfig } from '../types.js';
-import { writeFileAtomic } from './paths.js';
+import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type DeckConfig, type EngineConfig } from '../types.js';
+import { canonicalPath, withFileLock, writeFileAtomic } from './paths.js';
 
 export const DEFAULT_CONFIG: DeckConfig = {
+  allowPersonalTools: false,
+  assistantName: '助手',
+  projectRoutes: [],
+  docRules: [{ tag: '财务AI工作台', keywords: ['财务','管报','结账','账期','工作台','核算','总账','报销','预算','月结','财报','凭证','科目','PPE','finance'] }],
   repos: [],
   ignoreRepos: [],
   autoDiscoverRepos: true,
   staleDays: 5,
   timezone: 'Asia/Shanghai',
   tone: 'snark',
+  preRunner: { enabled: true, cli: 'rg', model: '', effort: '' },
   assistant: {
+    enabled: true,
     cli: 'doubao',
     model: '5',
     effort: 'high',
   },
   feishuDigest: {
+    enabled: true,
+    bot: 'doujie',
+    env_id: 'vm',
     cli: 'doubao',
     model: '5',
     effort: 'high',
@@ -56,11 +65,39 @@ export function loadConfig(home: string): DeckConfig {
     file = undefined;
   }
   if (!isObject(file)) return structuredClone(DEFAULT_CONFIG);
-  return merge(structuredClone(DEFAULT_CONFIG), file) as DeckConfig;
+  const defaults = structuredClone(DEFAULT_CONFIG);
+  for (const key of ['assistant', 'feishuDigest'] as const) {
+    const engine = file[key];
+    if (isObject(engine) && engine.cli && engine.cli !== 'doubao') {
+      delete defaults[key]!.model;
+      delete defaults[key]!.effort;
+    }
+  }
+  return normalizeConfig(merge(defaults, file) as DeckConfig);
 }
 
 export function saveConfig(home: string, cfg: DeckConfig): void {
-  writeFileAtomic(configPath(home), JSON.stringify(cfg, null, 2) + '\n');
+  updateConfig(home, () => cfg);
+}
+
+function normalizeConfig(cfg: DeckConfig) {
+  for (const k of ['repos', 'ignoreRepos'] as const)
+    cfg[k] = [...new Set((Array.isArray(cfg[k]) ? cfg[k] : []).filter(p => typeof p === 'string' && p).map(canonicalPath))];
+  if (cfg.entries && (!Array.isArray(cfg.entries) || !cfg.entries.every(k => typeof k === 'string'))) delete cfg.entries;
+  if (cfg.entries) cfg.entries = [...new Set(cfg.entries)];
+  cfg.projectRoutes = (Array.isArray(cfg.projectRoutes) ? cfg.projectRoutes : []).filter(r =>
+    !!r && typeof r.match === 'string' && typeof r.repo === 'string' && r.repo.startsWith('/') &&
+    (!r.test || (Array.isArray(r.test) && r.test.every(a => typeof a === 'string'))));
+  return cfg;
+}
+
+export function updateConfig(home: string, mutate: (current: DeckConfig) => DeckConfig): DeckConfig {
+  mkdirSync(home, { recursive: true });
+  return withFileLock(configPath(home) + '.lock', () => {
+    const next = normalizeConfig(mutate(loadConfig(home)));
+    writeFileAtomic(configPath(home), JSON.stringify(next, null, 2) + '\n', 0o600);
+    return next;
+  });
 }
 
 function parseRaw(raw: string): unknown {
@@ -76,6 +113,9 @@ function parseRaw(raw: string): unknown {
 }
 
 function validate(key: string, value: unknown): void {
+  if (key === 'entries' && (!Array.isArray(value) || value.some(k => typeof k !== 'string' || !/^[a-z][\w-]*$/.test(k)) || new Set(value).size !== value.length)) {
+    throw new Error('entries 必须是不重复的入口名称数组。');
+  }
   if (key === 'tone' && value !== 'snark' && value !== 'plain') {
     throw new Error('tone 只能是 snark 或 plain。');
   }
@@ -92,12 +132,35 @@ function validate(key: string, value: unknown): void {
   if (key === 'staleDays' && !(typeof value === 'number' && value > 0)) {
     throw new Error('staleDays 必须大于 0。');
   }
-  if ((key === 'assistant.cli' || key === 'feishuDigest.cli') && !(typeof value === 'string' && (ASSISTANT_CLIS as readonly string[]).includes(value))) {
-    throw new Error(`${key} 只能是 ${ASSISTANT_CLIS.join('、')}。`);
+}
+
+type EngineKey = 'assistant' | 'feishuDigest' | 'preRunner';
+
+/** Validate both Web and CLI edits. Custom executables are single names on PATH, never shell fragments. */
+export function patchEngine(cfg: DeckConfig, key: EngineKey, patch: unknown): EngineConfig {
+  if (!isObject(patch)) throw new Error(key + ' 必须是对象');
+  const out: Partial<EngineConfig> = {};
+  for (const [field, raw] of Object.entries(patch)) {
+    const v = typeof raw === 'string' ? raw.trim() : raw;
+    if (field === 'enabled' && typeof v === 'boolean') out.enabled = v;
+    else if (field === 'cli' && typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,79}$/.test(v)
+      && (key !== 'feishuDigest' || ASSISTANT_CLIS.some(c => c === v))) out.cli = v;
+    else if (field === 'model' && (v === null || (typeof v === 'string' && !/^-|[\s\0]/.test(v) && v.length <= 128))) out.model = v ?? '';
+    else if (field === 'effort' && (v === null || v === '' || (typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,39}$/.test(v)
+      && (key !== 'feishuDigest' || ASSISTANT_EFFORTS.some(e => e === v))))) out.effort = v ?? '';
+    else throw new Error(key + '.' + field + ' 不可修改或格式不对');
   }
-  if ((key === 'assistant.effort' || key === 'feishuDigest.effort') && value !== null && !(typeof value === 'string' && (ASSISTANT_EFFORTS as readonly string[]).includes(value))) {
-    throw new Error(`${key} 只能是 ${ASSISTANT_EFFORTS.join('、')}。`);
+  const cur = cfg[key] ?? { cli: key === 'preRunner' ? 'rg' : 'doubao' };
+  const updated = { ...cur, ...out };
+  if (out.cli && out.cli !== cur.cli) {
+    if (out.model === undefined) delete updated.model;
+    if (out.effort === undefined) delete updated.effort;
   }
+  if (updated.cli !== 'doubao') {
+    if (!updated.model) delete updated.model;
+    if (!updated.effort) delete updated.effort;
+  }
+  return updated;
 }
 
 /** Returns a new config with `dottedKey` set. Throws a Chinese error on bad key or value. */
@@ -117,7 +180,7 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
   const last = path[path.length - 1];
   const parent = path.length === 1 ? DEFAULT_CONFIG : defNode;
   const known = isObject(parent) && last in parent;
-  const optional = ['assistant.model', 'assistant.effort', 'feishuDigest.model', 'feishuDigest.effort', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'notify.onPersonalTriage', 'web.publicUrl'].includes(dottedKey);
+  const optional = ['entries', 'assistant.model', 'assistant.effort', 'feishuDigest.model', 'feishuDigest.effort', 'notify.larkProfile', 'notify.ownerOpenId', 'notify.dailyRecapAt', 'notify.summaryModel', 'notify.onPersonalTriage', 'web.publicUrl'].includes(dottedKey);
   if (!known && !optional) throw new Error(`没有这个配置项：${dottedKey}`);
   const sample = isObject(parent) ? parent[last] : undefined;
   const value = typeof sample === 'string' || (optional && !/^([[{"]|null$)/.test(raw.trim())) ? raw : parseRaw(raw);
@@ -126,6 +189,10 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
     throw new Error(`${dottedKey} 的值类型不对。`);
   }
   if (Array.isArray(sample) && !Array.isArray(value)) throw new Error(`${dottedKey} 需要 JSON 数组。`);
-  node[last] = value === null ? undefined : value;
+  if (path.length === 2 && (path[0] === 'assistant' || path[0] === 'preRunner' || path[0] === 'feishuDigest')) {
+    next[path[0]] = patchEngine(cfg, path[0], { [last]: value });
+  } else if (dottedKey === 'assistant' || dottedKey === 'preRunner' || dottedKey === 'feishuDigest') {
+    node[last] = patchEngine(cfg, dottedKey, value);
+  } else node[last] = value === null ? undefined : value;
   return next as unknown as DeckConfig;
 }

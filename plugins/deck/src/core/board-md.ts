@@ -1,5 +1,5 @@
 // BOARD.md (AI-readable snapshot) and README.md (folder guide), both generated.
-import { readFileSync } from 'node:fs';
+import { writeFileSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { AgentView, BoardInput, Card } from '../types.js';
 import { BOARD_COLUMNS, KIND_LABEL, STATUS_LABEL } from '../types.js';
@@ -16,7 +16,7 @@ function cardLine(c: Card): string {
 }
 
 function agentLine(a: AgentView): string {
-  const label = [a.cli, a.name ?? a.title].filter(Boolean).join(' · ');
+  const label = [a.source, a.cli, a.name ?? a.title, a.branch].filter(Boolean).join(' · ');
   return `- [${a.status}] ${label}${a.card ? ` → ${a.card}` : ''}`;
 }
 
@@ -49,6 +49,10 @@ export function renderBoardMarkdown(input: BoardInput): string {
   }
   if (input.agents?.length) {
     out.push('', '## 现场 Agent', '', ...input.agents.map(agentLine));
+  }
+  const items = input.items ?? input.orcaItems;
+  if (items?.length) {
+    out.push('', '## 入口工作项', '', ...items.map(i => `- [${i.status}] ${i.bot} · ${i.title}`));
   }
   const flagged = input.branches?.filter(b => b.flags.length) ?? [];
   if (flagged.length) {
@@ -99,12 +103,13 @@ function readOrEmpty(path: string): string | undefined {
 }
 
 /** Write BOARD.md only when its content changed (ignoring the stamp), README.md when missing or stale. */
-export function writeBoardFiles(home: string, input: BoardInput): { board: boolean; readme: boolean } {
+export function writeBoardFiles(home: string, input: BoardInput, initializeOnly = false): { board: boolean; readme: boolean } {
   const board = renderBoardMarkdown(input);
   const boardPath = join(home, 'BOARD.md');
   const oldBoard = readOrEmpty(boardPath);
   const boardChanged = oldBoard === undefined || stripStamp(oldBoard) !== stripStamp(board);
-  if (boardChanged) writeFileAtomic(boardPath, board);
+  if (initializeOnly) writeFileSync(boardPath, board, { flag: 'wx' });
+  else if (boardChanged) writeFileAtomic(boardPath, board);
   const readmePath = join(home, 'README.md');
   const readmeChanged = readOrEmpty(readmePath) !== DECK_README;
   if (readmeChanged) writeFileAtomic(readmePath, DECK_README);

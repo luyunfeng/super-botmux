@@ -13,7 +13,7 @@
 
 ## 2. AI 应该是什么样子
 
-1. **自己记账。** 不靠你，也不靠 AI 自觉。指挥台扫描 Herdr、git 和 botmux，把每一轮 AI 干活、每一次提交、每一次分支变化写进流水。
+1. **自己记账。** 不靠你，也不靠 AI 自觉。指挥台扫描 Orca、Herdr、git 和 botmux，把每一轮 AI 干活、每一次提交、每一次分支变化写进流水。
 2. **只在需要你时开口。** Agent 卡住、等你验收、分支做完没合，才进「需要你」。其余的安静地待在看板上。
 3. **账本对 AI 也可读。** 数据是一个文件夹里的 Markdown 和 JSONL。任何 Agent 用 `cat`、`grep` 就能读，用 `deck` 命令就能写。
 4. **人只做两件事：拍板和验收。** AI 说做完不算。Agent 只能把卡片移到「等我验收」，你点「完成」才算完成。
@@ -25,7 +25,7 @@
 |---|---|---|
 | 卡片 | 一件事：想做什么、做成什么 | `cards/T-0042.md` |
 | 流水 | 发生了什么：一轮 AI 干活、一次提交、一次移动 | `journal/2026-12-03.jsonl` |
-| 现场 | 谁在干：Herdr 窗格里的 Agent、botmux 话题会话 | 实时扫描，不落盘 |
+| 现场 | 谁在干：Orca 工作区里的 Agent、Herdr 窗格里的 Agent、botmux 话题会话 | 实时扫描，不落盘 |
 | 分支 | 在哪干：分支、工作树、合并状态 | 实时扫描 git |
 
 关联规则（按优先级）：
@@ -108,17 +108,28 @@ frontmatter 只用 YAML 的一个子集：`key: 标量` 或 `key: JSON`（数组
 
 ## 6. 架构
 
+```mermaid
+flowchart TB
+  subgraph A["第一层 · 入口适配器"]
+    Orca["Orca 工作区和 Items"] --> Registry["EntryRegistry"]
+    Herdr["Herdr 窗格"] --> Registry
+    Topics["Botmux 飞书话题"] --> Registry
+  end
+  subgraph B["第二层 · 研发现场和飞书遥控"]
+    Registry --> Engine["reconcile 合并现场与 git 状态"]
+    Engine --> Bridge["Web、飞书卡片和提醒"]
+    Bridge -->|看屏、回复、派活| Registry
+  end
+  subgraph C["第三层 · 个人飞书办公"]
+    Patrol["独立定时巡检"] --> Office["待办、文档、个人记忆"]
+    Office --> Portal["个人面板与故事线"]
+  end
+  Engine -.最近一次快照.-> Office
 ```
-                 ┌──────────── botmux（官方二进制，不改） ────────────┐
-飞书 /deck  ───▶ │ 插件指令网关 ─┐        卡片按钮网关 ─┐   MCP 网关   │
-                 └───────────────┼──────────────────────┼──────┼───────┘
-                                 ▼                      ▼      ▼
-                    ┌──────── deck 插件服务（127.0.0.1:9388） ────────┐     ┌──────────┐
- 浏览器 ──────────▶ │ Web 指挥台 │ JSON API │ SSE │ 飞书处理 │ 提醒器   │ ──▶ │ ~/deck   │
-                    │        扫描引擎：herdr CLI · git · botmux observe │     └──────────┘
-                    └───────────────────────────────────────────────────┘          ▲
- Agent（Herdr/botmux）── deck CLI · MCP 工具 · Skill ─────────────────────────────────┘
-```
+
+桌面研发从 Orca 进，手机和飞书群从 Botmux/Deck 进。Herdr 保留看屏、回复、按键、聚焦和派活。三个入口各自维护扫描结果。慢查询在后台完成，其他入口可以先更新。个人待办每 30 分钟巡检一次，文档每 15 分钟同步一次，各自合并重复请求。个人面板需要研发上下文时直接读最近一次快照。
+
+**接入新入口**时，在 `src/adapters/` 新建一个实现 `EntryAdapter` 的文件，然后在 `registry.ts` 登记。用稳定的 `入口 ID:会话 ID` 标识会话。适配器声明支持的能力、扫描周期和退避上限，并将客户端返回值转换成 `AgentView` 或 `EntryItem`。只有拿到可操作地址的会话才开放远程操作。Web 和飞书按同一份注册表选入口。
 
 插件提供：
 
@@ -132,7 +143,7 @@ frontmatter 只用 YAML 的一个子集：`key: 标量` 或 `key: JSON`（数组
 | CLI | `dist/cli/index.js` + `dist/bin/deck.js` | `botmux deck:*` 与独立命令 `deck` |
 | Dashboard 页 | `dist/dashboard/index.js` | 在 botmux Dashboard 里给一个「打开指挥台」入口 |
 
-只依赖公开接口：插件约定、`herdr` CLI、`botmux observe --active`、`lark-cli`、`git`。只用 Node 内置模块，不加 npm 依赖。服务由 botmux 内嵌的 Bun 运行，测试和独立 CLI 由 Node 运行，两边都要能跑。
+只依赖公开接口：插件约定、`orca` CLI、`herdr` CLI、`botmux observe --active`、`lark-cli`、`git`。只用 Node 内置模块，不加 npm 依赖。服务由 botmux 内嵌的 Bun 运行，测试和独立 CLI 由 Node 运行，两边都要能跑。
 
 ## 7. 两个终端
 
@@ -153,11 +164,15 @@ frontmatter 只用 YAML 的一个子集：`key: 标量` 或 `key: JSON`（数组
 入口：
 
 - `/deck`：看板卡片（简报、需要你、进行中、今日完成）。
-- `/deck agents`：现场 Agent 卡片，每个都有「看屏幕」「回复」「接管说明」。
+- `/deck agents`：现场 Agent 卡片，按会话能力显示看屏、回复或接管说明。
 - `/deck add <标题>`、`/deck done <卡片号> [结果]`、`/deck recap [today|yesterday|7d]`、`/deck branches`、`/deck help`。
 - 私聊提醒：Agent 卡住超过 90 秒，用配置的 lark-cli profile（机器人身份）私发一张卡片，带「看屏幕」「回复」按钮。按钮回调经 botmux 路由回插件，所以插件需要对这个 profile 对应的机器人启用。每日战报按 `notify.dailyRecapAt` 发送。午休和夜间静默。
 
 所有飞书入口只认 botmux 宿主算出的 `privileges.canOperate`，没有就拒绝。
+
+Orca 每 20 秒扫描工作区，每分钟读取 Items。查询失败后重试间隔翻倍，最长 5 分钟。Herdr 每 90 秒扫描一次，最长退避 15 分钟。Botmux 每 30 秒读取话题会话。Orca 完成一轮会留下流水，只有真正等待输入或被阻塞才提醒。连续等待期间只发一次。
+
+网页卡片和飞书命令共用同一派活顺序，默认优先用 Orca。可用 `/deck dispatch T-42 codex herdr` 指定入口。同一卡片已有派活请求执行时，第二个请求会返回“正在派活”。Orca 聊天会话显示对话记录，终端会话显示屏幕，两者都可回复。快捷键和窗格聚焦在 Herdr 里操作。
 
 ## 8. Agent 接入
 
@@ -174,7 +189,7 @@ frontmatter 只用 YAML 的一个子集：`key: 标量` 或 `key: JSON`（数组
 
 ## 10. 安全边界
 
-- Web：随机 token 存在 `~/.botmux/plugins/deck/private/web-token`（0600）。Cookie `deck_token`（HttpOnly、SameSite=Strict）。写请求必须带 `x-deck-csrf: 1`。默认只监听 127.0.0.1。
+- Web：随机 token 存在 `~/.botmux/plugins/deck/private/web-token`（0600）。Cookie `deck_token`（HttpOnly、SameSite 按入口设置）。写请求必须带 `x-deck-csrf: 1`。默认只监听 `127.0.0.1`。显式修改 `web.bind` 或 `DECK_BIND` 后，能连到该地址的设备都能访问登录入口。远程访问应限制网络范围并使用 HTTPS。Deck 的卡片通过 stdin 交给 lark-cli。跳转 Botmux Dashboard 时，由 Dashboard 自己验证身份。
 - botmux 回调：校验 `Authorization: Bearer $BOTMUX_PLUGIN_CARD_ACTION_TOKEN`，并且要求 `privileges.canOperate`。
 - 快捷键白名单：`Enter Escape Tab Up Down Left Right Space BSpace y n 1-9 C-c`。
 - 不把账本整体交给 MCP；agy（个人 Google 账号）不应读取财务明细。
@@ -188,7 +203,7 @@ frontmatter 只用 YAML 的一个子集：`key: 标量` 或 `key: JSON`（数组
 | 模块 | 文件 |
 |---|---|
 | 账本与 CLI | `src/core/{paths,frontmatter,cards,journal,config,context,board-md}.ts`、`src/cli/{run,index}.ts`、`src/bin/deck.ts`、`src/mcp/server.ts`、`skills/deck/SKILL.md`、`scripts/build.mjs` |
-| 扫描与引擎 | `src/scan/{herdr,botmux,git}.ts`、`src/engine/{link,reconcile,recap,quip}.ts` |
+| 扫描与引擎 | `src/scan/{orca,herdr,botmux,git}.ts`、`src/engine/{link,reconcile,recap,quip}.ts` |
 | 服务 | `src/service/{index,main,server,dispatch}.ts`、`src/dashboard/index.ts` |
 | 飞书 | `src/feishu/{index,cards,notify}.ts` |
 | 页面 | `src/web/index.html` |
@@ -232,7 +247,7 @@ GET   /api/cards/:id                  {card, events}
 POST  /api/cards                      NewCard & {fromAgent?, fromBranch?: {repo, branch}} → {card}
 PATCH /api/cards/:id                  CardPatch & {note?} → {card}
 POST  /api/cards/:id/note             {text} → {event}
-POST  /api/cards/:id/dispatch         {kind, worktree?, extraPrompt?} → 202 {ok, message}
+POST  /api/cards/:id/dispatch         {kind, backend?: 注册入口 ID, worktree?, extraPrompt?} → 202 {ok, message}
 GET   /api/agents/:key/screen?lines=60   {text, status, at}
 POST  /api/agents/:key/prompt         {text} → {ok}
 POST  /api/agents/:key/keys           {keys: string[]} → {ok}

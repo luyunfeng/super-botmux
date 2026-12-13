@@ -1,4 +1,6 @@
+import { canonicalPath } from '../core/paths.js';
 // Pure linking rules: agent/branch/commit → card, and branch flags (DESIGN §3).
+import { cleanupClass } from '../scan/git.js';
 import { cardIdFromText } from '../core/ids.js';
 import type { BranchFlag, BranchRaw, BranchView, Card, RepoScan, WorktreeRaw } from '../types.js';
 
@@ -17,7 +19,7 @@ function byId(cards: Card[], id: string | undefined): Card | undefined {
 }
 
 export function cardForBranch(cards: Card[], repo: string, branch: string): Card | undefined {
-  return pick(cards.filter(c => c.repo === repo && c.branch === branch)) ?? byId(cards, cardIdFromText(branch));
+  return pick(cards.filter(c => c.repo && canonicalPath(c.repo) === canonicalPath(repo) && c.branch === branch)) ?? byId(cards, cardIdFromText(branch));
 }
 
 /** The default branch is shared by unrelated work, so only explicit links count there. */
@@ -81,7 +83,7 @@ export function branchView(raw: BranchRaw, scan: RepoScan, ctx: BranchContext): 
     merged: raw.merged,
     upstream: raw.upstream,
     worktree: wt && !wt.isMain ? wt.path : undefined,
-    dirty: wt?.dirty,
+    dirty: wt?.dirty, dirtyAt: wt?.dirtyAt, cleanup: cleanupClass(scan, raw, ctx.now),
     card: card?.id,
     agents: ctx.agentsOnBranch,
     flags: branchFlags(raw, card, wt, ctx),
@@ -109,7 +111,7 @@ export function detachedViews(scan: RepoScan): BranchView[] {
         behind: 0,
         merged: false,
         worktree: w.path,
-        dirty: w.dirty,
+        dirty: w.dirty, dirtyAt: w.dirtyAt, cleanup: w.dirty ? 'C' as const : undefined,
         agents: [],
         flags,
         suggestion: w.prunable ? `git -C ${scan.path} worktree prune` : undefined,

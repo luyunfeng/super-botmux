@@ -11,10 +11,10 @@ import type {
 import { CARD_KINDS, CARD_STATUSES, KIND_LABEL, STATUS_LABEL } from '../types.js';
 import { renderBoardMarkdown, writeBoardFiles } from '../core/board-md.js';
 import { buildBotRoster, renderBotRosterMarkdown, syncBotRosterMarkdown } from '../core/bot-roster.js';
-import { loadConfig, saveConfig, setConfigValue } from '../core/config.js';
+import { loadConfig, updateConfig, setConfigValue } from '../core/config.js';
 import { detectContext, findCardForContext } from '../core/context.js';
 import { createExec } from '../core/exec.js';
-import { resolveDeckHome, resolvePluginHome, webTokenPath, writeFileAtomic } from '../core/paths.js';
+import { canonicalPath, resolveDeckHome, resolvePluginHome, webTokenPath, writeFileAtomic } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { inferTags, oneLine } from '../core/text.js';
 import { shortStamp } from '../core/time.js';
@@ -178,7 +178,7 @@ const add: Handler = async (args, c) => {
     throw new CliError(`不认识的类型：${kind}。可用：${CARD_KINDS.join('、')}。`, 2);
   }
   if (values.due && !/^\d{4}-\d{2}-\d{2}$/.test(values.due)) throw new CliError('截止日格式应为 YYYY-MM-DD。', 2);
-  let repo: string | undefined = values.repo ? resolve(c.deps.cwd, values.repo) : undefined;
+  let repo: string | undefined = values.repo ? canonicalPath(resolve(c.deps.cwd, values.repo)) : undefined;
   let branch: string | undefined = values.branch;
   let agents: string[] | undefined;
   if (values.here) {
@@ -319,7 +319,7 @@ const link: Handler = async (args, c) => {
     if (ctx.agent) addAgent(ctx.agent);
   } else if (values.branch) {
     patch.branch = values.branch;
-    patch.repo = values.repo ? resolve(c.deps.cwd, values.repo) : card.repo ?? (await c.context()).repo;
+    patch.repo = values.repo ? canonicalPath(resolve(c.deps.cwd, values.repo)) : card.repo ?? (await c.context()).repo;
   } else if (values.agent) {
     addAgent(values.agent);
   } else {
@@ -442,15 +442,15 @@ const repo: Handler = async (args, c) => {
   }
   if (sub !== 'add' && sub !== 'rm') throw new CliError('用法：deck repo add|rm <目录> / deck repo ls', 2);
   if (!dir) throw new CliError('缺少目录。', 2);
-  const abs = resolve(c.deps.cwd, dir);
+  const abs = canonicalPath(resolve(c.deps.cwd, dir));
   if (sub === 'add') {
     if (!existsSync(abs) || !statSync(abs).isDirectory()) throw new CliError(`目录不存在：${abs}`);
     if (cfg.repos.includes(abs)) return c.out(`已在跟踪：${abs}`);
-    saveConfig(c.home, { ...cfg, repos: [...cfg.repos, abs] });
+    updateConfig(c.home, cur => ({ ...cur, repos: [...cur.repos, abs] }));
     return c.out(`已添加仓库：${abs}`);
   }
   if (!cfg.repos.includes(abs)) throw new CliError(`没有跟踪这个仓库：${abs}`);
-  saveConfig(c.home, { ...cfg, repos: cfg.repos.filter(r => r !== abs) });
+  updateConfig(c.home, cur => ({ ...cur, repos: cur.repos.filter(r => r !== abs) }));
   c.out(`已移除仓库：${abs}`);
 };
 
@@ -473,8 +473,7 @@ const config: Handler = async (args, c) => {
   }
   if (sub !== 'set' || !key || !rest.length) throw new CliError('用法：deck config get [key] / deck config set <key> <value>', 2);
   try {
-    const next = setConfigValue(cfg, key, rest.join(' '));
-    saveConfig(c.home, next);
+    const next = updateConfig(c.home, cur => setConfigValue(cur, key, rest.join(' ')));
     c.out(`已设置 ${key} = ${JSON.stringify(lookupKey(next, key))}`);
   } catch (err) {
     throw new CliError((err as Error).message);
@@ -617,7 +616,7 @@ export async function runCli(argv: string[], io: CliIo, partial: Partial<CliDeps
       store,
       home,
       config: () => loadConfig(home),
-      context: () => (ctxPromise ??= detectContext({ cwd, env, exec: deps.exec })),
+      context: () => (ctxPromise ??= detectContext({ cwd, env, exec: deps.exec, entries: loadConfig(home).entries })),
       actor: async () => {
         const ctx = await c.context();
         return ctx.isAgent ? { source: 'agent', agent: ctx.agent, agentLabel: ctx.agentLabel } : { source: 'user' };
@@ -640,6 +639,6 @@ export async function runCli(argv: string[], io: CliIo, partial: Partial<CliDeps
 
 function refreshBoard(c: Ctx): void {
   try {
-    writeBoardFiles(c.home, { at: c.deps.now(), cards: c.store.listCards(), tz: c.config().timezone });
+    if (!existsSync(join(c.home, 'BOARD.md'))) writeBoardFiles(c.home, { at: c.deps.now(), cards: c.store.listCards(), tz: c.config().timezone }, true);
   } catch { /* the board is a convenience copy; never fail the command for it */ }
 }

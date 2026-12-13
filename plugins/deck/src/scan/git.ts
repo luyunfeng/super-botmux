@@ -1,5 +1,6 @@
 // Read-only git scanning. Never throws: failures land in RepoScan.error.
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { canonicalPath } from '../core/paths.js';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { BranchRaw, CommitRaw, Exec, RepoScan, WorktreeRaw } from '../types.js';
 
@@ -32,7 +33,7 @@ async function git(exec: Exec, repo: string, args: string[]): Promise<string | u
 
 export async function repoToplevel(exec: Exec, dir: string): Promise<string | undefined> {
   const out = await git(exec, dir, ['rev-parse', '--show-toplevel']);
-  return out?.trim() || undefined;
+  return out?.trim() ? canonicalPath(out.trim()) : undefined;
 }
 
 export async function currentBranch(exec: Exec, dir: string): Promise<string | undefined> {
@@ -154,8 +155,23 @@ export async function scanRepo(
     if (opts.dirtyCheck !== false) {
       const checkable = worktrees.filter(w => !w.prunable).slice(0, MAX_DIRTY_CHECKS);
       await inBatches(checkable, async w => {
-        const out = await git(exec, w.path, ['status', '--porcelain=v1', '--untracked-files=normal']);
-        if (out !== undefined) w.dirty = out.split('\n').filter(Boolean).length;
+        w.path = canonicalPath(w.path);
+        const out = await git(exec, w.path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=normal']);
+        if (out === undefined) return;
+        const files = out.split('\0').filter(Boolean);
+        if (files.length > 1000) {
+          w.dirty = files.length;
+          w.dirtyAt = lstatSync(w.path).mtimeMs;
+          return;
+        }
+        w.dirty = 0;
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          w.dirty++;
+          try { w.dirtyAt = Math.max(w.dirtyAt ?? 0, lstatSync(join(w.path, file.slice(3))).mtimeMs); }
+          catch { w.dirtyAt ??= 0; }
+          if (/^[RC]/.test(file)) i++;
+        }
       });
     }
     return { ...base, defaultBranch, branches, worktrees };
@@ -168,14 +184,6 @@ export async function scanRepo(
 export async function isAncestor(exec: Exec, repo: string, ancestor: string, descendant: string): Promise<boolean> {
   const res = await exec('git', ['-C', repo, 'merge-base', '--is-ancestor', ancestor, descendant], { timeoutMs: GIT_TIMEOUT });
   return res.code === 0;
-}
-
-function safeRealpath(dir: string): string {
-  try {
-    return realpathSync(dir);
-  } catch {
-    return dir;
-  }
 }
 
 /**
@@ -193,12 +201,12 @@ export function resolveMainRepo(dir: string): string {
         const wm = /^(.*)\/\.git\/worktrees\/[^/]+\/?$/.exec(gitdir);
         if (wm) {
           const mainRoot = wm[1] || '/';
-          if (existsSync(join(mainRoot, '.git'))) return safeRealpath(mainRoot);
+          if (existsSync(join(mainRoot, '.git'))) return canonicalPath(mainRoot);
         }
       }
     }
   } catch { /* fall through */ }
-  return safeRealpath(dir);
+  return canonicalPath(dir);
 }
 
 export interface DiscoverReposResult {
@@ -236,7 +244,7 @@ export async function discoverGitRepos(
   const maxRepos = opts.maxRepos ?? DISCOVER_MAX_REPOS;
   const found: string[] = [];
   const seenRepos = new Set<string>();
-  const visitedDirs = new Set<string>([safeRealpath(trimmed)]);
+  const visitedDirs = new Set<string>([canonicalPath(trimmed)]);
   const queue: Array<{ dir: string; depth: number }> = [{ dir: trimmed, depth: 0 }];
   let visited = 0;
 
@@ -261,7 +269,7 @@ export async function discoverGitRepos(
           continue;
         }
       }
-      const realSub = safeRealpath(sub);
+      const realSub = canonicalPath(sub);
       if (visitedDirs.has(realSub)) continue;
       visitedDirs.add(realSub);
 
@@ -288,4 +296,31 @@ export async function discoverGitRepos(
 
   if (found.length === 0) return { repos: [], error: '目录下未发现 git 仓库' };
   return { repos: found };
+}
+
+export function cleanupClass(scan: RepoScan, b: BranchRaw, now: number): 'A' | 'B' | 'C' | undefined {
+  const wt = scan.worktrees.find(w => w.branch === b.name);
+  if (wt?.dirty) return 'C';
+  if (wt || b.isDefault || ['main', 'master'].includes(b.name) || !scan.worktrees.length ||
+      scan.worktrees.some(w => w.dirty !== 0 || w.prunable)) return;
+  if (b.merged) return 'A';
+  if (b.lastCommitAt > 0 && now - b.lastCommitAt > 14 * 86_400_000) return 'B';
+}
+
+/** One local ref transaction: a failed archive or moved head aborts the entire operation. */
+export async function cleanupBranch(exec: Exec, repo: string, name: string, head: string, tier: 'A' | 'B', now: number) {
+  const scan = await scanRepo(exec, repo, { now, dirtyCheck: true });
+  const branch = scan.branches.find(b => b.name === name);
+  const base = scan.branches.find(b => b.isDefault);
+  if (scan.error || !branch || !base || branch.head !== head || cleanupClass(scan, branch, now) !== tier ||
+      !/^[0-9a-f]{40,64}$/.test(head)) throw new Error('分支状态已变更、工作区不干净或仍被占用');
+  const check = await exec('git', ['-C', repo, 'merge-base', '--is-ancestor', head, base.head]);
+  if (check.code !== (tier === 'A' ? 0 : 1)) throw new Error('无法确认合并状态');
+  const archive = tier === 'B' ? 'archive/' + name + '-' + head.slice(0, 8) : undefined;
+  const lines = ['verify refs/heads/' + base.name + ' ' + base.head];
+  if (archive) lines.push('create refs/tags/' + archive + ' ' + head);
+  lines.push('delete refs/heads/' + name + ' ' + head);
+  const update = await exec('git', ['-C', repo, 'update-ref', '--no-deref', '--stdin'], { input: lines.join('\n') + '\n' });
+  if (update.code !== 0) throw new Error('本地引用变化或备份标签冲突，清理已取消');
+  return { deleted: name, archive };
 }

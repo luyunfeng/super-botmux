@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { BotRoleNote, BotRoleTier, DeckConfig } from '../types.js';
-import { loadConfig, saveConfig } from './config.js';
+import { loadConfig, updateConfig } from './config.js';
 import { formatAssistantLabel, resolveAssistantSpec, resolveFeishuDigestSpec } from './assistant.js';
 import { writeFileAtomic } from './paths.js';
 import { oneLine, truncate } from './text.js';
@@ -90,27 +90,28 @@ export function saveBotRole(
   patch: Partial<Pick<BotRoleNote, 'role' | 'tier' | 'summary' | 'dirNote'>>,
   now = Date.now(),
 ): BotRoleNote {
-  const cfg = loadConfig(deckHome);
-  const all = loadBotRoles(deckHome, cfg);
-  const prev = all[id] ?? { role: '', tier: 'project' as BotRoleTier, summary: '', updatedAt: 0 };
-  const tier = patch.tier && VALID_TIERS.has(patch.tier) ? patch.tier : prev.tier;
-  const next: BotRoleNote = {
-    role: patch.role !== undefined ? truncate(oneLine(patch.role), 32) : prev.role,
-    tier,
-    summary: patch.summary !== undefined ? truncate(oneLine(patch.summary), 200) : prev.summary,
-    ...(patch.dirNote !== undefined
-      ? (patch.dirNote.trim() ? { dirNote: truncate(oneLine(patch.dirNote), 120) } : {})
-      : (prev.dirNote ? { dirNote: prev.dirNote } : {})),
-    updatedAt: now,
-  };
-  all[id] = next;
-  cfg.botRoles = all;
-  saveConfig(deckHome, cfg);
+  const saved = updateConfig(deckHome, cfg => {
+    const all = loadBotRoles(deckHome, cfg);
+    const prev = all[id] ?? { role: '', tier: 'project' as BotRoleTier, summary: '', updatedAt: 0 };
+    const tier = patch.tier && VALID_TIERS.has(patch.tier) ? patch.tier : prev.tier;
+    const next: BotRoleNote = {
+      role: patch.role !== undefined ? truncate(oneLine(patch.role), 32) : prev.role,
+      tier,
+      summary: patch.summary !== undefined ? truncate(oneLine(patch.summary), 200) : prev.summary,
+      ...(patch.dirNote !== undefined
+        ? (patch.dirNote.trim() ? { dirNote: truncate(oneLine(patch.dirNote), 120) } : {})
+        : (prev.dirNote ? { dirNote: prev.dirNote } : {})),
+      updatedAt: now,
+    };
+    all[id] = next;
+    cfg.botRoles = all;
+    return cfg;
+  });
   const legacy = legacyBotRolesPath(deckHome);
   if (existsSync(legacy)) {
     try { rmSync(legacy, { force: true }); } catch { /* best effort cleanup */ }
   }
-  return next;
+  return saved.botRoles![id];
 }
 
 function inferDefaultRole(raw: {

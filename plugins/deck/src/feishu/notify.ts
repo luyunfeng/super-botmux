@@ -5,10 +5,12 @@ import { dirname } from 'node:path';
 import type {
   AgentView, DeckEvent, Notifier, NotifierDeps, TickResult,
 } from '../types.js';
+import { needsUser } from '../types.js';
+import { batchSlot } from '../core/attention-inbox.js';
 import { dayKey, inRanges, localMinutes } from '../core/time.js';
 import { loadPersonalActionsState, visiblePersonalActions } from '../core/personal-actions.js';
 import { loadHotMemory } from '../core/personal-memory.js';
-import { agentAlertCard, agentLabel, recapCard, storyCard } from './cards.js';
+import { inboxCard, agentAlertCard, agentLabel, recapCard, storyCard } from './cards.js';
 import type { RecapFns } from './index.js';
 
 export type NotifierOptions = NotifierDeps & { recap?: RecapFns };
@@ -66,20 +68,25 @@ export function isBackgroundTaskRunning(snippet: string | undefined): boolean {
 export function createNotifier(deps: NotifierOptions): Notifier {
   const now = () => (deps.now ?? Date.now)();
   let state: NotifyState | undefined;
-  let owner: string | undefined;
+  let owner: { profile: string; id: string } | undefined;
   let ownerFailureLogged = false;
+  let officeChain: Promise<void> = Promise.resolve();
+  const quietNow = () => {
+    const cfg = deps.config();
+    return inRanges(localMinutes(now(), cfg.timezone), ['12:00-14:00', '22:00-08:00', ...(cfg.notify.quietHours ?? [])]);
+  };
   let chain: Promise<void> = Promise.resolve();
   let recapFail: { day: string; count: number; lastAt: number } | undefined;
 
   async function resolveOwner(profile: string): Promise<string | undefined> {
     const configured = deps.config().notify.ownerOpenId;
     if (configured) return configured;
-    if (owner) return owner;
+    if (owner?.profile === profile) return owner.id;
     const r = await deps.exec('lark-cli', ['--profile', profile, 'auth', 'status', '--json'], { timeoutMs: 15000 });
     try {
       const id = (JSON.parse(r.stdout) as { identities?: { user?: { openId?: string } } }).identities?.user?.openId;
       if (r.code === 0 && id) {
-        owner = id;
+        owner = { profile, id };
         return id;
       }
     } catch { /* fall through */ }
@@ -91,11 +98,13 @@ export function createNotifier(deps: NotifierOptions): Notifier {
   }
 
   async function send(profile: string, openId: string, card: Record<string, unknown>, dedupe: string): Promise<boolean> {
+    if (quietNow() || !deps.config().notify.enabled || deps.config().notify.larkProfile !== profile) return false;
     const r = await deps.exec('lark-cli', [
-      '--profile', profile, 'im', '+messages-send', '--as', 'bot', '--user-id', openId,
-      '--msg-type', 'interactive', '--content', JSON.stringify(card),
-      '--idempotency-key', idempotencyKey(dedupe),
-    ], { timeoutMs: 20000 });
+      '--profile', profile, 'api', 'POST', '/open-apis/im/v1/messages', '--as', 'bot',
+      '--params', '{"receive_id_type":"open_id"}', '--data', '-',
+    ], { timeoutMs: 20000, input: JSON.stringify({
+      receive_id: openId, msg_type: 'interactive', content: JSON.stringify(card), uuid: idempotencyKey(dedupe),
+    }) });
     if (r.code !== 0) return false;
     try {
       const out = JSON.parse(r.stdout) as { ok?: unknown; code?: unknown };
@@ -114,7 +123,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
   function turnAgent(e: DeckEvent, result: TickResult): AgentView {
     const known = result.snapshot.agents.find(a => a.key === e.agent);
     if (known) return known;
-    return { key: e.agent ?? 'unknown', source: 'herdr', cli: e.agentLabel ?? 'agent', title: e.text, status: 'done' };
+    return { key: e.agent ?? 'unknown', source: e.source, cli: e.agentLabel ?? 'agent', title: e.text, status: 'done' };
   }
 
   async function run(result: TickResult): Promise<void> {
@@ -126,7 +135,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     const tz = cfg.timezone;
     state ??= loadState(deps.statePath);
     const st = state;
-    const quiet = inRanges(localMinutes(t, tz), n.quietHours);
+    const quiet = quietNow();
     let openId: string | undefined;
     const target = async () => (openId ??= await resolveOwner(profile));
     const record = (key: string) => {
@@ -135,12 +144,27 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     };
     const webUrl = deps.webUrl?.();
 
-    if (n.onBlocked) {
+    const inbox = result.snapshot.attentionInbox;
+    if (inbox && !quiet) {
+      for (const x of inbox.filter(x => x.priority === 'P0' && x.kind !== 'office').slice(0, 20)) {
+        if (x.kind === 'agent-blocked' && (!n.onBlocked || t - (x.since ?? x.firstSeen) < n.blockedAfterSec * 1000)) continue;
+        const key = 'immediate:' + x.correlationKey + ':' + (x.since ?? x.firstSeen);
+        if (st.sent[key]) continue;
+        const to = await target();
+        if (!to) return;
+        const agent = result.snapshot.agents.find(a => a.key === x.agent);
+        const card = agent && needsUser(agent.status)
+          ? agentAlertCard(agent, blockedExcerpt(agent.key, result), { now: t, headline: agentLabel(agent) + ' 卡住了', webUrl, template: 'red' })
+          : inboxCard([x]);
+        if (await send(profile, to, card, key)) record(key);
+      }
+    }
+    if (!inbox && n.onBlocked) {
       // Agents without a statusSince (already blocked when deck started) count from the first time we saw them.
       const blockedNow = new Set<string>();
       let seenChanged = false;
       for (const a of result.snapshot.agents) {
-        if (a.status !== 'blocked') continue;
+        if (!needsUser(a.status)) continue;
         blockedNow.add(a.key);
         if (!a.statusSince && st.blockedSeen[a.key] === undefined) {
           st.blockedSeen[a.key] = t;
@@ -154,7 +178,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
 
       if (!quiet) {
         for (const a of result.snapshot.agents) {
-          if (a.status !== 'blocked') continue;
+          if (!needsUser(a.status)) continue;
           const since = a.statusSince ?? st.blockedSeen[a.key];
           if (!since) continue;
           if (t - since < n.blockedAfterSec * 1000) continue;
@@ -163,18 +187,14 @@ export function createNotifier(deps: NotifierOptions): Notifier {
           const to = await target();
           if (!to) return;
           const excerpt = blockedExcerpt(a.key, result);
-          let summary: string | undefined;
-          if (deps.summarize && excerpt?.trim()) {
-            try { summary = await deps.summarize({ agent: a, status: 'blocked', excerpt }); } catch { summary = undefined; }
-          }
-          const card = agentAlertCard(a, excerpt, { now: t, headline: `${agentLabel(a)} 卡住了`, webUrl, summary, template: 'red' });
+          const card = agentAlertCard(a, excerpt, { now: t, headline: `${agentLabel(a)} 卡住了`, webUrl, template: 'red' });
           if (await send(profile, to, card, key)) record(key);
         }
       }
     }
 
     if (!quiet && n.onTurnDone) {
-      const turns = result.newEvents.filter(e => e.kind === 'agent.turn').slice(0, MAX_TURN_CARDS);
+      const turns = result.newEvents.filter(e => e.kind === 'agent.turn' && (deps.registry?.get(e.source)?.capabilities.notifyOnTurnDone ?? false)).slice(0, MAX_TURN_CARDS);
       for (const e of turns) {
         if (isBackgroundTaskRunning(e.detail)) continue;
         const key = `turn:${e.id}`;
@@ -182,18 +202,14 @@ export function createNotifier(deps: NotifierOptions): Notifier {
         const to = await target();
         if (!to) return;
         const a = turnAgent(e, result);
-        let summary: string | undefined;
-        if (deps.summarize && e.detail?.trim()) {
-          try { summary = await deps.summarize({ agent: a, status: 'done', excerpt: e.detail }); } catch { summary = undefined; }
-        }
-        const card = agentAlertCard(a, e.detail, { now: t, headline: `✅ ${agentLabel(a)} 已完成`, webUrl, summary, template: 'green' });
+        const card = agentAlertCard(a, e.detail, { now: t, headline: `✅ ${agentLabel(a)} 完成一轮`, webUrl, template: 'green' });
         if (await send(profile, to, card, key)) record(key);
       }
     }
 
     const at = /^(\d{1,2}):(\d{2})$/.exec(n.dailyRecapAt ?? '');
     const today = dayKey(t, tz);
-    if (at && st.recapDay !== today && localMinutes(t, tz) >= Number(at[1]) * 60 + Number(at[2])) {
+    if (!quiet && at && st.recapDay !== today && localMinutes(t, tz) >= Number(at[1]) * 60 + Number(at[2])) {
       if (recapFail?.day !== today) recapFail = undefined;
       const backedOff = recapFail && (recapFail.count >= RECAP_MAX_FAILURES || t - recapFail.lastAt < RECAP_RETRY_MS);
       if (backedOff) return;
@@ -224,8 +240,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     const force = opts?.force === true;
     if (!force && n.onPersonalTriage === false) return false;
     const t = now();
-    const tz = cfg.timezone;
-    if (!force && inRanges(localMinutes(t, tz), n.quietHours)) return false;
+    if (quietNow() || (!force && !batchSlot(t, cfg.timezone))) return false;
 
     const actionsState = loadPersonalActionsState(deps.store.home);
     const { active, dismissed } = visiblePersonalActions(actionsState);
@@ -244,8 +259,8 @@ export function createNotifier(deps: NotifierOptions): Notifier {
     const existing = new Set(hot.entries.map(x => x.trim()));
     const suggestions = (actionsState.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
     const headline = force
-      ? `✨ 豆姐故事线 & 待处理（${active.length} 项）`
-      : `📌 豆姐巡检：新增 ${unseenImportant.length} 项重点待处理（共 ${active.length} 项）`;
+      ? `✨ ${cfg.assistantName || "助手"}故事线 & 待处理（${active.length} 项）`
+      : `📌 ${cfg.assistantName || "助手"}巡检：新增 ${unseenImportant.length} 项重点待处理（共 ${active.length} 项）`;
     const card = storyCard(
       {
         storyline: actionsState.storyline ?? [],
@@ -255,7 +270,7 @@ export function createNotifier(deps: NotifierOptions): Notifier {
         updatedAt: actionsState.updatedAt,
         engine: actionsState.engine,
       },
-      { now: t, webUrl: deps.webUrl?.(), headline },
+      { now: t, webUrl: deps.webUrl?.(), assistantName: cfg.assistantName, headline },
     );
     const dedupe = force
       ? `pa-force:${t}`
@@ -275,12 +290,36 @@ export function createNotifier(deps: NotifierOptions): Notifier {
       });
       return chain;
     },
+    onOfficeTick(result) {
+      officeChain = officeChain.then(async () => {
+        const { notify: n, timezone } = deps.config();
+        if (!n.enabled || !n.larkProfile || quietNow()) return;
+        const t = now(), slot = batchSlot(t, timezone);
+        const st = state ??= loadState(deps.statePath);
+        const inbox = result.snapshot.attentionInbox ?? [];
+        const allowed = inbox.filter(x => x.kind !== 'office' || n.onPersonalTriage !== false);
+        const batches = allowed.filter(x => x.priority === 'P0' && x.kind === 'office').map(x => [x]);
+        if (slot && !st.sent['batch:' + slot]) batches.push(allowed.filter(x => x.priority === 'P1'));
+        for (const items of batches) {
+          if (!items.length) continue;
+          const x = items[0];
+          const key = x.priority === 'P0' ? 'immediate:' + x.correlationKey + ':' + (x.since ?? x.firstSeen) : 'batch:' + slot;
+          if (st.sent[key]) continue;
+          const to = await resolveOwner(n.larkProfile);
+          if (to && await send(n.larkProfile, to, inboxCard(items), key)) {
+            st.sent[key] = t;
+            saveState(deps.statePath, st, t);
+          }
+        }
+      }).catch(err => console.error('[deck] 关注队列发送失败', err));
+      return officeChain;
+    },
     notifyPersonalTriage(opts) {
       let ok = false;
-      chain = chain.then(async () => { ok = await pushPersonalTriage(opts); }).catch(err => {
+      officeChain = officeChain.then(async () => { ok = await pushPersonalTriage(opts); }).catch(err => {
         console.error('[deck] 故事线推卡失败：', err instanceof Error ? err.message : err);
       });
-      return chain.then(() => ok);
+      return officeChain.then(() => ok);
     },
   };
 }

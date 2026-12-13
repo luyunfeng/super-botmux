@@ -86,7 +86,7 @@ describe('agent summaries & feishu adopt ordering', () => {
 
     const card = agentsCard({
       at: 600, cards: [], agents: sorted, branches: [], repos: [], attention: [],
-      counts: { inbox: 0, todo: 0, doing: 0, review: 0, done: 0, dropped: 0 }, quip: '', health: { herdr: 'ok', botmux: 'ok', git: 'ok', errors: [] },
+      counts: { inbox: 0, todo: 0, doing: 0, review: 0, done: 0, dropped: 0 }, quip: '', health: { herdr: 'ok', botmux: 'ok', git: 'ok' },
     } as DeckSnapshot, 0, 600);
     const json = JSON.stringify(card);
     expect(json).toContain('二期评测打分');
@@ -105,7 +105,7 @@ describe('default assistant config & runner', () => {
     expect(resolveAssistantSpec(offCfg)).toBeUndefined();
 
     const claudeCfg = setConfigValue(setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'claude'), 'assistant.model', 'haiku');
-    expect(resolveAssistantSpec(claudeCfg)).toEqual({ cli: 'claude', model: 'haiku', effort: 'high' });
+    expect(resolveAssistantSpec(claudeCfg)).toEqual({ cli: 'claude', model: 'haiku' });
     expect(buildAssistantCommand({ cli: 'claude', model: 'haiku' }, '总结一下', n => `/bin/${n}`)).toEqual({
       bin: '/bin/claude',
       args: ['-p', '总结一下', '--no-session-persistence', '--output-format', 'text', '--model', 'haiku'],
@@ -127,7 +127,7 @@ describe('default assistant config & runner', () => {
     const medCfg = setConfigValue(DEFAULT_CONFIG, 'feishuDigest.effort', 'medium');
     expect(resolveFeishuDigestSpec(medCfg)).toEqual({ cli: 'doubao', model: '5', effort: 'medium' });
 
-    expect(() => setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'vim')).toThrow();
+    expect(() => setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'vim; echo')).toThrow();
     expect(() => setConfigValue(DEFAULT_CONFIG, 'feishuDigest.cli', 'vim')).toThrow();
     expect(() => setConfigValue(DEFAULT_CONFIG, 'feishuDigest.effort', 'ultra')).toThrow();
   });
@@ -155,7 +155,7 @@ describe('default assistant config & runner', () => {
         cmd: '/opt/doubao',
         args: ['-p', '-', '--model', '5', '--effort', 'high', '-C', '/tmp'],
         env: { DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
-        input: '归纳',
+        input: expect.stringMatching(/doujie.*env_id: vm[\s\S]*归纳$/),
       },
     ]);
   });
@@ -168,4 +168,25 @@ describe('default assistant config & runner', () => {
     expect(rankAdoptBots(bots, 'antigravity', { cwd: '/data00/home/u/code-work/app-repo' })).toEqual(['dev-coder', 'ops-boss']);
     expect(rankAdoptBots(bots, 'antigravity', { cwd: '/data00/home/u/botmux-boss' })).toEqual(['ops-boss', 'dev-coder']);
   });
+});
+
+it('keeps Feishu cloud routing independent of custom summary and runner choices', async () => {
+  const cfg = setConfigValue(setConfigValue(setConfigValue(DEFAULT_CONFIG, 'assistant.cli', 'team-ai'),
+    'assistant.model', 'team/model'), 'assistant.effort', 'thorough');
+  const calls: unknown[] = [];
+  const exec: Exec = async (bin, args, opts) => {
+    calls.push({ bin, args, input: opts?.input });
+    return { code: 0, stdout: 'ok', stderr: '' };
+  };
+  const opts = { resolveBin: (n: string) => n };
+  await runAssistantPrompt(exec, cfg, '进度', opts);
+  await runFeishuDigestPrompt(exec, cfg, '私聊', opts);
+  await runFeishuDigestPrompt(exec, setConfigValue(cfg, 'feishuDigest.enabled', 'false'), '私聊', opts);
+  await runAssistantPrompt(exec, setConfigValue(cfg, 'assistant.enabled', 'false'), '进度', opts);
+  expect(calls).toEqual([
+    { bin: 'team-ai', args: ['-p', '进度', '--model', 'team/model', '--effort', 'thorough'] },
+    expect.objectContaining({ bin: 'doubao', input: expect.stringMatching(/doujie.*env_id: vm[\s\S]*私聊$/) }),
+  ]);
+  expect(buildAssistantCommand({ cli: 'claude', effort: 'max' }, 'q').args).toContain('--effort');
+  expect(buildAssistantCommand({ cli: 'codex', effort: 'xhigh' }, 'q').args).toContain('model_reasoning_effort="xhigh"');
 });

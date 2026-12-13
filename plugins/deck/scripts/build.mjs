@@ -1,6 +1,6 @@
 // Build the deck plugin into dist/. Run from anywhere: node plugins/deck/scripts/build.mjs [--no-typecheck]
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -85,13 +85,16 @@ async function main() {
   });
   writeJson('card-actions/index.json', { schemaVersion: 1, endpoint: '/botmux/card-actions/v1', actionPrefixes: ['deck.'] });
 
-  const page = join(pluginDir, 'src/web/index.html');
-  if (existsSync(page)) {
-    mkdirSync(join(dist, 'web'), { recursive: true });
-    cpSync(page, join(dist, 'web/index.html'));
-  } else {
-    console.warn('警告：跳过 src/web/index.html（文件还不存在）');
-  }
+  mkdirSync(join(dist, 'web'), { recursive: true });
+  cpSync(join(pluginDir, 'src/web/index.html'), join(dist, 'web/index.html'));
+  // Keep both the directly opened source page and the packaged page usable offline.
+  const architecture = join(pluginDir, 'src/web/architecture.html');
+  const source = readFileSync(architecture, 'utf8');
+  const metadata = JSON.parse(readFileSync(join(pluginDir, 'src/core/architecture-data.json'), 'utf8'));
+  const offline = JSON.stringify(metadata).replaceAll('<', '\\u003c');
+  const html = source.replace(/(<script type="application\/json" id="baseline">)[\s\S]*?(<\/script>)/,
+    (_, start, end) => start + offline + end);
+  writeFileSync(join(dist, 'web/architecture.html'), html);
   cpSync(join(pluginDir, 'skills'), join(dist, 'skills'), { recursive: true });
 
   console.log(`构建完成：${built.length} 个入口${skipped.length ? `，跳过 ${skipped.length} 个` : ''}`);

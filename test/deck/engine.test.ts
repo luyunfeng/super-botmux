@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createStore } from '../../plugins/deck/src/core/store.js';
 import { createExec } from '../../plugins/deck/src/core/exec.js';
-import { botmuxSessionVisible, createEngine, displayTitle } from '../../plugins/deck/src/engine/reconcile.js';
+import { botmuxSessionVisible } from '../../plugins/deck/src/adapters/botmux.js';
+import { createRegistry } from '../../plugins/deck/src/adapters/registry.js';
+import { displayTitle } from '../../plugins/deck/src/adapters/herdr.js';
+import { createEngine } from '../../plugins/deck/src/engine/reconcile.js';
 import type {
   Actor, AgentStatus, Card, CardPatch, DeckConfig, DeckEvent, EventQuery, Exec, HerdrAgentRaw,
   HerdrClient, NewCard, NewDeckEvent, Store,
@@ -28,7 +31,7 @@ function fakeStore(clock: () => number) {
   const events: DeckEvent[] = [];
   let seq = 0;
   const store: Store = {
-    home: '/fake',
+    home: root,
     listCards: filter => [...cards.values()].filter(c => !filter?.status || filter.status.includes(c.status)),
     getCard: id => cards.get(id),
     createCard(input: NewCard) {
@@ -112,7 +115,7 @@ function setup(opts: { botmux?: (args: string[]) => string } = {}) {
     ? (cmd, args, o) => (cmd === '/bin/botmux' ? Promise.resolve({ code: 0, stdout: opts.botmux!(args), stderr: '' }) : realExec(cmd, args, o))
     : realExec;
   const make = () =>
-    createEngine({ store: fs.store, config: () => config(), exec, herdr: h.client, statePath, now: clock, botmuxBin: opts.botmux ? '/bin/botmux' : undefined });
+    createEngine({ store: fs.store, config: () => config(), exec, statePath, now: clock, registry: createRegistry({ exec, herdr: h.client, herdrIntervalMs: 0, botmuxBin: opts.botmux ? '/bin/botmux' : undefined }) });
   return { ...fs, h, make, statePath };
 }
 
@@ -227,6 +230,7 @@ describe('engine lifecycle events', () => {
     turn = 'idle';
     expect((await engine.tick()).newEvents).toEqual([]);
     expect((await engine.tick()).newEvents).toEqual([]);
+    now += 30_000;
     const r = await engine.tick();
     expect(r.newEvents).toEqual([expect.objectContaining({ kind: 'session.turn', source: 'botmux', data: { url: 'https://t/1' } })]);
   });
@@ -287,7 +291,7 @@ describe('engine auto-move uses the real store', () => {
     mkdirSync(join(home, 'state'), { recursive: true });
     const store = createStore({ home, tz: TZ, now: () => now });
     const h = fakeHerdr();
-    const engine = createEngine({ store, config: () => config(), exec: realExec, herdr: h.client, statePath: join(home, 'state', 'scan.json'), now: () => now });
+    const engine = createEngine({ store, config: () => config(), exec: realExec, registry: createRegistry({ herdrIntervalMs: 0, herdr: h.client }), statePath: join(home, 'state', 'scan.json'), now: () => now });
     return { store, h, engine };
   }
 
@@ -396,9 +400,9 @@ describe('engine cards and attention', () => {
     writeFileSync(botsPath, JSON.stringify([{ name: '小A', cliId: 'claude-code', defaultWorkingDir: repo, secret: 'x' }]));
     const t = setup();
     t.h.state.agents = [agent('idle')];
-    const engine = createEngine({ store: t.store, config: () => config(), exec: realExec, herdr: t.h.client, statePath: t.statePath, botsJsonPath: botsPath, now: () => now });
+    const engine = createEngine({ store: t.store, config: () => config(), exec: realExec, registry: createRegistry({ herdr: t.h.client, botsJsonPath: botsPath }), statePath: t.statePath, now: () => now });
     const r = await engine.tick();
-    expect(r.snapshot.agents[0].adoptHint).toEqual({ bots: ['小A'], command: '/adopt w1:p1' });
+    expect(r.snapshot.agents[0].adoptHint).toEqual({ bots: ['小A'], command: '/adopt w1:p1', cli: 'claude-code' });
     expect(JSON.stringify(r.snapshot)).not.toContain('"secret"');
   });
 });
@@ -453,7 +457,7 @@ describe('engine git', () => {
     let failMerged = false;
     const flaky: Exec = (cmd, args, o) =>
       failMerged && args.includes('--merged') ? Promise.resolve({ code: -1, stdout: '', stderr: 'timeout' }) : realExec(cmd, args, o);
-    const engine = createEngine({ store: t.store, config: () => config(), exec: flaky, herdr: t.h.client, statePath: t.statePath, now: () => now });
+    const engine = createEngine({ store: t.store, config: () => config(), exec: flaky, registry: createRegistry({ herdr: t.h.client }), statePath: t.statePath, now: () => now });
     await engine.tick({ git: true });
     for (let i = 0; i < 2; i++) {
       failMerged = true;
@@ -564,6 +568,7 @@ describe('engine botmux sessions', () => {
     turn = 'idle';
     await engine.tick();
     await engine.tick();
+    now += 30_000;
     const r = await engine.tick();
     expect(r.newEvents[0]).toMatchObject({ kind: 'session.turn', text: '小A 完成一轮：做完了' });
   });
@@ -615,7 +620,7 @@ describe('engine custom watch directories and worktree agents', () => {
       store: fs.store,
       config: () => cfg,
       exec: realExec,
-      herdr: h.client,
+      registry: createRegistry({ herdr: h.client }),
       statePath: join(root, 'state-ws.json'),
       now: clock,
     });
@@ -642,4 +647,134 @@ describe('engine custom watch directories and worktree agents', () => {
     const rescanned = await engine.tick({ git: true });
     expect(rescanned.snapshot.repos.filter(r => !r.error).map(r => r.path).sort()).toEqual([repo, repoB, repoC].sort());
   });
+});
+
+it('merges Orca and Herdr while a missing Herdr backs off and recovers', async () => {
+  const t = setup();
+  let polls = 0;
+  let status: AgentStatus = 'working';
+  let itemStatus = 'working';
+  const engine = createEngine({
+    store: t.store, statePath: t.statePath, config: () => config(), exec: realExec, now: () => now,
+    registry: createRegistry({ herdr: { ...t.h.client, async listAgents() {
+      polls++;
+      if (polls === 2) throw new Error('no herdr server is running at /tmp/herdr.sock');
+      return [agent('idle')];
+    } },
+    orca: {
+      async createWorktree() { throw new Error('unexpected worktree'); },
+      async scanWorkspaces() { return {agents: [{key: 'orca:1', source: 'orca', cli: 'codex', title: 'task', status}], localDirs: []}; },
+      async listItems() { return [{id: 'item', status: itemStatus, title: 'review', bot: 'bot'}]; },
+      async readScreen() { return ''; }, async prompt() {}, async launch() { return undefined; },
+    } }),
+  });
+  expect((await engine.tick()).snapshot.agents.map(a => a.source)).toEqual(['orca', 'herdr']);
+  now += 20_000;
+  status = 'blocked';
+  expect((await engine.tick()).newEvents).toMatchObject([{source: 'orca', kind: 'agent.blocked'}]);
+  expect(polls).toBe(1);
+  now += 80_000;
+  itemStatus = 'needs_you';
+  const down = await engine.tick();
+  expect(down.snapshot.health).toMatchObject({herdr: 'absent', orca: 'ok'});
+  expect(down.newEvents).toMatchObject([{source: 'orca', kind: 'orca.item'}]);
+  expect(down.snapshot.attention.some(a => a.id === 'orca-item:item')).toBe(true);
+  now += 90_000;
+  await engine.tick();
+  expect(polls).toBe(2);
+  now += 90_000;
+  expect((await engine.tick()).snapshot.health.herdr).toBe('ok');
+  expect(polls).toBe(3);
+});
+
+it('reconciles a registered read-only entry while another scan is still pending', async () => {
+  const { EntryRegistry } = await import('../../plugins/deck/src/adapters/registry.js');
+  const t = setup();
+  let finish!: () => void;
+  let pendingScans = 0;
+  let status: AgentStatus = 'working';
+  const registry = new EntryRegistry([
+    {
+      id: 'slow', label: 'Slow', keyPrefix: 'slow:', dispatchKinds: [], capabilities: { scanAgents: true, notifyOnTurnDone: false },
+      intervalMs: 1_000, maxBackoffMs: 30_000,
+      async scanAgents() {
+        pendingScans++;
+        await new Promise<void>(resolve => { finish = resolve; });
+        return { agents: [] };
+      },
+    },
+    {
+      id: 'mock-entry', label: 'Test', keyPrefix: 'mock-entry:', dispatchKinds: [], intervalMs: 1_000, maxBackoffMs: 30_000,
+      capabilities: { scanAgents: true, readScreen: true, sendKeys: true, focus: true, notifyOnTurnDone: false },
+      async scanAgents() {
+        return { agents: [{ key: 'mock-entry:a', source: 'mock-entry', cli: 'mock', title: 'work', status }] };
+      },
+      async readScreen() { throw new Error('address required'); },
+    },
+  ]);
+  const engine = createEngine({ registry, store: t.store, config: () => config(), statePath: t.statePath, exec: realExec, now: () => now });
+  const first = await engine.tick();
+  expect(first.snapshot.agents[0].capabilities?.readScreen).toBeFalsy();
+  expect(first.snapshot.agents[0].capabilities?.focus).toBeFalsy();
+  expect(first.snapshot.agents[0].capabilities?.sendKeys).toBeFalsy();
+  now += 1_000;
+  status = 'blocked';
+  const blocked = await engine.tick();
+  expect(blocked.newEvents).toMatchObject([{ kind: 'agent.blocked', source: 'mock-entry' }]);
+  now += 1_000;
+  status = 'needs_you';
+  const equivalent = await engine.tick();
+  expect(equivalent.newEvents).toEqual([]);
+  expect(equivalent.snapshot.agents[0].statusSince).toBe(blocked.snapshot.agents[0].statusSince);
+  now += 1_000;
+  status = 'done';
+  expect((await engine.tick()).snapshot.attention).toEqual([]);
+  expect(pendingScans).toBe(1);
+  finish();
+});
+
+it('journals a new blocked pane with its excerpt and folds the adopted pane', async () => {
+  const t = setup();
+  const engine = t.make();
+  await engine.tick();
+  t.h.state.agents = [agent('blocked')];
+  t.h.state.screen = '● choose A';
+  expect((await engine.tick()).newEvents).toContainEqual(expect.objectContaining({ kind: 'agent.blocked', detail: '● choose A' }));
+  let turn = 'working';
+  const adopted = setup({ botmux: () => JSON.stringify({ daemons: [{ sessions: [{
+    identity: {sessionId: 's'}, backend: { adopted: true, sessionName: 'w1:p1' }, cli: {id:'claude-code'}, turn, workingDirectory: repo,
+  }] }] }) });
+  adopted.h.state.agents = [agent('working')];
+  const e = adopted.make();
+  expect((await e.tick()).snapshot.agents).toMatchObject([{key:'botmux:s', adopted:true}]);
+  now += 31_000;
+  turn = 'idle';
+  adopted.h.state.agents = [agent('done')];
+  expect((await e.tick()).newEvents.map(x => x.kind)).toEqual(['session.turn']);
+});
+
+it('counts short completed Orca turns, folds workers, tolerates empty items and survives restart', async () => {
+  const { createOrcaClient } = await import('../../plugins/deck/src/scan/orca.js');
+  const t = setup();
+  let answer = 'a', item = 'active';
+  const orca = createOrcaClient(async (_, args) => {
+    const result = args[0] === 'worktree' ? {worktrees:[{path:repo, agents:[
+      {paneKey:'a',orcaSessionId:'1',state:'idle',updatedAt:now,lastAssistantMessage:answer},
+      {paneKey:'b',parentPaneKey:'a',state:'done'},
+    ]}]} : args[1] === 'list' ? {bots:[{name:'test'}]} : {items:item ? [{uid:'x',title:'review',status:item}] : []};
+    return {code:0,stdout:JSON.stringify({ok:true,result}),stderr:''};
+  });
+  const make = () => createEngine({ registry:createRegistry({orca}), exec:realExec, config:()=>config(), store:t.store, statePath:t.statePath, now:()=>now });
+  const engine = make();
+  expect((await engine.tick()).snapshot.agents).toMatchObject([{key:'orca:1',workerCount:1}]);
+  now += 61_000;
+  answer = 'b'; item = '';
+  expect((await engine.tick()).newEvents.map(x => x.kind)).toEqual(['agent.turn']);
+  now += 61_000;
+  item = 'active';
+  expect((await engine.tick()).newEvents).toEqual([]);
+  expect((await make().tick()).newEvents).toEqual([]);
+  now += 61_000;
+  item = 'needs_you';
+  expect((await make().tick()).newEvents).toMatchObject([{kind:'orca.item'}]);
 });

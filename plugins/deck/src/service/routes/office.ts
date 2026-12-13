@@ -1,0 +1,415 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { DeckServerOptions } from '../server.js';
+import { HttpError, isStr, readJson, sendJson } from './http.js';
+import type { PersonalFeishuSnapshot } from '../../scan/feishu-personal.js';
+import {
+  buildFallbackPersonalActions, reconcilePersonalReplies,
+  dismissMemorySuggestion,
+  dismissPersonalAction,
+  loadPersonalActionsState,
+  restorePersonalAction,
+  saveTriagedPersonalActions,
+  visiblePersonalActions,
+  type DevStoryContext,
+  type PersonalActionItem,
+  type PersonalStoryEntry,
+} from '../../core/personal-actions.js';
+import {
+  addHotMemory,
+  archiveHotMemory,
+  deleteHotMemory,
+  discoverRepoMemories,
+  listArchiveWeeks,
+  loadHotMemory,
+  readArchiveWeek,
+  searchArchiveMemory,
+  searchRepoMemories,
+  updateHotMemory,
+} from '../../core/personal-memory.js';
+import {
+  DEFAULT_DOC_TAGS,
+  deleteDocMemoryItem,
+  loadDocMemory,
+  mergeScannedDocs,
+  patchDocMemoryItem,
+  queryDocMemory,
+} from '../../core/doc-memory.js';
+export function createOfficeRoutes(opts: DeckServerOptions, now: () => number) {
+  // ── Personal Feishu cache & proactive doubao triage (5 min fetch / 30 min patrol) ──
+  const PERSONAL_TTL_MS = 5 * 60_000;
+  const TRIAGE_PATROL_MS = 30 * 60_000;
+  let personalCache: PersonalFeishuSnapshot | undefined;
+  let personalInflight: Promise<PersonalFeishuSnapshot | undefined> | undefined;
+  let triageInflight: Promise<void> | undefined;
+
+  const actionsPayload = () => {
+    const st = loadPersonalActionsState(opts.deckHome);
+    const { active, dismissed } = visiblePersonalActions(st);
+    return {
+      active,
+      dismissed,
+      storyline: st.storyline ?? [],
+      memorySuggestions: st.memorySuggestions ?? [],
+      updatedAt: st.updatedAt,
+      engine: st.engine,
+      running: Boolean(triageInflight),
+    };
+  };
+
+  const trackedRepoRoots = (): string[] => {
+    const roots = new Set<string>();
+    for (const p of opts.loadConfig().repos ?? []) if (p) roots.add(p);
+    for (const r of opts.engine.current()?.repos ?? []) if (r.path) roots.add(r.path);
+    return [...roots];
+  };
+
+  const memoryPayload = () => {
+    const hot = loadHotMemory(opts.deckHome);
+    const archives = listArchiveWeeks(opts.deckHome);
+    const repoMemories = discoverRepoMemories(trackedRepoRoots(), 25);
+    const st = loadPersonalActionsState(opts.deckHome);
+    const existing = new Set(hot.entries.map(x => x.trim()));
+    const suggestions = (st.memorySuggestions ?? []).filter(x => !existing.has(x.trim()));
+    return { ...hot, archives, repoMemories, suggestions };
+  };
+
+  const reconcileDebts = (snap: PersonalFeishuSnapshot, items: PersonalActionItem[]) => {
+    const prev = loadPersonalActionsState(opts.deckHome);
+    const open = prev.items.filter(x => x.source === 'promise-debt' && x.status !== 'resolved' &&
+      !items.some(y => y.groupKey === x.groupKey));
+    return [...items, ...reconcilePersonalReplies(snap, open).filter(x => open.some(y => x.id === y.id))];
+  };
+
+  const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
+    if (!opts.fetchPersonal) return Promise.resolve(undefined);
+    const fresh = personalCache && now() - personalCache.at < PERSONAL_TTL_MS;
+    if (!force && fresh) return Promise.resolve(personalCache);
+    if (!personalInflight) {
+      const prevDigest = personalCache?.digest;
+      personalInflight = opts.fetchPersonal()
+        .then(snap => {
+          if (prevDigest && !snap.digest) snap.digest = prevDigest;
+          personalCache = snap;
+          // Persist direct replies before waiting on optional language-model triage.
+          const st = loadPersonalActionsState(opts.deckHome);
+          const current = buildFallbackPersonalActions(snap, now());
+          const preserved = st.items.filter(x => x.source !== 'promise-debt' &&
+            (!x.groupKey || snap.gaps.length || x.status === 'resolved') &&
+            (x.status !== 'resolved' || now() - x.createdAt < 3 * 86400000) &&
+            !current.some(y => x.id === y.id || (x.groupKey && y.groupKey === x.groupKey)));
+          saveTriagedPersonalActions(opts.deckHome, reconcileDebts(snap, [...current, ...preserved]), st.engine ?? '快速初筛', now());
+          return snap;
+        })
+        .catch(err => {
+          console.error('[deck] personal feishu scan failed:', (err as Error).message);
+          return personalCache;
+        })
+        .finally(() => { personalInflight = undefined; });
+    }
+    if (!force && personalCache) return Promise.resolve(personalCache);
+    return personalInflight;
+  };
+
+  const runPersonalTriage = async (forceFetch = false, triageOpts?: { notifyForce?: boolean }): Promise<void> => {
+    if (!opts.fetchPersonal) return;
+    if (triageInflight) return triageInflight;
+    triageInflight = (async () => {
+      const snap = await loadPersonal(forceFetch);
+      if (!snap) return;
+      let devCtx: DevStoryContext | undefined;
+      try {
+        const deckSnap = opts.engine.current();
+        if (deckSnap) {
+          devCtx = {
+            agents: deckSnap.agents.slice(0, 8).map(a => ({
+              title: a.summary?.title || a.name || a.title,
+              ...(a.summary?.brief ? { brief: a.summary.brief } : {}),
+              ...(a.repo ? { repo: a.repo.split('/').pop() } : {}),
+              ...(a.branch ? { branch: a.branch } : {}),
+              status: a.status,
+            })),
+            recentCommits: deckSnap.branches
+              .filter(b => b.subject)
+              .sort((a, b) => b.lastCommitAt - a.lastCommitAt)
+              .slice(0, 8)
+              .map(b => `${b.repoName}@${b.name}: ${b.subject}`),
+          };
+        }
+      } catch { /* best effort dev context */ }
+      let triaged: { digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; memorySuggestions?: string[]; engine?: string } | undefined;
+      if (opts.triagePersonal) {
+        try { triaged = await opts.triagePersonal(snap, devCtx); } catch (err) {
+          console.error('[deck] personal triage failed:', (err as Error).message);
+        }
+      }
+      if (personalCache && snap.at < personalCache.at) return;
+      const items = [...(triaged?.items ?? [])];
+      for (const x of buildFallbackPersonalActions(snap, now())) {
+        if (!items.some(y => y.id === x.id || (x.groupKey && x.groupKey === y.groupKey))) items.push(x);
+      }
+      const engine = triaged?.engine ?? '规则兜底';
+      saveTriagedPersonalActions(opts.deckHome, reconcileDebts(snap, items), engine, now(), triaged?.storyline, triaged?.memorySuggestions);
+      if (triaged?.digest && personalCache) {
+        personalCache.digest = { text: triaged.digest, updatedAt: now() };
+      }
+      if (triageOpts?.notifyForce && opts.notifier?.notifyPersonalTriage) {
+        void opts.notifier.notifyPersonalTriage({ force: Boolean(triageOpts?.notifyForce) });
+      }
+    })().finally(() => { triageInflight = undefined; });
+    return triageInflight;
+  };
+
+  let docSyncInflight: Promise<{ added: number; updated: number; error?: string }> | undefined;
+  const DOC_SYNC_PATROL_MS = 15 * 60_000;
+  const runDocSync = (syncOpts?: { since?: string; maxPages?: number }): Promise<{ added: number; updated: number; error?: string }> => {
+    if (!opts.fetchRecentDocs) return Promise.resolve({ added: 0, updated: 0, error: '未启用飞书文档同步' });
+    if (docSyncInflight) return docSyncInflight;
+    docSyncInflight = (async () => {
+      try {
+        const res = await opts.fetchRecentDocs!(syncOpts);
+        if (res.error && res.docs.length === 0) {
+          mergeScannedDocs(opts.deckHome, [], { now: now(), markSynced: false, syncError: res.error });
+          return { added: 0, updated: 0, error: res.error };
+        }
+        const merged = mergeScannedDocs(opts.deckHome, res.docs, {
+          now: now(),
+          markSynced: true,
+          syncError: res.error,
+        });
+        return { added: merged.added, updated: merged.updated, ...(res.error ? { error: res.error } : {}) };
+      } catch (err) {
+        const msg = (err as Error).message || '文档同步失败';
+        mergeScannedDocs(opts.deckHome, [], { now: now(), markSynced: false, syncError: msg });
+        return { added: 0, updated: 0, error: msg };
+      }
+    })().finally(() => { docSyncInflight = undefined; });
+    return docSyncInflight;
+  };
+
+  const docsPayload = (filter: { q?: string; tag?: string; scope?: 'all' | 'mine' | 'external' | 'pinned'; limit?: number } = {}) => {
+    const state = loadDocMemory(opts.deckHome);
+    const result = queryDocMemory(state, filter);
+    return {
+      items: result.items,
+      total: result.total,
+      allCount: state.items.length,
+      tags: result.tags,
+      defaultTags: [...(opts.loadConfig().docRules ?? []).map(r => r.tag), ...DEFAULT_DOC_TAGS],
+      lastSyncedAt: state.lastSyncedAt ?? null,
+      lastSyncError: state.lastSyncError ?? null,
+      syncing: Boolean(docSyncInflight),
+      canSync: Boolean(opts.fetchRecentDocs),
+    };
+  };
+
+
+  async function officeApi(req: IncomingMessage, res: ServerResponse, method: string, path: string, q: URLSearchParams) {
+    let m: RegExpExecArray | null;
+    if (method === 'GET' && path === '/api/docs') {
+      const scopeRaw = (q.get('scope') ?? 'all').trim();
+      const scope = (scopeRaw === 'mine' || scopeRaw === 'external' || scopeRaw === 'pinned') ? scopeRaw : 'all';
+      const limit = Number(q.get('limit')) || 200;
+      return sendJson(res, 200, {
+        ok: true,
+        ...docsPayload({ q: q.get('q') ?? undefined, tag: q.get('tag') ?? undefined, scope, limit }),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/docs/sync') {
+      if (!opts.fetchRecentDocs) throw new HttpError(503, 'docs_sync_unavailable', '未启用飞书文档同步');
+      const body = await readJson(req);
+      const since = isStr(body.since) && /^\d+[dmy]$/.test(body.since.trim()) ? body.since.trim() : '30d';
+      const maxPages = typeof body.maxPages === 'number' && Number.isFinite(body.maxPages) ? Math.max(1, Math.min(5, Math.floor(body.maxPages))) : 3;
+      const syncRes = await runDocSync({ since, maxPages });
+      if (syncRes.error && syncRes.added === 0 && syncRes.updated === 0) {
+        throw new HttpError(502, 'docs_sync_failed', syncRes.error);
+      }
+      return sendJson(res, 200, { ok: true, sync: syncRes, ...docsPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/docs') {
+      const body = await readJson(req);
+      const urlRaw = isStr(body.url) ? body.url.trim() : '';
+      if (!urlRaw || !/^https?:\/\//i.test(urlRaw)) throw new HttpError(400, 'bad_url', '请输入以 http:// 或 https:// 开头的文档链接');
+      const titleRaw = isStr(body.title) ? body.title.trim() : '';
+      const tagRaw = isStr(body.tag) ? body.tag.trim() : undefined;
+      const noteRaw = isStr(body.note) ? body.note.trim() : undefined;
+      const isFeishuUrl = /^https?:\/\/[^/]*(?:feishu\.cn|larkoffice\.com|larksuite\.com)\//i.test(urlRaw);
+      const merged = mergeScannedDocs(opts.deckHome, [{
+        url: urlRaw,
+        title: titleRaw || urlRaw,
+        source: isFeishuUrl ? 'feishu' : 'external',
+        docType: isFeishuUrl ? 'docx' : 'link',
+        isMine: false,
+        lastOpenedAt: now(),
+        ...(tagRaw ? { tag: tagRaw } : {}),
+        ...(noteRaw ? { note: noteRaw } : {}),
+      }], { now: now() });
+      return sendJson(res, 200, { ok: true, added: merged.added, ...docsPayload() });
+    }
+
+    if (method === 'PATCH' && path === '/api/docs') {
+      const body = await readJson(req);
+      const key = (isStr(body.key) ? body.key : q.get('key') ?? '').trim();
+      if (!key) throw new HttpError(400, 'bad_key', '缺少文档 key');
+      try {
+        const item = patchDocMemoryItem(opts.deckHome, key, {
+          ...(isStr(body.tag) ? { tag: body.tag } : {}),
+          ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+          ...(body.note === null || isStr(body.note) ? { note: body.note as string | null } : {}),
+          ...(isStr(body.title) ? { title: body.title } : {}),
+        });
+        return sendJson(res, 200, { ok: true, item, ...docsPayload() });
+      } catch (err) {
+        throw new HttpError(400, 'bad_doc_patch', (err as Error).message);
+      }
+    }
+
+    if (method === 'DELETE' && path === '/api/docs') {
+      let key = (q.get('key') ?? '').trim();
+      if (!key) {
+        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+        if (isStr(body.key)) key = body.key.trim();
+      }
+      if (!key) throw new HttpError(400, 'bad_key', '缺少文档 key');
+      const removed = deleteDocMemoryItem(opts.deckHome, key);
+      if (!removed) throw new HttpError(404, 'not_found', '找不到这条文档记忆');
+      return sendJson(res, 200, { ok: true, ...docsPayload() });
+    }
+
+    if (method === 'GET' && path === '/api/personal') {
+      if (!opts.fetchPersonal) return sendJson(res, 200, { ok: true, enabled: false, personal: null, actions: actionsPayload(), memory: memoryPayload() });
+      const force = q.get('refresh') === '1' || q.get('refresh') === 'true';
+      const personal = await loadPersonal(force);
+      return sendJson(res, 200, { ok: true, enabled: true, personal: personal ? { ...personal, sentByMe: undefined } : null, actions: actionsPayload(), memory: memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/triage') {
+      if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
+      await runPersonalTriage(true);
+      return sendJson(res, 200, { ok: true, personal: personalCache ? { ...personalCache, sentByMe: undefined } : null, actions: actionsPayload(), memory: memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/push') {
+      if (!opts.notifier?.notifyPersonalTriage) throw new HttpError(503, 'notify_unavailable', '未启用飞书私聊推送');
+      const pushed = await opts.notifier.notifyPersonalTriage({ force: true });
+      if (!pushed) throw new HttpError(400, 'push_failed', '推送失败：请检查设置里的「开启私聊提醒」和飞书通道配置');
+      return sendJson(res, 200, { ok: true, message: '已将最新故事线与待处理卡片推送到你的飞书私聊' });
+    }
+
+    if (method === 'GET' && path === '/api/personal/memory') {
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/memory') {
+      const body = await readJson(req);
+      if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '记忆内容不能为空');
+      try {
+        addHotMemory(opts.deckHome, body.text);
+        dismissMemorySuggestion(opts.deckHome, body.text);
+      } catch (err) {
+        throw new HttpError(400, 'bad_memory', (err as Error).message);
+      }
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/memory/suggestions/dismiss') {
+      const body = await readJson(req);
+      if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '缺少要忽略的建议');
+      dismissMemorySuggestion(opts.deckHome, body.text);
+      return sendJson(res, 200, { ok: true, ...memoryPayload() });
+    }
+
+    if (method === 'GET' && path === '/api/personal/memory/archive') {
+      const week = (q.get('week') ?? '').trim();
+      const query = (q.get('q') ?? '').trim();
+      try {
+        if (query) {
+          return sendJson(res, 200, {
+            ok: true,
+            query,
+            results: searchArchiveMemory(opts.deckHome, query),
+            repoHits: searchRepoMemories(trackedRepoRoots(), query, 25),
+          });
+        }
+        if (week) {
+          return sendJson(res, 200, { ok: true, week, results: readArchiveWeek(opts.deckHome, week) });
+        }
+        const weeks = listArchiveWeeks(opts.deckHome);
+        const latest = weeks[0]?.week;
+        return sendJson(res, 200, {
+          ok: true,
+          week: latest ?? '',
+          archives: weeks,
+          results: latest ? readArchiveWeek(opts.deckHome, latest) : [],
+        });
+      } catch (err) {
+        throw new HttpError(400, 'bad_archive', (err as Error).message);
+      }
+    }
+
+    if (method === 'POST' && (m = /^\/api\/personal\/memory\/(\d+)\/archive$/.exec(path))) {
+      const idx = Number(m[1]);
+      try {
+        const tz = opts.loadConfig().timezone || 'Asia/Shanghai';
+        const archived = archiveHotMemory(opts.deckHome, idx, now(), tz);
+        return sendJson(res, 200, { ok: true, archivedWeek: archived.archivedWeek, ...memoryPayload() });
+      } catch (err) {
+        throw new HttpError(400, 'bad_memory', (err as Error).message);
+      }
+    }
+
+    if ((m = /^\/api\/personal\/memory\/(\d+)$/.exec(path))) {
+      const idx = Number(m[1]);
+      if (method === 'PATCH') {
+        const body = await readJson(req);
+        if (!isStr(body.text) || !body.text.trim()) throw new HttpError(400, 'bad_memory', '记忆内容不能为空');
+        try { updateHotMemory(opts.deckHome, idx, body.text); } catch (err) {
+          throw new HttpError(400, 'bad_memory', (err as Error).message);
+        }
+        return sendJson(res, 200, { ok: true, ...memoryPayload() });
+      }
+      if (method === 'DELETE') {
+        try { deleteHotMemory(opts.deckHome, idx); } catch (err) {
+          throw new HttpError(400, 'bad_memory', (err as Error).message);
+        }
+        return sendJson(res, 200, { ok: true, ...memoryPayload() });
+      }
+    }
+
+    if (method === 'POST' && (m = /^\/api\/personal\/actions\/([^/]+)\/(dismiss|restore)$/.exec(path))) {
+      const id = decodeURIComponent(m[1]);
+      if (m[2] === 'dismiss') dismissPersonalAction(opts.deckHome, id, now());
+      else restorePersonalAction(opts.deckHome, id);
+      return sendJson(res, 200, { ok: true, actions: actionsPayload() });
+    }
+
+    if (method === 'POST' && path === '/api/personal/digest') {
+      if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
+      await runPersonalTriage(false);
+      const personal = personalCache;
+      if (!personal) throw new HttpError(503, 'personal_empty', '暂未拉取到个人飞书消息');
+      if (!personal.digest) {
+        let text: string | undefined;
+        if (opts.digestPersonal) {
+          try { text = await opts.digestPersonal(personal); } catch { text = undefined; }
+        }
+        if (!text) {
+          const parts = [
+            personal.meetings.length ? `近 7 天会议 ${personal.meetings.length} 场` : '',
+            personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
+            personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
+            personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
+            personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
+          ].filter(Boolean);
+          text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
+        }
+        personal.digest = { text, updatedAt: now() };
+      }
+      return sendJson(res, 200, { ok: true, digest: personal.digest, personal: { ...personal, sentByMe: undefined }, actions: actionsPayload() });
+    }
+
+    throw new HttpError(404, 'not_found', '没有这个接口');
+  }
+  return { officeApi, loadPersonal, runPersonalTriage, runDocSync, TRIAGE_PATROL_MS, DOC_SYNC_PATROL_MS };
+}

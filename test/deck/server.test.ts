@@ -1,9 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import { loadConfig, updateConfig } from '../../plugins/deck/src/core/config.js';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startDeckServer, type DeckServer, type DeckServerOptions } from '../../plugins/deck/src/service/server.js';
 import type { AgentView, Card, DeckConfig, DeckSnapshot, NewCard } from '../../plugins/deck/src/types.js';
+
+import { createRegistry, EntryRegistry } from '../../plugins/deck/src/adapters/registry.js';
 
 const CB = 'callback-token';
 let dir: string;
@@ -19,9 +22,9 @@ const agent = (over: Partial<AgentView>): AgentView => ({
 function makeSnapshot(): DeckSnapshot {
   return {
     at: 1, cards: [], repos: [], attention: [], quip: '', counts: { inbox: 0, todo: 0, doing: 0, review: 0, done: 0, dropped: 0 },
-    agents: [agent({}), agent({ key: 'botmux:s1', source: 'botmux', paneId: undefined, status: 'idle', title: '话题' })],
+    agents: [agent({}), agent({ key: 'botmux:s1', source: 'botmux', feishuUrl: 'https://example.com/topic', paneId: undefined, status: 'idle', title: '话题' })],
     branches: [{ repo: '/r', repoName: 'r', name: 'fix/login-bug', isDefault: false, head: 'a', subject: '修登录', lastCommitAt: 0, ahead: 1, behind: 0, merged: false, agents: [], flags: [] }],
-    health: { herdr: 'ok', botmux: 'ok', git: 'ok', errors: [] },
+    health: { herdr: 'ok', botmux: 'ok', git: 'ok' },
   };
 }
 
@@ -58,7 +61,7 @@ async function boot(over: Partial<DeckServerOptions> = {}) {
   } as any;
   server = await startDeckServer({
     port: 0, host: '127.0.0.1', deckHome: dir, pluginHome: join(dir, 'plugin'), callbackToken: CB,
-    store, herdr, exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+    store, registry: createRegistry({ herdr }), exec: async () => ({ code: 0, stdout: '', stderr: '' }),
     engine: { current: () => snapshot, tick: async () => ({ snapshot, newEvents: [], changed: false }) },
     loadConfig: () => cfg, saveConfig: c => { cfg = c; },
     recap: { recapRange: () => ({ name: 'today', from: 0, to: 1, label: '今天' }), buildRecap: () => ({ markdown: 'm' }) as any },
@@ -121,12 +124,60 @@ describe('auth', () => {
   });
 });
 
+describe('architecture', () => {
+  it('serves the protected offline diagram with the same stages as the live API', async () => {
+    const { base, call } = await boot();
+    for (const path of ['/architecture', '/api/architecture']) {
+      expect((await fetch(base + path)).status).toBe(401);
+    }
+    const login = await fetch(base + '/architecture?t=' + server!.webToken, {redirect: 'manual'});
+    expect(login.headers.get('location')).toBe('/architecture');
+    const page = await call('/architecture');
+    expect(page.headers.get('content-type')).toContain('text/html');
+    const embedded = JSON.parse((await page.text()).match(/<script type="application\/json" id="baseline">(.+?)<\/script>/s)![1]);
+    const live = await (await call('/api/architecture')).json();
+    expect(live.stages.map((s: {id: string}) => s.id)).toEqual(expect.arrayContaining(['P1','P2','P3','P4','P5']));
+    const historical = (s: { id: string }) => s.id !== live.current;
+    expect(embedded.stages.filter(historical)).toEqual(live.stages.filter(historical));
+    const current = live.stages.find((s: { id: string }) => !historical(s));
+    expect(current.edges.filter(([, to]: string[]) => to === 'registry').map(([id]: string[]) => id)).toEqual(live.runtime.adapters.map((x: {id: string}) => x.id));
+    expect(embedded.nodes).toEqual(live.nodes);
+    expect(live.nodes.every((n: {boundary: string}) => n.boundary.length > 0)).toBe(true);
+  });
+
+  it('reads the shared registry without polling again and reports each workspace', async () => {
+    let attempts = 0;
+    const registry = new EntryRegistry([{
+      id: 'herdr', keyPrefix: 'herdr:', label: 'Herdr', dispatchKinds: [], capabilities: {scanAgents: true, scanItems: true, notifyOnTurnDone: false},
+      scanItems: async () => [],
+      intervalMs: 1000, maxBackoffMs: 8000,
+      scanAgents: async () => { attempts++; throw Error('private scan error'); },
+    }]);
+    await registry.scan({now: 1000});
+    const snapshot = makeSnapshot();
+    snapshot.items = ['done', 'needs_you'].map(status => ({source: 'herdr', id: status, bot: 'test', title: '', status}));
+    const root = join(dir, 'managed');
+    mkdirSync(root);
+    snapshot.repos.push({name: 'super-botmux', path: root, defaultBranch: 'master'});
+    const { call } = await boot({registry, engine: {
+      current: () => snapshot, tick: async () => ({snapshot, newEvents: [], changed: false}),
+    }});
+    const { runtime } = await (await call('/api/architecture')).json();
+    expect(runtime.adapters).toMatchObject([{id: 'herdr', activeAgents: 1, activeItems: 1,
+      capabilities: {scanAgents: true}, polls: {agents: {health: 'error', failures: 1, nextPollAt: 3000}, items: {health: 'ok', failures: 0}}}]);
+    expect(runtime.workspaces).toHaveLength(3);
+    expect(runtime.workspaces).toContainEqual({id: 'super-botmux', path: root, state: 'directory'});
+    expect(JSON.stringify(runtime)).not.toContain('private scan error');
+    expect(attempts).toBe(1);
+  });
+});
+
 describe('events', () => {
   it('forwards paging and filters to the store', async () => {
     const { call, queries } = await boot();
-    const r = await call('/api/events?since=100&until=1700&kind=commit,report&limit=50');
+    const r = await call('/api/events?since=100&until=1700&source=custom&kind=commit,report&limit=50');
     expect(r.status).toBe(200);
-    expect(queries.at(-1)).toMatchObject({ since: 100, until: 1700, kinds: ['commit', 'report'], limit: 50 });
+    expect(queries.at(-1)).toMatchObject({ source: 'custom', since: 100, until: 1700, kinds: ['commit', 'report'], limit: 50 });
   });
 });
 
@@ -266,7 +317,7 @@ describe('config', () => {
     const asstClear = await call('/api/config', { method: 'PATCH', body: { assistant: { model: null } } });
     expect(asstClear.status).toBe(200);
     expect(getCfg().assistant).toEqual({ cli: 'claude' });
-    expect((await call('/api/config', { method: 'PATCH', body: { assistant: { cli: 'vim' } } })).status).toBe(400);
+    expect((await call('/api/config', { method: 'PATCH', body: { assistant: { cli: 'bad cli' } } })).status).toBe(400);
     expect((await call('/api/config', { method: 'PATCH', body: { assistant: { model: 'bad model' } } })).status).toBe(400);
   });
 });
@@ -274,17 +325,17 @@ describe('config', () => {
 describe('background notifier', () => {
   const tickResult = (n: number) => {
     const snap = makeSnapshot();
-    return { snapshot: { ...snap, at: n }, newEvents: [], changed: false };
+    return { snapshot: { ...snap, at: n }, newEvents: [{ id: n }], changed: false };
   };
 
-  it('does not make /api/refresh wait for a slow notifier; runs one at a time and keeps only the newest pending result', async () => {
+  it('does not make /api/refresh wait for a slow notifier; runs one at a time and delivers every pending event in order', async () => {
     const started: number[] = [];
     const gates: Array<() => void> = [];
     let active = 0;
     let maxActive = 0;
     const notifier = {
       onTick: async (r: any) => {
-        started.push(r.snapshot.at);
+        started.push(...r.newEvents.map((event: { id: number }) => event.id));
         active++; maxActive = Math.max(maxActive, active);
         await new Promise<void>(res => gates.push(res));
         active--;
@@ -300,7 +351,10 @@ describe('background notifier', () => {
     expect(started).toEqual([1]);
     gates.shift()!();
     await new Promise(r => setTimeout(r, 20));
-    expect(started).toEqual([1, 3]); // tick 2 was replaced by tick 3
+    expect(started).toEqual([1, 2]);
+    gates.shift()!();
+    await new Promise(r => setTimeout(r, 20));
+    expect(started).toEqual([1, 2, 3]);
     gates.shift()!();
     await new Promise(r => setTimeout(r, 20));
     expect(maxActive).toBe(1);
@@ -326,7 +380,7 @@ describe('agent remote routes journal only on success', () => {
       prompt: async () => { throw new Error('boom'); },
       sendKeys: async () => { throw new Error('boom'); },
     } as any;
-    const { call, events } = await boot({ herdr });
+    const { call, events } = await boot({ registry: createRegistry({ herdr }) });
     expect((await call('/api/agents/herdr%3Aw1%3Ap1/prompt', { method: 'POST', body: { text: 'x' } })).status).toBe(502);
     expect((await call('/api/agents/herdr%3Aw1%3Ap1/keys', { method: 'POST', body: { keys: ['Enter'] } })).status).toBe(502);
     expect(events).toHaveLength(0);
@@ -359,4 +413,121 @@ describe('service restart route', () => {
     expect(await ok.json()).toEqual({ ok: true, target: 'deck', message: 'restarting deck' });
     expect(seen).toEqual(['deck']);
   });
+});
+
+it('routes an Orca prompt and declines unsupported shortcuts without calling Herdr', async () => {
+  const snapshot = makeSnapshot();
+  snapshot.agents.push(agent({key: 'orca:s', source: 'orca', paneId: 'term_a'}));
+  const messages: string[][] = [];
+  const { call, herdrCalls, events } = await boot({
+    engine: {current: () => snapshot, tick: async () => ({snapshot, newEvents: [], changed: false})},
+    registry: createRegistry({ orca: {
+      async createWorktree() { throw new Error('unexpected worktree'); },
+      async scanWorkspaces() { return {agents: [], localDirs: []}; }, async listItems() { return []; },
+      async readScreen() { return 'terminal output'; }, async launch() { return 's'; },
+      async prompt(target, text) { messages.push([target, text]); },
+    } }),
+  });
+  const path = '/api/agents/orca%3As/';
+  expect(await (await call(path + 'screen')).json()).toMatchObject({text: 'terminal output'});
+  expect((await call(path + 'prompt', { method: 'POST', body: {text: 'go'} })).status).toBe(200);
+  expect((await call(path + 'keys', { method: 'POST', body: {keys: ['Enter']} })).status).toBe(400);
+  expect(messages).toEqual([['term_a', 'go']]);
+  expect(events).toMatchObject([{kind: 'remote.prompt', agent: 'orca:s'}]);
+  expect(herdrCalls).toEqual([]);
+});
+
+it('routes a newly registered screen provider and rejects undeclared reply capability', async () => {
+  const { EntryRegistry } = await import('../../plugins/deck/src/adapters/registry.js');
+  const snapshot = makeSnapshot();
+  snapshot.agents = [agent({ key: 'mock-entry:7', source: 'mock-entry', paneId: 'address-7' })];
+  const registry = new EntryRegistry([{
+    id: 'mock-entry', keyPrefix: 'mock-entry:', label: 'Custom', dispatchKinds: [], intervalMs: 0, maxBackoffMs: 0,
+    capabilities: { readScreen: true, notifyOnTurnDone: false },
+    async readScreen(address) { return 'reading ' + address; },
+  }]);
+  const { call } = await boot({ registry, engine: { current: () => snapshot, tick: async () => ({snapshot, newEvents: [], changed: false}) } });
+  const url = '/api/agents/mock-entry%3A7/';
+  expect(await (await call(url + 'screen')).json()).toMatchObject({ text: 'reading address-7' });
+  expect(await (await call(url + 'prompt', {method: 'POST', body: { text: 'hello' }})).json()).toMatchObject({ message: '入口不支持回话' });
+});
+
+it('keeps office ticks independent, coalescing repeated IDs while development notifications stall', async () => {
+  const office: number[] = [];
+  const dev: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let n = 0;
+  const {call} = await boot({
+    engine: {current: () => undefined, tick: async () => ({
+      snapshot: {...makeSnapshot(),at:++n}, changed:false,
+      newEvents:[{id: n === 1 ? 'first' : 'duplicate',ts:n,kind:'report',source:'deck',text:'sample'}],
+    })},
+    notifier: {
+      onTick: async result => { dev.push(...result.newEvents.map(x=>x.id)); await gate; },
+      onOfficeTick: async result => { office.push(result.snapshot.at); },
+    },
+  });
+  for (let i=0;i<14;i++) await call('/api/refresh',{method:'POST'});
+  expect(office.at(-1)).toBe(14);
+  expect(dev).toEqual(['first']);
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  expect(dev).toEqual(['first','duplicate']);
+});
+
+it('rejects dirty and cleanup writes without confirmation before invoking git', async () => {
+  const snapshot = makeSnapshot();
+  const b = snapshot.branches[0];
+  b.cleanup = 'C';
+  snapshot.attentionInbox = [{id:'dirty',priority:'P2',members:['dirty'],firstSeen:1,correlationKey:'x',
+    dirtyPath:b.repo,kind:'dirty',severity:'low',title:'dirty'}];
+  let calls = 0;
+  const {call} = await boot({engine:{current:()=>snapshot,tick:async()=>({snapshot,newEvents:[],changed:false})},
+    exec:async()=>{calls++;return {code:0,stdout:'',stderr:''};}});
+  for (const path of ['/api/dirty/commit','/api/branches/cleanup']) {
+    const response = await call(path,{method:'POST',body:{repo:b.repo,branch:b.name}});
+    expect(response.status).toBeGreaterThanOrEqual(400);
+  }
+  expect(calls).toBe(0);
+});
+
+it('saves engine, route and quiet-hour changes together under the config lock', async () => {
+  const { call } = await boot({
+    loadConfig: () => loadConfig(dir),
+    updateConfig: fn => updateConfig(dir, fn),
+    saveConfig: () => { throw Error('unlocked save'); },
+  });
+  const patch = (body: any) => call('/api/config', { method: 'PATCH', body });
+  updateConfig(dir, c => ({ ...c, projectRoutes: [{ match: 'old', repo: dir, test: ['bun', 'test'] }],
+    notify: { ...c.notify, ownerOpenId: 'ou_secret' } }));
+  const body = {
+    assistant: { cli: 'team-ai', model: 'org/alpha', effort: 'deep', enabled: false },
+    preRunner: { cli: 'codex', model: 'beta', effort: 'xhigh', enabled: true },
+    feishuDigest: { cli: 'doubao', model: '5', enabled: true },
+    projectRoutes: [{ match: 'gateway', repo: dir, branch: 'stable' }],
+    notify: { quietHours: ['23:15-08:40'] },
+  };
+  const r = await patch(body);
+  expect(r.status).toBe(200);
+  expect(await r.json()).toMatchObject(body);
+  const saved = loadConfig(dir);
+  expect(saved).toMatchObject({ ...body, feishuDigest: { ...body.feishuDigest, bot: 'doujie', env_id: 'vm' } });
+  expect(saved.projectRoutes?.[0].test).toEqual(['bun', 'test']);
+  expect(saved.notify.ownerOpenId).toBe('ou_secret');
+  expect((await (await call('/api/config')).json()).notify.ownerOpenId).toBeUndefined();
+  for (const extra of [
+    { preRunner: { cli: 'runner;bad' } }, { assistant: { enabled: 'false' } },
+    { feishuDigest: { env_id: 'local' } }, { projectRoutes: [{ match: 'x', repo: 'relative' }] },
+    { projectRoutes: [{ match: 'x', repo: dir, test: ['sh'] }] },
+    { notify: { quietHours: ['24:00-02:00'] } }, { notify: { quietHours: ['08:00-08:00'] } },
+  ]) {
+    expect((await patch({ tone: 'plain', ...extra })).status).toBe(400);
+    expect(loadConfig(dir)).toEqual(saved);
+  }
+  expect((await patch({ assistant: { cli: 'claude', enabled: true }, preRunner: { enabled: false },
+    notify: { quietHours: [] }, projectRoutes: [] })).status).toBe(200);
+  expect(loadConfig(dir)).toMatchObject({ assistant: { cli: 'claude', enabled: true }, preRunner: { enabled: false },
+    notify: { quietHours: [] }, projectRoutes: [] });
+  expect(loadConfig(dir).assistant?.model).toBeUndefined();
 });

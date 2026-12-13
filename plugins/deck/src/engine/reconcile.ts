@@ -1,30 +1,29 @@
+import { createAttentionInbox } from '../core/attention-inbox.js';
+import { EntryRegistry } from '../adapters/registry.js';
+import type { EntryAdapter } from '../adapters/types.js';
 // The scan engine: one tick reads Herdr, botmux and git, journals what changed,
 // and builds the snapshot the web page and Feishu cards render.
 import { readFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
-import { writeFileAtomic } from '../core/paths.js';
+import { basename } from 'node:path';
+import { canonicalPath, writeFileAtomic } from '../core/paths.js';
 import { loadAgentSummaries } from '../core/agent-summaries.js';
 import { inferTags, oneLine, truncate } from '../core/text.js';
 import { dayKey, localMinutes, startOfDay } from '../core/time.js';
-import { rankAdoptBots, readBotAdoptInfos, readBotWorkingDirs, readBotmuxSessions, type BotAdoptInfo } from '../scan/botmux.js';
-import { cleanScreen } from '../scan/herdr.js';
 import { currentBranch, discoverGitRepos, isAncestor, listCommits, repoToplevel, resolveMainRepo, scanRepo, type DiscoverReposResult } from '../scan/git.js';
 import { branchView, cardForAgent, cardForCommit, detachedViews } from './link.js';
 import { pickQuip } from './quip.js';
 import {
   CARD_STATUSES,
-  HERDR_KIND_TO_BOTMUX_CLI,
+  needsUser,
   type AgentStatus,
   type AgentView,
   type Attention,
-  type BotmuxSessionRaw,
   type Card,
   type CardStatus,
   type DeckEvent,
   type DeckSnapshot,
   type Engine,
   type EngineDeps,
-  type HerdrAgentRaw,
   type NewDeckEvent,
   type RepoScan,
   type TickResult,
@@ -33,8 +32,6 @@ import {
 const STATE_VERSION = 1;
 const TOPLEVEL_TTL = 5 * 60_000;
 const BRANCH_TTL = 30_000;
-const BOTS_TTL = 60_000;
-const BOTMUX_EVERY = 3;
 const GIT_EVERY = 6;
 const MAX_REPOS = 50;
 const MAX_SCREEN_READS = 5;
@@ -54,6 +51,8 @@ interface AgentState {
   /** Herdr `state_change_seq` last seen / of the last turn or blocked event journaled. */
   seq?: number;
   lastSeq?: number;
+  responseHash?: string;
+  updatedAt?: number;
   /** Consecutive successful lists without this agent (herdr only). */
   missing?: number;
 }
@@ -67,6 +66,10 @@ interface RepoState {
 
 interface State {
   version: number;
+  baselines?: Record<string, boolean>;
+  orcaBaselined?: boolean;
+  itemStatusesByEntry?: Record<string, Record<string, string>>;
+  itemStatuses?: Record<string, string>;
   herdrBaselined: boolean;
   botmuxBaselined: boolean;
   agents: Record<string, AgentState>;
@@ -92,33 +95,6 @@ function loadState(path: string): State {
   }
 }
 
-const SHELL_TITLE = /^[\w.-]+@[\w.-]+(:\s|\s)/;
-
-/** Terminal titles are often shell prompts or `topic | project`; show something meaningful instead. */
-export function displayTitle(
-  raw: string | undefined,
-  ctx: { name?: string; tab?: string; cwd?: string; repo?: string; workspace?: string; kind: string },
-): string {
-  let title = (raw ?? '').trim();
-  if (title && (SHELL_TITLE.test(title) || title === ctx.cwd)) title = '';
-  const m = /^(.*\S)\s+\|\s+([^|]+?)\s*$/.exec(title);
-  if (m) {
-    const known = [ctx.repo, ctx.cwd].filter((x): x is string => !!x).map(x => basename(x));
-    if (ctx.workspace) known.push(ctx.workspace);
-    if (known.includes(m[2])) title = m[1];
-  }
-  return title || ctx.name || ctx.tab || ctx.kind;
-}
-
-const FRESH_BOTMUX_MS = 24 * 3_600_000;
-
-/** Keep working sessions and ones with activity in the last 24h. */
-export function botmuxSessionVisible(s: BotmuxSessionRaw, t: number): boolean {
-  if (s.turn !== 'idle') return true;
-  if (s.lastActivityAt === undefined && s.taskAt === undefined) return true; // age unknown: don't hide
-  return t - Math.max(s.lastActivityAt ?? 0, s.taskAt ?? 0) <= FRESH_BOTMUX_MS;
-}
-
 function agentLabel(cli: string, workspace?: string, tab?: string, repo?: string): string {
   const where = workspace && tab ? `${workspace}/${tab}` : repo ? basename(repo) : undefined;
   return where ? `${cli} · ${where}` : cli;
@@ -130,17 +106,22 @@ interface Timed<T> {
 }
 
 export function createEngine(deps: EngineDeps): Engine {
-  const { store, exec, herdr } = deps;
+  const { store, exec } = deps;
+  const registry = deps.registry ?? new EntryRegistry();
   const now = () => (deps.now ? deps.now() : Date.now());
   const state = loadState(deps.statePath);
+  const inbox = createAttentionInbox(store.home, exec);
 
   let tickNo = 0;
   let last: DeckSnapshot | undefined;
   let lastJson = '';
   let inflight: Promise<TickResult> | undefined;
-  let lastBotmuxError = false;
-  let herdrViews: AgentView[] = [];
-  let botmuxViews: AgentView[] = [];
+  const baselines = state.baselines ??= { herdr: state.herdrBaselined, botmux: state.botmuxBaselined, orca: !!state.orcaBaselined };
+  const revisions = new Map<string, number>();
+  let entryDirs: string[] = [];
+  const itemStatuses = state.itemStatusesByEntry ??= state.itemStatuses ? { orca: state.itemStatuses } : {};
+  let alerts: Attention[] = [];
+  let items: NonNullable<DeckSnapshot['items']> = [];
   let scans = new Map<string, RepoScan>();
   // Before the first git scan finishes, assume master/main is the shared default branch.
   const defaultBranchOf = (repo?: string, branch?: string): string | undefined =>
@@ -148,11 +129,8 @@ export function createEngine(deps: EngineDeps): Engine {
   const toplevels = new Map<string, Timed<string | undefined>>();
   const branches = new Map<string, Timed<string | undefined>>();
   const dirExpansions = new Map<string, Timed<DiscoverReposResult | undefined>>();
-  const seqs = new Map<string, number>();
   /** Agent statuses as persisted before this tick; the auto-move rule needs the transition, not the level. */
   let prevStatus = new Map<string, string>();
-  let botsCache: Timed<{ infos: BotAdoptInfo[]; dirs: string[] }> | undefined;
-
   async function cached<T>(
     map: Map<string, Timed<T | undefined>>,
     key: string,
@@ -177,17 +155,6 @@ export function createEngine(deps: EngineDeps): Engine {
     return { repo: resolveMainRepo(top), branch: await branchOf(dir) };
   }
 
-  function bots() {
-    if (!deps.botsJsonPath) return { infos: [] as BotAdoptInfo[], dirs: [] as string[] };
-    if (!botsCache || now() - botsCache.at > BOTS_TTL) {
-      botsCache = {
-        value: { infos: readBotAdoptInfos(deps.botsJsonPath), dirs: readBotWorkingDirs(deps.botsJsonPath) },
-        at: now(),
-      };
-    }
-    return botsCache.value;
-  }
-
   // ── agents ───────────────────────────────────────────────────────────────
 
   function touchStatus(key: string, status: AgentStatus, label: string, baselined: boolean, repo?: string, branch?: string): AgentState {
@@ -201,69 +168,6 @@ export function createEngine(deps: EngineDeps): Engine {
       lastTurnAt: prev?.lastTurnAt,
     };
     return next;
-  }
-
-  async function herdrView(
-    a: HerdrAgentRaw,
-    ws: Map<string, string>,
-    tabs: Map<string, { label: string; paneCount?: number }>,
-    cards: Card[],
-    botInfos: BotAdoptInfo[],
-  ): Promise<AgentView> {
-    const key = `herdr:${a.paneId}`;
-    const { repo, branch } = await locate(a.cwd);
-    const workspace = ws.get(a.workspaceId);
-    const tabInfo = tabs.get(a.tabId);
-    const tab = tabInfo?.label;
-    const label = agentLabel(a.kind, workspace, tab, repo);
-    const st = touchStatus(key, a.status, label, state.herdrBaselined, repo, branch);
-    if (a.stateSeq !== undefined) seqs.set(key, a.stateSeq);
-    else seqs.delete(key);
-    const botCli = HERDR_KIND_TO_BOTMUX_CLI[a.kind] ?? a.kind;
-    const botNames = rankAdoptBots(botInfos, botCli, { cwd: a.cwd, repo, workspace });
-    return {
-      key,
-      source: 'herdr',
-      cli: a.kind,
-      name: a.name,
-      title: displayTitle(a.title, { name: a.name, tab, cwd: a.cwd, repo, workspace, kind: a.kind }),
-      status: a.status,
-      statusSince: st.since,
-      cwd: a.cwd,
-      repo,
-      branch,
-      workspace,
-      tab,
-      ...(a.tabId ? { tabId: a.tabId } : {}),
-      ...(tabInfo?.paneCount !== undefined ? { tabSinglePane: tabInfo.paneCount === 1 } : {}),
-      paneId: a.paneId,
-      focused: a.focused,
-      card: cardForAgent(cards, key, repo, branch, defaultBranchOf(repo, branch))?.id,
-      adoptHint: botNames?.length ? { bots: botNames, command: `/adopt ${a.paneId}` } : undefined,
-    };
-  }
-
-  async function botmuxView(s: BotmuxSessionRaw, cards: Card[]): Promise<AgentView> {
-    const key = `botmux:${s.sessionId}`;
-    const { repo, branch } = await locate(s.workingDirectory);
-    const status: AgentStatus = s.turn === 'working' ? 'working' : 'idle';
-    const summary = s.taskSummary ? truncate(oneLine(s.taskSummary), 60) : '';
-    const title = summary || `${s.botName ?? 'botmux'} 话题`;
-    const st = touchStatus(key, status, `${s.cli ?? 'botmux'} · ${title}`, state.botmuxBaselined, repo, branch);
-    return {
-      key,
-      source: 'botmux',
-      cli: s.cli ?? 'botmux',
-      title,
-      status,
-      statusSince: st.since,
-      cwd: s.workingDirectory,
-      repo,
-      branch,
-      card: cardForAgent(cards, key, repo, branch, defaultBranchOf(repo, branch))?.id,
-      feishuUrl: s.threadUrl ?? s.chatUrl,
-      botName: s.botName,
-    };
   }
 
   function agentEvent(v: AgentView, e: Omit<NewDeckEvent, 'agent' | 'agentLabel' | 'repo' | 'branch' | 'card'>): NewDeckEvent {
@@ -287,92 +191,101 @@ export function createEngine(deps: EngineDeps): Engine {
       .some(e => e.data?.seq === seq);
   }
 
-  async function herdrEvents(views: AgentView[], out: NewDeckEvent[], budget: { reads: number }, bumpTurn: (k: string) => void) {
-    const baseline = !state.herdrBaselined;
+  async function terminalEvents(entry: EntryAdapter, views: AgentView[], out: NewDeckEvent[], budget: { reads: number }, bumpTurn: (k: string) => void) {
+    const source = entry.id;
+    const baseline = !baselines[source];
     const seen = new Set(views.map(v => v.key));
     const graceKeys = new Set<string>();
     const markSeq = new Map<string, number>();
-    if (!baseline) {
-      for (const v of views) {
-        const prev = state.agents[v.key];
-        const label = agentLabel(v.cli, v.workspace, v.tab, v.repo);
-        const seq = seqs.get(v.key);
-        const data = seq !== undefined ? { seq } : undefined;
-        const turned = prev?.status === 'working' && (v.status === 'idle' || v.status === 'done');
-        const blocked = !!prev && prev.status !== 'blocked' && v.status === 'blocked';
-        if ((turned || blocked) && seq !== undefined && prev?.lastSeq === seq) continue;
-        if ((turned || blocked) && journaled(v.key, turned ? 'agent.turn' : 'agent.blocked', seq, now())) {
-          if (turned) bumpTurn(v.key);
-          markSeq.set(v.key, seq!);
-          continue;
-        }
-        if (turned || blocked) if (seq !== undefined) markSeq.set(v.key, seq);
-        if (!prev) {
-          out.push(agentEvent(v, { kind: 'agent.started', source: 'herdr', text: `${label} 上线：${v.title}` }));
-        } else if (turned) {
-          const detail = await screen(v.paneId, budget);
-          out.push(
-            agentEvent(v, {
-              kind: 'agent.turn',
-              source: 'herdr',
-              text: truncate(oneLine(`${label} 完成一轮：${v.title}`), 500),
-              detail,
-              tags: inferTags(v.title),
-              data,
-            }),
-          );
-          bumpTurn(v.key);
-        } else if (blocked) {
-          const detail = await screen(v.paneId, budget);
-          out.push(
-            agentEvent(v, {
-              kind: 'agent.blocked',
-              source: 'herdr',
-              text: truncate(oneLine(`${label} 卡住了：${v.title}`), 500),
-              detail,
-              tags: ['blocked'],
-              data,
-            }),
-          );
-        }
+    for (const v of views) {
+      if (baseline && !needsUser(v.status)) continue;
+      const prev = state.agents[v.key];
+      const label = agentLabel(v.cli, v.workspace, v.tab, v.repo);
+      const responseChanged = prev && v.responseHash && v.responseHash !== prev.responseHash &&
+        (v.updatedAt ?? Infinity) >= (prev.updatedAt ?? 0);
+      const seq = v.responseHash ? Math.max(v.updatedAt ?? 0, (prev?.seq ?? 0) + (responseChanged || v.status !== prev?.status ? 1 : 0)) : v.seq;
+      const data = seq !== undefined ? { seq } : undefined;
+      const turned = (prev?.status === 'working' || responseChanged) && (v.status === 'idle' || v.status === 'done');
+      const blocked = (!prev || !needsUser(prev.status)) && needsUser(v.status);
+      if ((turned || blocked) && seq !== undefined && prev?.lastSeq === seq) continue;
+      if ((turned || blocked) && journaled(v.key, turned ? 'agent.turn' : 'agent.blocked', seq, now())) {
+        if (turned) bumpTurn(v.key);
+        markSeq.set(v.key, seq!);
+        continue;
       }
-      for (const [key, prev] of Object.entries(state.agents)) {
-        if (!key.startsWith('herdr:')) continue;
-        if (seen.has(key)) {
-          delete prev.missing;
-          continue;
-        }
-        // One successful list can omit a pane (detection flicker): wait for consecutive misses.
-        prev.missing = (prev.missing ?? 0) + 1;
-        if (prev.missing < EXIT_AFTER_MISSES) {
-          graceKeys.add(key);
-          continue;
-        }
-        out.push({
-          kind: 'agent.exited',
-          source: 'herdr',
-          agent: key,
-          agentLabel: prev.label,
-          repo: prev.repo,
-          branch: prev.branch,
-          text: `${prev.label} 已退出`,
-        });
+      if ((turned || blocked) && seq !== undefined) markSeq.set(v.key, seq);
+      if (!prev && !baseline) {
+        out.push(agentEvent(v, { kind: 'agent.started', source, text: `${label} 上线：${v.title}` }));
+      }
+      if (turned) {
+        const detail = v.lastSaid ?? await screen(entry, v, budget);
+        out.push(
+          agentEvent(v, {
+            kind: 'agent.turn',
+            source,
+            text: truncate(oneLine(`${label} 完成一轮：${v.title}`), 500),
+            detail,
+            tags: inferTags(v.title),
+            data,
+          }),
+        );
+        bumpTurn(v.key);
+      } else if (blocked) {
+        const detail = v.lastSaid ?? await screen(entry, v, budget);
+        out.push(
+          agentEvent(v, {
+            kind: 'agent.blocked',
+            source,
+            text: truncate(oneLine(`${label} 卡住了：${v.title}`), 500),
+            detail,
+            tags: ['blocked'],
+            data,
+          }),
+        );
       }
     }
-    replaceAgents('herdr:', views, graceKeys, markSeq);
-    state.herdrBaselined = true;
+    for (const [key, prev] of Object.entries(state.agents)) {
+      if (!key.startsWith(entry.keyPrefix)) continue;
+      if (seen.has(key)) {
+        delete prev.missing;
+        continue;
+      }
+      // One successful list can omit a pane (detection flicker): wait for consecutive misses.
+      prev.missing = (prev.missing ?? 0) + 1;
+      if (prev.missing < EXIT_AFTER_MISSES) {
+        graceKeys.add(key);
+        continue;
+      }
+      out.push({
+        kind: 'agent.exited',
+        source,
+        agent: key,
+        agentLabel: prev.label,
+        repo: prev.repo,
+        branch: prev.branch,
+        text: `${prev.label} 已退出`,
+      });
+    }
+    replaceAgents(entry.keyPrefix, views, graceKeys, markSeq);
+    baselines[source] = true;
   }
 
-  function botmuxEvents(views: AgentView[], summaries: Map<string, string>, out: NewDeckEvent[], bumpTurn: (k: string) => void) {
-    if (state.botmuxBaselined) {
+  function sessionEvents(entry: EntryAdapter, views: AgentView[], out: NewDeckEvent[], bumpTurn: (k: string) => void) {
+    const source = entry.id;
+    for (const v of views) {
+      if (needsUser(v.status) && !needsUser(state.agents[v.key]?.status ?? '')) {
+        out.push(agentEvent(v, { kind: 'agent.blocked', source, text: v.title, detail: v.lastSaid || v.title, tags: ['blocked'] }));
+      }
+    }
+    if (baselines[source]) {
       for (const v of views) {
         const prev = state.agents[v.key];
         if (prev?.status === 'working' && v.status === 'idle') {
-          const summary = summaries.get(v.key);
+          const summary = v.title;
           out.push(
             agentEvent(v, {
               kind: 'session.turn',
-              source: 'botmux',
+              source,
               text: summary ? `${v.botName ?? v.cli} 完成一轮：${summary}` : `${v.title}完成一轮`,
               data: { url: v.feishuUrl },
             }),
@@ -381,8 +294,8 @@ export function createEngine(deps: EngineDeps): Engine {
         }
       }
     }
-    replaceAgents('botmux:', views);
-    state.botmuxBaselined = true;
+    replaceAgents(entry.keyPrefix, views);
+    baselines[source] = true;
   }
 
   function replaceAgents(prefix: string, views: AgentView[], keep: Set<string> = new Set(), markSeq: Map<string, number> = new Map()) {
@@ -397,20 +310,24 @@ export function createEngine(deps: EngineDeps): Engine {
         repo: v.repo,
         branch: v.branch,
         lastTurnAt: prev?.lastTurnAt,
-        seq: seqs.get(v.key),
+        responseHash: v.responseHash ?? prev?.responseHash,
+        updatedAt: v.updatedAt ?? prev?.updatedAt,
+        seq: markSeq.get(v.key) ?? v.seq ?? prev?.seq,
         lastSeq: markSeq.get(v.key) ?? prev?.lastSeq,
       };
     }
   }
 
-  async function screen(paneId: string | undefined, budget: { reads: number }): Promise<string | undefined> {
-    if (!herdr || !paneId || budget.reads <= 0) return undefined;
+  async function screen(entry: EntryAdapter, agent: AgentView, budget: { reads: number }): Promise<string | undefined> {
+    if (!entry.eventExcerpt || budget.reads <= 0) return undefined;
     budget.reads--;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      return cleanScreen(await herdr.readScreen(paneId, 60)) || undefined;
-    } catch {
-      return undefined;
-    }
+      return await Promise.race([entry.eventExcerpt(agent), new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), 100);
+      })]);
+    } catch { return undefined; }
+    finally { clearTimeout(timer); }
   }
 
   // ── git ──────────────────────────────────────────────────────────────────
@@ -482,7 +399,7 @@ export function createEngine(deps: EngineDeps): Engine {
     const t = now();
     const day = dayKey(t, tz);
     const errors: string[] = [];
-    const health: DeckSnapshot['health'] = { herdr: 'absent', botmux: 'absent', git: 'absent', errors };
+    const health: DeckSnapshot['health'] = { git: 'absent' };
     const pending: NewDeckEvent[] = [];
     const budget = { reads: MAX_SCREEN_READS };
     let cards = store.listCards();
@@ -495,64 +412,104 @@ export function createEngine(deps: EngineDeps): Engine {
       if (rec) rec.lastTurnAt = t;
     };
 
-    const { infos: botInfos, dirs: botDirs } = bots();
-
     if (opts.git === true) {
       dirExpansions.clear();
       toplevels.clear();
       branches.clear();
     }
 
-    // herdr
-    let herdrOk = false;
-    if (herdr) {
-      try {
-        const agents = await herdr.listAgents();
-        const [workspaces, tabs] = await Promise.all([
-          herdr.listWorkspaces().catch(() => []),
-          Promise.all([...new Set(agents.map(a => a.workspaceId))].map(id => herdr.listTabs(id).catch(() => []))),
-        ]);
-        const ws = new Map(workspaces.map(w => [w.id, w.label]));
-        const tabMap = new Map(tabs.flat().map(x => [x.id, { label: x.label, paneCount: x.paneCount }]));
-        herdrViews = [];
-        for (const a of agents) herdrViews.push(await herdrView(a, ws, tabMap, cards, botInfos));
-        herdrOk = true;
-        health.herdr = 'ok';
-      } catch (err) {
-        health.herdr = 'error';
-        errors.push(err instanceof Error ? err.message : String(err));
+    const results = await registry.scan({ now: t });
+    alerts = results.flatMap(r => r.alerts?.value ?? []);
+    const all = results.flatMap(r => r.scan?.value?.agents ?? []);
+    const adopted = all.filter(a => a.adopted);
+    const folded = new Set<string>();
+    const twins = new Map<string, AgentView>();
+    for (const bot of adopted) {
+      const panes = all.filter(a => a.adoptHint && a.paneId && !folded.has(a.key));
+      const exact = panes.find(a => a.paneId === bot.adoptedPane);
+      const matches = panes.filter(a => a.cwd && bot.cwd && canonicalPath(a.cwd) === canonicalPath(bot.cwd) &&
+        (a.adoptHint?.cli ?? a.cli) === bot.cli);
+      const twin = exact ?? (!bot.adoptedPane && matches.length === 1 && adopted.filter(b => b.cwd === bot.cwd && b.cli === bot.cli).length === 1 ? matches[0] : undefined);
+      if (twin) {
+        folded.add(twin.key);
+        twins.set(bot.key, twin);
+        // Carry a blocked episode and the day's count over the identity change.
+        if (!state.agents[bot.key] && state.agents[twin.key]) state.agents[bot.key] = state.agents[twin.key];
+        if (state.turns.counts[twin.key]) {
+          state.turns.counts[bot.key] = (state.turns.counts[bot.key] ?? 0) + state.turns.counts[twin.key];
+          delete state.turns.counts[twin.key];
+        }
+        delete state.agents[twin.key];
       }
     }
-
-    // botmux
-    let sessionsRaw: BotmuxSessionRaw[] = [];
-    if (deps.botmuxBin) {
-      health.botmux = 'ok';
-      if (tickNo % BOTMUX_EVERY === 0) {
-        try {
-          sessionsRaw = await readBotmuxSessions(exec, deps.botmuxBin);
-          botmuxViews = [];
-          sessionsRaw = sessionsRaw.filter(s => botmuxSessionVisible(s, now()));
-          const summaries = new Map<string, string>();
-          for (const s of sessionsRaw) {
-            botmuxViews.push(await botmuxView(s, cards));
-            if (s.taskSummary) summaries.set(`botmux:${s.sessionId}`, truncate(oneLine(s.taskSummary), 60));
-          }
-          botmuxEvents(botmuxViews, summaries, pending, bumpTurn);
-        } catch (err) {
-          health.botmux = 'error';
-          errors.push(err instanceof Error ? err.message : String(err));
-          lastBotmuxError = true;
-        }
-        if (health.botmux === 'ok') lastBotmuxError = false;
-      } else if (lastBotmuxError) health.botmux = 'error';
+    entryDirs = results.flatMap(r => [...(r.scan?.value?.localDirs ?? []), ...(r.dirs?.value ?? [])]);
+    const dirs = new Set(results.flatMap(r => (r.scan?.value?.agents ?? [])
+      .filter(v => v.cwd && (!v.hostId || v.hostId === 'local')).map(v => v.cwd!)));
+    const locations = new Map<string, Awaited<ReturnType<typeof locate>>>();
+    const uniqueDirs = [...dirs];
+    for (let start = 0; start < uniqueDirs.length; start += 8) {
+      await Promise.all(uniqueDirs.slice(start, start + 8).map(async dir => {
+        locations.set(dir, await locate(dir));
+      }));
     }
-
-    if (herdrOk) await herdrEvents(herdrViews, pending, budget, bumpTurn);
-
-    const agentViews = [...herdrViews, ...botmuxViews];
-    const summaries = loadAgentSummaries(dirname(dirname(deps.statePath)));
+    const agentViews: AgentView[] = [];
+    items = [];
+    for (const { entry, scan, itemScan, dirs, alerts: extra } of results) {
+      if (dirs?.error) errors.push(entry.id + ' dirs ' + dirs.error);
+      health[entry.id] = scan?.health ?? itemScan?.health ?? extra?.health ?? dirs?.health ?? 'absent';
+      if (extra?.error) errors.push(entry.id + ' attention ' + extra.error);
+      if (scan?.error && scan.health !== 'absent') errors.push(entry.id + ' ' + scan.error);
+      if (itemScan?.error) errors.push(entry.id + ' items ' + itemScan.error);
+      if (itemScan?.value) {
+        items.push(...itemScan.value.map(item => ({ ...item, source: entry.id })));
+        const statuses = itemStatuses[entry.id];
+        for (const item of itemScan.value) {
+          if (statuses && statuses[item.id] !== item.status) {
+            pending.push({ kind: `${entry.id}.item`, source: entry.id, text: item.bot + ' · ' + item.title + ' · ' + item.status, data: { item: item.id, status: item.status } });
+          }
+        }
+        if (itemScan.value.length) itemStatuses[entry.id] = { ...statuses, ...Object.fromEntries(itemScan.value.map(i => [i.id, i.status])) };
+      }
+      if (!scan?.value) continue;
+      const views = scan.value.agents.filter(raw => !folded.has(raw.key)).map(raw => {
+        const twin = twins.get(raw.key);
+        const v = { ...raw, sourceLabel: entry.label };
+        if (twin && needsUser(twin.status)) {
+          v.status = twin.status;
+          v.lastSaid = twin.lastSaid ?? twin.title;
+          v.statusSince = twin.statusSince;
+        }
+        if (v.repo && (!v.hostId || v.hostId === 'local')) v.repo = canonicalPath(v.repo);
+        if (v.updatedAt && v.updatedAt < (state.agents[v.key]?.updatedAt ?? 0)) {
+          v.responseHash = state.agents[v.key].responseHash;
+          v.updatedAt = state.agents[v.key].updatedAt;
+        }
+        const location = (!v.hostId || v.hostId === 'local') && v.cwd ? locations.get(v.cwd) : undefined;
+        v.repo ??= location?.repo;
+        v.branch ||= location?.branch;
+        const address = registry.route(v).address;
+        v.capabilities = { ...entry.capabilities };
+        if (!address) for (const k of ['readScreen', 'sendReply', 'sendKeys', 'focus', 'rename'] as const) delete v.capabilities[k];
+        v.card = cardForAgent(cards, v.key, v.repo, v.branch, defaultBranchOf(v.repo, v.branch))?.id
+          ?? (twin && cardForAgent(cards, twin.key)?.id);
+        const prev = state.agents[v.key];
+        if (prev && needsUser(prev.status) && needsUser(v.status)) v.statusSince = prev.since;
+        else v.statusSince ??= touchStatus(v.key, v.status, v.title, !!baselines[entry.id]).since;
+        return v;
+      });
+      agentViews.push(...views);
+      if (revisions.get(entry.id) === scan.revision && !views.some(v => twins.has(v.key) && state.agents[v.key]?.status !== v.status)) continue;
+      revisions.set(entry.id, scan.revision);
+      if (entry.sessionTurns) sessionEvents(entry, views, pending, bumpTurn);
+      else await terminalEvents(entry, views, pending, budget, bumpTurn);
+    }
+    for (let i = agentViews.length - 1; i >= 0; i--) {
+      const v = agentViews[i];
+      if (v.parentKey && ['done', 'exited'].includes(v.status)) agentViews.splice(i, 1);
+    }
+    const summaries = loadAgentSummaries(store.home);
     for (const v of agentViews) {
+      v.card ??= cardForAgent(cards, v.key, v.repo, v.branch, defaultBranchOf(v.repo, v.branch))?.id;
       v.lastTurnAt = state.agents[v.key]?.lastTurnAt;
       v.turnsToday = state.turns.counts[v.key] ?? 0;
       if (summaries[v.key]) v.summary = summaries[v.key];
@@ -561,7 +518,7 @@ export function createEngine(deps: EngineDeps): Engine {
     // repos + git
     const doGit = opts.git === true || tickNo === 0 || tickNo % GIT_EVERY === 0;
     if (doGit) {
-      const { repos: repoPaths, errors: dirErrors } = await repoSet(config, cards, agentViews, botDirs);
+      const { repos: repoPaths, errors: dirErrors } = await repoSet(config, cards, agentViews);
       const fresh = new Map<string, RepoScan>();
       const results = await Promise.all(repoPaths.map(p => scanRepo(exec, p, { now: t, dirtyCheck: true })));
       for (const s of results) if (!fresh.has(s.path)) fresh.set(s.path, s);
@@ -589,7 +546,7 @@ export function createEngine(deps: EngineDeps): Engine {
 
     // auto rule: a linked agent TRANSITIONS into working → card moves to doing.
     // Level-triggered would bounce a card the user moved back while the agent keeps working.
-    if (herdrOk || health.botmux === 'ok') {
+    if (agentViews.length) {
       let moved = false;
       for (const v of agentViews) {
         const card = v.card ? cards.find(c => c.id === v.card) : undefined;
@@ -608,11 +565,14 @@ export function createEngine(deps: EngineDeps): Engine {
     }
 
     const snapshot = buildSnapshot({ t, tz, day, cards, agentViews, scanList, health, config });
+    snapshot.errors = errors;
+    try { snapshot.attentionInbox = inbox(snapshot, config); }
+    catch (err) { errors.push('关注队列更新失败 ' + String(err)); }
     tickNo++;
     try {
       writeFileAtomic(deps.statePath, JSON.stringify(state));
     } catch (err) {
-      snapshot.health.errors.push(`保存状态失败：${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`保存状态失败：${err instanceof Error ? err.message : String(err)}`);
     }
     const json = JSON.stringify({ ...snapshot, at: 0 });
     const changed = json !== lastJson;
@@ -625,7 +585,6 @@ export function createEngine(deps: EngineDeps): Engine {
     config: ReturnType<EngineDeps['config']>,
     cards: Card[],
     agents: AgentView[],
-    botDirs: string[],
   ): Promise<{ repos: string[]; errors: Array<{ path: string; error: string }> }> {
     const ordered: string[] = [];
     const errors: Array<{ path: string; error: string }> = [];
@@ -648,7 +607,7 @@ export function createEngine(deps: EngineDeps): Engine {
       if (c.repo) ordered.push(resolveMainRepo(c.repo));
     }
     if (config.autoDiscoverRepos) {
-      const dirs = [...agents.map(a => a.cwd), ...botDirs].filter((d): d is string => !!d);
+      const dirs = [...agents.filter(a => !a.hostId || a.hostId === 'local').map(a => a.cwd), ...entryDirs].filter((d): d is string => !!d);
       for (const d of new Set(dirs)) {
         const top = await topOf(d);
         if (top) ordered.push(resolveMainRepo(top));
@@ -691,7 +650,7 @@ export function createEngine(deps: EngineDeps): Engine {
     const counts = Object.fromEntries(CARD_STATUSES.map(s => [s, 0])) as Record<CardStatus, number>;
     for (const card of cards) counts[card.status]++;
 
-    const blocked = agentViews.filter(a => a.status === 'blocked');
+    const blocked = agentViews.filter(a => needsUser(a.status));
     const stale = branchViews.filter(b => b.flags.includes('stale'));
     const stats = {
       blocked: blocked.length,
@@ -709,8 +668,13 @@ export function createEngine(deps: EngineDeps): Engine {
 
     return {
       at: t,
+      dispatchEntries: registry.dispatchIds(),
+      dispatchKinds: Object.fromEntries(registry.dispatchIds().map(id => [id, registry.get(id)!.dispatchKinds])),
+      entryLabels: Object.fromEntries(registry.status().map(e => [e.id, e.label])),
       cards,
       agents: agentViews,
+      items,
+      orcaItems: items.filter(i => i.source === 'orca'),
       branches: branchViews,
       repos: scanList.map(s => ({ path: s.path, name: s.name, defaultBranch: s.defaultBranch, error: s.error })),
       attention,
@@ -730,17 +694,20 @@ export function createEngine(deps: EngineDeps): Engine {
     todayStart: number;
   }): { attention: Attention[]; unfiled: number } {
     const { t, tz, cards, recent, todayStart } = c;
-    const out: Attention[] = [];
+    const out: Attention[] = [...alerts];
     const labelOf = (a: AgentView) => state.agents[a.key]?.label ?? agentLabel(a.cli, a.workspace, a.tab, a.repo);
 
     for (const a of c.agentViews) {
-      if (a.status === 'blocked') {
+      if (needsUser(a.status)) {
         out.push({ id: `blocked:${a.key}`, kind: 'agent-blocked', severity: 'high', title: `${labelOf(a)} 卡住了，等你确认`, detail: a.title, card: a.card, agent: a.key, repo: a.repo, branch: a.branch, since: a.statusSince });
-      } else if (a.status === 'done' && a.source === 'herdr') {
+      } else if (a.status === 'done' && a.capabilities?.notifyOnTurnDone) {
         out.push({ id: `done:${a.key}`, kind: 'agent-done', severity: 'medium', title: `${labelOf(a)} 完成了一轮，等你查看`, detail: a.title, card: a.card, agent: a.key, repo: a.repo, branch: a.branch, since: a.statusSince });
       }
     }
 
+    for (const item of items.filter(i => ['needs_you', 'needs-you'].includes(i.status))) {
+      out.push({ id: item.source + '-item:' + item.id, kind: `${item.source}-item`, severity: 'high', title: item.title, detail: item.bot + ' · ' + item.status });
+    }
     for (const q of recent.filter(e => e.kind === 'question' && e.ts >= t - DAY_MS)) {
       const answered = q.card && recent.some(e => e.card === q.card && e.source === 'user' && e.ts > q.ts);
       if (answered) continue;
@@ -762,7 +729,7 @@ export function createEngine(deps: EngineDeps): Engine {
       out.push({ id: `unmerged:${b.repo}:${b.name}`, kind: 'branch-done-unmerged', severity: 'medium', title: `${b.card ?? ''} 已完成，但分支 ${b.name} 还没合并`.trim(), card: b.card, repo: b.repo, branch: b.name, since: b.lastCommitAt || undefined });
     }
 
-    const loose = recent.filter(e => e.kind === 'agent.turn' && e.ts >= todayStart && !cardForAgent(cards, e.agent ?? '', e.repo, e.branch, defaultBranchOf(e.repo, e.branch)) && !(e.card && cards.some(x => x.id === e.card)));
+    const loose = recent.filter(e => e.kind === 'agent.turn' && registry.get(e.source)?.capabilities.notifyOnTurnDone !== false && e.ts >= todayStart && !cardForAgent(cards, e.agent ?? '', e.repo, e.branch, defaultBranchOf(e.repo, e.branch)) && !(e.card && cards.some(x => x.id === e.card)));
     const groups = new Map<string, DeckEvent[]>();
     for (const e of loose) {
       const id = `unfiled:${e.repo ?? e.agent ?? '-'}:${e.branch ?? '-'}`;

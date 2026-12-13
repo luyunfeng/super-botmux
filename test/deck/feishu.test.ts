@@ -1,3 +1,4 @@
+import { createRegistry } from '../../plugins/deck/src/adapters/registry.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,13 +21,13 @@ function mkCard(over: Partial<Card> = {}): Card {
 
 const herdrAgent: AgentView = {
   key: 'herdr:w1:p1', source: 'herdr', cli: 'claude', title: '修登录', status: 'blocked', statusSince: NOW - 720_000,
-  paneId: 'w1:p1', workspace: 'hub', tab: 'dev',
+  adoptHint: { bots: ['bot'], command: '/adopt w1:p1' }, paneId: 'w1:p1', workspace: 'hub', tab: 'dev',
 };
 const botmuxAgent: AgentView = {
   key: 'botmux:s1', source: 'botmux', cli: 'codex', title: '话题', status: 'working', feishuUrl: 'https://feishu.cn/t/1',
 };
 
-function setup(opts: { agents?: AgentView[] } = {}) {
+function setup(opts: { agents?: AgentView[]; orca?: import('../../plugins/deck/src/types.js').OrcaClient } = {}) {
   let seq = 1;
   const cards = new Map<string, Card>([['T-0001', mkCard()]]);
   const events: DeckEvent[] = [];
@@ -53,7 +54,7 @@ function setup(opts: { agents?: AgentView[] } = {}) {
   const snapshot: DeckSnapshot = {
     at: NOW, cards: [...cards.values()], agents: opts.agents ?? [herdrAgent, botmuxAgent], branches: [], repos: [],
     attention: [{ id: 'a1', kind: 'agent-blocked', severity: 'high', title: 'claude 卡住了', agent: herdrAgent.key }],
-    counts: { inbox: 0, todo: 0, doing: 1, review: 0, done: 0, dropped: 0 }, quip: '加油', health: { herdr: 'ok', botmux: 'ok', git: 'ok', errors: [] },
+    counts: { inbox: 0, todo: 0, doing: 1, review: 0, done: 0, dropped: 0 }, quip: '加油', health: { herdr: 'ok', botmux: 'ok', git: 'ok' },
   };
   const herdr = {
     readScreen: vi.fn(async () => 'line1\nline2'),
@@ -61,9 +62,9 @@ function setup(opts: { agents?: AgentView[] } = {}) {
     sendKeys: vi.fn(async () => {}),
   };
   const deps: FeishuDeps = {
+    registry: createRegistry({ orca: opts.orca, herdr: herdr as unknown as HerdrClient }),
     store: store as any,
     engine: { current: () => snapshot, tick: async () => ({ snapshot, newEvents: [], changed: false }) },
-    herdr: herdr as unknown as HerdrClient,
     config: () => ({ timezone: 'Asia/Shanghai', tone: 'snark' }) as DeckConfig,
     webUrl: () => 'http://x/?t=1',
     now: () => NOW,
@@ -346,4 +347,36 @@ describe('feishu handlers', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+it('routes an Orca card reply to Orca and leaves terminal keys disabled', async () => {
+  const a: AgentView = { key: 'orca:1', source: 'orca', paneId: 'orca_session_id:1', cli: 'codex', title: 'task', status: 'idle' };
+  const prompt = vi.fn(async () => {});
+  const orca: import('../../plugins/deck/src/types.js').OrcaClient = {
+    async createWorktree() { throw new Error('unexpected worktree'); },
+      async scanWorkspaces() { return {agents: [a], localDirs: []}; }, async listItems() { return []; },
+    async readScreen() { return 'orca log'; }, prompt, async launch() { return '1'; },
+  };
+  const { act, cmd, deps, herdr } = setup({ agents: [a], orca });
+  const card = (await act('deck.peek', {agent: a.key})).ack?.card;
+  expect(JSON.stringify(card)).toContain('orca log');
+  expect(actionsIn(card)).not.toContain('deck.keys');
+  expect((await act('deck.prompt', {agent: a.key}, {text: 'go'})).ack?.toast?.type).toBe('success');
+  expect(prompt).toHaveBeenCalledWith('orca_session_id:1', 'go');
+  expect(herdr.prompt).not.toHaveBeenCalled();
+  deps.dispatch = vi.fn(async () => ({ok: true, message: 'sent'}));
+  await cmd('dispatch 1 codex', false);
+  expect(deps.dispatch).not.toHaveBeenCalled();
+  await cmd('dispatch 1 codex');
+  expect(deps.dispatch).toHaveBeenCalledWith('T-0001', 'codex', undefined);
+});
+
+it('handles an office callback while the first development snapshot is unavailable', async () => {
+  const {deps} = setup();
+  const trigger = vi.fn();
+  const tick = vi.fn(async () => {throw Error('offline');});
+  const handlers = createFeishuHandlers({...deps,engine:{current:()=>undefined,tick},triggerPersonalTriage:trigger});
+  await handlers.handleCardAction({actionName:'deck.story_refresh',action:{value:{}},privileges:{canOperate:true}} as PluginCardActionRequest);
+  expect(trigger).toHaveBeenCalledOnce();
+  expect(tick).not.toHaveBeenCalled();
 });
