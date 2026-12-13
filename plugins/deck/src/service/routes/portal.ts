@@ -103,7 +103,8 @@ export async function portalApi(opts: DeckServerOptions, now: () => number, snap
 
     if (method === 'GET' && path === '/api/hub/status') {
       const snap = await snapshot();
-      const pa = visiblePersonalActions(loadPersonalActionsState(opts.deckHome));
+      const actions = loadPersonalActionsState(opts.deckHome);
+      const pa = visiblePersonalActions(actions);
       const bmPort = opts.botmuxDashboard?.port ?? 7891;
       const hostBase = opts.loadConfig().web.publicUrl;
       const bmBase = resolveBotmuxBase();
@@ -133,7 +134,8 @@ export async function portalApi(opts: DeckServerOptions, now: () => number, snap
           url: hostBase ? `${hostBase.replace(/\/+$/, '')}/` : `http://127.0.0.1:${actualPort}/`,
           agents: snap.agents.length,
           needsYou: pa.active.length,
-          stories: (loadPersonalActionsState(opts.deckHome).storyline ?? []).length,
+          stories: actions.storyline.length,
+          triageMetrics: actions.triage?.metrics,
           branches: dirtyBranches,
         },
         botmux: {

@@ -1,6 +1,8 @@
 // Unified Super Agent Portal (/hub) — Apple HIG two-layer adaptive layout (Liquid Glass navigation + grouped content layer).
 // Icons: custom minimal 1.75px-stroke inline vector SVGs aligned with system text weight (no external assets).
 
+import { DEFAULT_BASE_OVERVIEW } from '../core/config.js';
+
 export const DECK_FAVICON_DATA_URI =
   'data:image/svg+xml,' + encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
@@ -12,7 +14,9 @@ export const DECK_FAVICON_DATA_URI =
     + '</svg>',
   );
 
-export function renderHubPageHtml(): string {
+export function renderHubPageHtml(overview = DEFAULT_BASE_OVERVIEW): string {
+  const focus = overview.enabled && overview.focusViewUrl.startsWith('https://')
+    ? overview.focusViewUrl.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;') : '';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -730,6 +734,7 @@ a.list-row:active, button.list-row:active { background: var(--fill); }
 
         <div class="spot-actions">
           <a id="go-deck" class="btn btn--prominent" href="/">打开指挥台</a>
+          ${focus ? `<a id="go-base" class="btn btn--tinted" href="${focus}" target="_blank" rel="noopener noreferrer">多维表格总览</a>` : ''}
           <a id="go-deck-blank" class="btn btn--tinted" href="/" target="_blank" rel="noopener">新窗口打开</a>
         </div>
       </section>

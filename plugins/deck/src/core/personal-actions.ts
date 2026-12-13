@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PersonalFeishuSnapshot, PersonalMessageItem } from '../scan/feishu-personal.js';
 import type { RepoMemorySummary } from './personal-memory.js';
+import type { EntryItem } from '../types.js';
 import { writeFileAtomic } from './paths.js';
 import { feishuText, hasBroadcast, isAcknowledgement } from './feishu-text.js';
 import { oneLine, truncate } from './text.js';
@@ -24,8 +25,13 @@ export interface PersonalStoryEntry {
 }
 
 export interface DevStoryContext {
-  agents: Array<{ title: string; brief?: string; repo?: string; branch?: string; status: string }>;
+  agents: Array<{ key?: string; title: string; brief?: string; repo?: string; branch?: string; status: string }>;
   recentCommits: string[];
+  cards?: Array<{ id: string; title: string; status: string; due?: string }>;
+  items?: EntryItem[];
+  removed?: string[];
+  reviewDigest?: string;
+  incremental?: boolean;
 }
 
 export interface PersonalActionItem {
@@ -63,7 +69,17 @@ export interface DismissedActionMeta {
   mergedIds?: string[];
 }
 
+export interface TriageCheckpoint {
+  scope: string;
+  fingerprint: string;
+  records: Record<string, string>;
+  modelItems: PersonalActionItem[];
+  digest?: PersonalFeishuSnapshot['digest'];
+  metrics: { skippedUnchangedCount: number; estimatedSavedCalls: number; estimatedSavedTokens: number };
+}
+
 export interface PersonalActionsState {
+  triage?: TriageCheckpoint;
   updatedAt: number;
   engine?: string;
   items: PersonalActionItem[];
@@ -272,6 +288,7 @@ export function loadPersonalActionsState(deckHome: string): PersonalActionsState
     }
     return {
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
+      ...(raw.triage?.records && Array.isArray(raw.triage.modelItems) && raw.triage.metrics ? { triage: raw.triage } : {}),
       ...(typeof raw.engine === 'string' ? { engine: raw.engine } : {}),
       items,
       storyline,
@@ -290,7 +307,7 @@ function savePersonalActionsState(deckHome: string, state: PersonalActionsState)
     entries.sort((a, b) => b[1].dismissedAt - a[1].dismissedAt);
     state.dismissed = Object.fromEntries(entries.slice(0, MAX_DISMISSED));
   }
-  writeFileAtomic(personalActionsPath(deckHome), JSON.stringify(state, null, 2) + '\n');
+  writeFileAtomic(personalActionsPath(deckHome), JSON.stringify(state, null, 2) + '\n', 0o600);
   return state;
 }
 
@@ -453,6 +470,11 @@ export function buildPersonalTriagePrompt(
 ): string {
   const owner = snap.ownerName || '我';
   const sections: string[] = [];
+  if (dev?.incremental) {
+    sections.push('本轮只含增量。只返回有变化的故事线和事项，允许空数组。不要补写未提供的消息。');
+    if (dev.removed?.length) sections.push('已离开当前列表，不再生成待办：' + dev.removed.slice(0, 30).join('、'));
+    if (dev.reviewDigest) sections.push('手动刷新，无新增数据。仅复核上次摘要，不新增事项：' + dev.reviewDigest);
+  }
 
   if (activeMemory.length) {
     sections.push('【我的长期热记忆（项目背景/对接人/既定口径）】');
@@ -518,16 +540,16 @@ export function buildPersonalTriagePrompt(
   if (snap.tasks.length) {
     sections.push('\n【飞书待办】');
     for (const t of snap.tasks.slice(0, 6)) {
-      sections.push(`- [${t.id}] ${truncate(t.title, 70)}`);
+      sections.push(`- [${t.id}] ${truncate(t.title, 70)} ${t.status ?? ''}${t.at ? ' 截止 ' + new Date(t.at).toISOString() : ''}`);
     }
   }
   if (snap.approvals.length) {
     sections.push('\n【待审批】');
     for (const a of snap.approvals.slice(0, 5)) {
-      sections.push(`- [${a.id}] ${truncate(a.title, 70)}`);
+      sections.push(`- [${a.id}] ${truncate(a.title, 70)} ${a.status ?? ''}${a.urgent ? ' 加急' : ''}`);
     }
   }
-  if (dev && (dev.agents.length || dev.recentCommits.length)) {
+  if (dev && (dev.agents.length || dev.recentCommits.length || dev.cards?.length || dev.items?.length)) {
     sections.push('\n【本机研发进展】');
     for (const a of dev.agents.slice(0, 4)) {
       sections.push(`- [Agent/${a.status}] ${a.title}${a.repo ? `(${a.repo})` : ''}${a.brief ? `：${truncate(a.brief, 50)}` : ''}`);
@@ -535,11 +557,17 @@ export function buildPersonalTriagePrompt(
     for (const c of dev.recentCommits.slice(0, 4)) {
       sections.push(`- [git] ${truncate(c, 70)}`);
     }
+    for (const c of dev.cards?.slice(0, 12) ?? []) {
+      sections.push(`- [看板/${c.id}/${c.status}] ${truncate(c.title, 70)} ${c.due ?? ''}`);
+    }
+    for (const i of dev.items?.slice(0, 12) ?? []) {
+      sections.push(`- [${i.source ?? 'Item'}/${i.id}/${i.status}] ${truncate(i.title, 70)}`);
+    }
   }
 
   return [
     `你是 ${owner} 的工作助手。严禁调用任何工具/命令/网络，仅基于下方文本直接输出一个紧凑合法的 JSON（总输出控制在 1600 字以内，不要 markdown 代码块，不要解释）：`,
-    `1. storyline（3~5条）：把会议、标签群、私聊和代码里的同一条工作线索串起来；summary<=60字，timeline 2~3条每条<=35字，nextStep<=30字。`,
+    `1. storyline（${dev?.incremental ? '0~5' : '3~5'}条）：把会议、标签群、私聊和代码里的同一条工作线索串起来；summary<=60字，timeline 2~3条每条<=35字，nextStep<=30字。`,
     `2. items（最多8条，按重要紧急排序，**严格按“群/话题/私聊会话”合并成一件事，禁止按单条消息拆分**）：同一个群（或话题群的同一话题）、同一个私聊对象里围绕同一件事的多条讨论，只输出 1 条合并后的 item，使用该会话块的方括号 ID，把多个要点收拢写进 title(<=22字) 和 detail(<=65字)；who 写「群名 · 发起人」或「私聊人名/会议名」。过滤闲聊与机器人播报。`,
     `3. memorySuggestions（0~2条，每条<=50字）：值得长期记住且不在热记忆里的核心口径/对接人，没有输出 []。`,
     'JSON格式：{"digest":"3~4条要点用\\n分隔每条-开头","storyline":[{"id":"story:slug","topic":"<=16字线索名","status":"active|waiting|done","summary":"<=60字","timeline":["MM-DD 关键节点"],"nextStep":"<=30字","sources":["来源名"],"refId":"原始方括号ID如 meeting:xxx"}],"items":[{"id":"原始方括号ID","source":"meeting|at|dm|task|approval","title":"<=22字","who":"群名 · 人或会议","detail":"<=65字","due":"","priority":"high|medium|low"}],"memorySuggestions":[]}',
@@ -564,6 +592,8 @@ export function parsePersonalTriageOutput(
   } catch {
     return undefined;
   }
+
+  if (!Array.isArray(parsed.items) && !Array.isArray(parsed.storyline) && typeof parsed.digest !== 'string') return undefined;
 
   // Build lookup maps of source URLs and conversation metadata so LLM never drops links or splits same-group/thread matters
   const urlById = new Map<string, string>();
@@ -730,6 +760,7 @@ export function saveTriagedPersonalActions(
   now = Date.now(),
   storyline?: PersonalStoryEntry[],
   memorySuggestions?: string[],
+  triage?: TriageCheckpoint,
 ): PersonalActionsState {
   const prev = loadPersonalActionsState(deckHome);
   // Search for sent messages has a shorter look-back than incoming mentions.
@@ -748,6 +779,7 @@ export function saveTriagedPersonalActions(
     return item;
   });
   const next: PersonalActionsState = {
+    triage: triage ?? prev.triage,
     updatedAt: now,
     ...(engine ? { engine } : {}),
     items,

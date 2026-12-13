@@ -8,8 +8,8 @@ import { formatAssistantLabel, resolveFeishuDigestSpec, runAssistantPrompt, runF
 import { createExec } from '../core/exec.js';
 import { loadConfig, saveConfig, updateConfig } from '../core/config.js';
 import { parseAgentSummaryOutput } from '../core/agent-summaries.js';
-import { buildPersonalTriagePrompt, parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
-import { discoverRepoMemories, loadHotMemory } from '../core/personal-memory.js';
+import { parsePersonalTriageOutput, type DevStoryContext } from '../core/personal-actions.js';
+import { loadHotMemory } from '../core/personal-memory.js';
 import { ensureDeckDirs, resolveDeckHome, resolvePluginHome } from '../core/paths.js';
 import { createStore } from '../core/store.js';
 import { writeBoardFiles } from '../core/board-md.js';
@@ -129,16 +129,15 @@ async function main(): Promise<void> {
     return out ? out.trim().slice(0, 600) : undefined;
   };
 
-  const triagePersonal = async (snap: PersonalFeishuSnapshot, dev?: DevStoryContext) => {
+  const triagePersonal = async (snap: PersonalFeishuSnapshot, dev: DevStoryContext, prompt: string) => {
     const cfg = config();
     const spec = resolveFeishuDigestSpec(cfg);
     if (!spec) return undefined;
-    const hasData = snap.meetings.length || snap.tagGroups.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length;
+    const hasData = snap.meetings.length || snap.tagGroups.length || snap.atMe.length || snap.dms.length || snap.tasks.length || snap.approvals.length ||
+      dev.agents.length || dev.recentCommits.length || dev.cards?.length || dev.items?.length || dev.incremental;
     const engine = formatAssistantLabel(spec);
     if (!hasData) return { digest: '近期暂无需要关注的飞书消息或会议遗留。', items: [], storyline: [], memorySuggestions: [], engine };
     const hot = loadHotMemory(deckHome);
-    const repoMemories = discoverRepoMemories(repoPaths(), 12);
-    const prompt = buildPersonalTriagePrompt(snap, dev, hot.entries, repoMemories);
     const out = await runFeishuDigestPrompt(exec, cfg, prompt, { timeoutMs: 240_000 });
     if (!out) return undefined;
     const parsed = parsePersonalTriageOutput(out, snap);

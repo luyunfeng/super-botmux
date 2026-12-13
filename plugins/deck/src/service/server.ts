@@ -17,7 +17,7 @@ import type {
   AgentSummary, AgentView, BoardInput, Card, CardPatch, DeckConfig, DeckEvent, DeckSnapshot, Engine, EventKind, EventQuery, Exec,
   FeishuHandlers, NewCard, Notifier, Recap, RecapInput, RecapRange, RecapRangeName, Store, TickResult,
 } from '../types.js';
-import { patchEngine } from '../core/config.js';
+import { DEFAULT_BASE_OVERVIEW, patchBaseOverview, patchEngine } from '../core/config.js';
 import { CARD_KINDS, CARD_STATUSES, needsUser } from '../types.js';
 import { normalizeCardId } from '../core/ids.js';
 import { oneLine, truncate } from '../core/text.js';
@@ -69,7 +69,8 @@ export interface DeckServerOptions {
   digestPersonal?: (snap: PersonalFeishuSnapshot) => Promise<string | undefined>;
   triagePersonal?: (
     snap: PersonalFeishuSnapshot,
-    dev?: DevStoryContext,
+    dev: DevStoryContext,
+    prompt: string,
   ) => Promise<{ digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; memorySuggestions?: string[]; engine?: string } | undefined>;
   restartService?: (target: 'deck' | 'botmux' | 'herdr-reload') => Promise<{ message: string }>;
   feishuH5?: DeckFeishuH5Config;
@@ -221,6 +222,9 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
       next.repos = absPaths(value, 'repos');
     } else if (key === 'ignoreRepos') {
       next.ignoreRepos = absPaths(value, 'ignoreRepos');
+    } else if (key === 'baseOverview') {
+      try { next.baseOverview = patchBaseOverview(cfg.baseOverview, value); }
+      catch (e) { bad((e as Error).message); }
     } else if (key === 'feishuWatchTags') {
       if (!isStrArr(value) || value.length > 20) bad('feishuWatchTags 必须是标签名字符串数组（最多 20 个）');
       next.feishuWatchTags = (value as string[]).map(x => oneLine(x).trim().slice(0, 40)).filter(Boolean);
@@ -275,6 +279,7 @@ function applyConfigPatch(cfg: DeckConfig, body: Record<string, unknown>): DeckC
 
 function publicConfig(cfg: DeckConfig): unknown {
   const copy = structuredClone(cfg);
+  copy.baseOverview ??= DEFAULT_BASE_OVERVIEW;
   delete copy.notify.ownerOpenId;
   return copy;
 }
@@ -878,7 +883,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
     }
     if (method === 'GET' && path === '/architecture') return servePage(res, 'architecture.html');
     if (method === 'GET' && path === '/') return servePage(res);
-    if (method === 'GET' && path === '/hub') return sendText(res, 200, renderHubPageHtml(), 'text/html');
+    if (method === 'GET' && path === '/hub') return sendText(res, 200, renderHubPageHtml(opts.loadConfig().baseOverview), 'text/html');
     if (method === 'GET' && (path === '/hub/go/dashboard' || path === '/hub/go/workbench')) {
       const h5 = !!opts.botmuxDashboard?.h5Enabled && isFeishuClientUserAgent(req.headers['user-agent']);
       const links = botmuxLinks(resolveBotmuxBase(), h5);
@@ -982,7 +987,7 @@ export async function startDeckServer(opts: DeckServerOptions): Promise<DeckServ
   return {
     port: actualPort,
     webToken,
-    triggerPersonalTriage: (triageOpts) => runPersonalTriage(true, triageOpts),
+    triggerPersonalTriage: (triageOpts) => runPersonalTriage(true, { ...triageOpts, force: true }),
     async close() {
       closed = true;
       for (const t of timers) { clearTimeout(t); clearInterval(t); }

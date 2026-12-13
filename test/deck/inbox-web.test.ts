@@ -93,6 +93,8 @@ it.runIf(existsSync(executablePath))('runs H5, hub, tabs, settings, drawer and c
     const page = await context.newPage();
     await page.goto(base + '/hub');
     await page.waitForURL(base + '/hub');
+    const focus = (await (await context.request.get(base + '/api/config')).json()).baseOverview.focusViewUrl;
+    expect(await page.locator('#go-base').getAttribute('href')).toBe(focus);
     for (const [id, path] of [['go-wb', '/auth/feishu?returnTo=%2F%23%2Fagent-workbench'], ['go-dash', '/auth/feishu']]) {
       await page.locator('#' + id).click();
       await page.waitForURL(dashboard + path);
@@ -140,11 +142,15 @@ it.runIf(existsSync(executablePath))('runs H5, hub, tabs, settings, drawer and c
     await page.locator('[data-act=open-agent]').first().click();
     await page.locator('#drawer [data-act=close-drawer]').click();
     await page.locator('#btn-settings').click();
+    expect(await page.locator('#go-base').getAttribute('href')).toBe(focus);
+    await page.locator('#base-overview [name=focusViewUrl]').fill(focus + '&demo=1');
     await page.locator('#engine-form [name=quietHours]').fill('10:30-11:00');
     await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/config') && r.request().method() === 'PATCH'),
       page.locator('#engine-form [type=submit]').click()]);
     expect((await (await context.request.get(base + '/api/config')).json()).notify.quietHours).toEqual(['10:30-11:00']);
     await page.locator('#settings [data-act=settings-toggle]').click();
+    await page.waitForSelector('#go-base[href$="demo=1"]');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1280, height: 850 });
     for (const key of await page.locator('#tabs [data-tab]').evaluateAll(nodes => nodes.map(n => n.getAttribute('data-tab')))) {
       await page.locator('#tab-' + key).click();

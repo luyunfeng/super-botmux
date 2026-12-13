@@ -602,6 +602,9 @@ pre.screen.tall { max-height: 66vh; }
 #engine-form > .line:last-child { padding:16px 0; border-bottom:1px solid var(--border) }
 .engine-grid { display:grid; grid-template-columns:1fr 1.65fr 1fr; gap:12px; margin-top:14px }
 .engine-grid label { min-width:0 }
+#base-overview .engine-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+#base-overview label:nth-child(2) { grid-column:auto; order:0 }
+#base-overview label:has(input[type=url]) { grid-column:1/-1 }
 .engine-grid :is(input,select) { margin-top:4px; padding:8px 10px; font-size:.875rem; color:var(--fg); background:var(--surface-muted) }
 .engine-grid :is(input,select):focus { background:var(--surface) }
 .route-row { grid-template-columns:1fr 1.6fr 1fr auto; gap:8px; align-items:end }
@@ -1123,13 +1126,15 @@ function renderHeader() {
     return '<span aria-label="' + esc(name + ' ' + word) + '" title="' + esc(tip) + '"><i class="dot ' + cls + '"></i>' + esc(name) + '</span>';
   };
   setHTML($('#health'), Object.entries(h).filter(([key]) => key !== 'errors').map(([key, value]) => dot(SOURCE_LABEL[key] || key, value)).join(''));
-  const L = S.links;
-  if (L) {
-    setHTML($('#ext-links'),
+  renderExternalLinks();
+}
+function renderExternalLinks() {
+  const L = S.links || {}, base = S.config?.baseOverview;
+  setHTML($('#ext-links'),
+      (base?.enabled && base.focusViewUrl?.startsWith('https://') ? '<a id="go-base" class="btn" href="' + esc(base.focusViewUrl) + '" target="_blank" rel="noopener noreferrer" title="打开今日聚焦视图">多维表格总览 ↗</a>' : '') +
       (L.workbench ? '<a class="btn" href="' + esc(L.workbench) + '" target="_blank" rel="noopener" title="打开 botmux 多话题工作台">工作台 ↗</a>' : '') +
       (L.dashboard ? '<a class="btn" href="' + esc(L.dashboard) + '" target="_blank" rel="noopener" title="打开 botmux 后台管理面板">后台管理 ↗</a>' : '') +
       (L.dashboard ? '<button class="btn" type="button" data-act="nav-menu" aria-haspopup="menu" title="直达机器人、群角色、定时任务等管理页">更多 ▾</button>' : ''));
-  }
 }
 function visibleInbox(s) {
   return s.attentionInbox?.filter(a => !S.pendingDismiss.has(a.officeId));
@@ -2383,6 +2388,11 @@ function engineSettings(c) {
         '<label>思考强度<input name="effort" list="engine-effort" placeholder="默认" value="' + esc(item.effort) + '"></label></div></section>';
     }).join('') +
     '<p class="muted">研发和预跑可手填受信任的 CLI 名称。自定义程序需支持 -p 提示词，以及选填的 --model 和 --effort。</p>' +
+    (c.baseOverview ? '<section id="base-overview"><label class="line"><b>多维表格总览</b><input name="enabled" type="checkbox"' + (c.baseOverview.enabled ? ' checked' : '') + '></label>' +
+      '<div class="muted">在总控台和指挥台顶栏显示入口，打开今日聚焦视图。</div><div class="engine-grid">' +
+      [['baseToken', 'Base Token', 'text'], ['dashboardId', 'Dashboard ID', 'text'], ['url', '多维表格链接', 'url'], ['focusViewUrl', '今日聚焦视图链接', 'url']]
+        .map(([key, label, type]) => '<label>' + label + '<input required spellcheck="false" type="' + type + '" name="' + key + '" value="' + esc(c.baseOverview[key]) + '"></label>').join('') +
+      '</div></section>' : '') +
     '<div class="line"><b>项目路由</b><button type="button" class="btn sm" data-act="route-add">添加路由</button></div>' +
     '<div class="muted">按顺序匹配首个关键词。仓库填绝对路径或 ~/ 路径，分支可留空。</div>' +
     '<div id="route-rows">' + (c.projectRoutes || []).map(routeEditor).join('') + '</div>' +
@@ -2392,6 +2402,10 @@ function engineSettings(c) {
 }
 function engineChanges(form) {
   const patch = {};
+  for (const field of $$('#base-overview input[data-changed]', form)) {
+    patch.baseOverview ??= {};
+    patch.baseOverview[field.name] = field.type === 'checkbox' ? field.checked : field.value.trim();
+  }
   for (const row of $$('[data-engine]', form)) {
     const key = row.dataset.engine;
     const cli = $('[name=cli]', row).value.trim();
@@ -2435,6 +2449,7 @@ document.addEventListener('submit', async e => {
   } finally { form.inert = false; }
 });
 function renderSettings() {
+  renderExternalLinks();
   const draft = $('#engine-form[data-dirty]');
   const c = S.config || {};
   const n = c.notify || {};

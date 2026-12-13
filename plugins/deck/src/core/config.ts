@@ -1,10 +1,19 @@
 // ~/deck/config.json: defaults, tolerant loading, validated dotted-key edits.
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type DeckConfig, type EngineConfig } from '../types.js';
+import { ASSISTANT_CLIS, ASSISTANT_EFFORTS, type BaseOverview, type DeckConfig, type EngineConfig } from '../types.js';
 import { canonicalPath, withFileLock, writeFileAtomic } from './paths.js';
 
+const baseToken = 'O559bs25ka87zosUA5Wcr9WInsg';
+const baseUrl = `https://bytedance.larkoffice.com/base/${baseToken}`;
+export const DEFAULT_BASE_OVERVIEW: BaseOverview = {
+  enabled: true, baseToken, url: baseUrl,
+  focusViewUrl: baseUrl + '?table=tblV4HYYdQc3zLUN&view=vew68nwq2J',
+  dashboardId: 'blkk0bwaqRInSk8R',
+};
+
 export const DEFAULT_CONFIG: DeckConfig = {
+  baseOverview: DEFAULT_BASE_OVERVIEW,
   allowPersonalTools: false,
   assistantName: '助手',
   projectRoutes: [],
@@ -46,6 +55,25 @@ export const DEFAULT_CONFIG: DeckConfig = {
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
+export function patchBaseOverview(current: BaseOverview = DEFAULT_BASE_OVERVIEW, patch: unknown): BaseOverview {
+  if (!isObject(patch)) throw new Error('baseOverview 必须是对象');
+  const next = { ...current };
+  for (const [key, raw] of Object.entries(patch)) {
+    if (key === 'enabled' && typeof raw === 'boolean') { next.enabled = raw; continue; }
+    const v = typeof raw === 'string' ? raw.trim() : '';
+    if ((key === 'baseToken' || key === 'dashboardId') && /^[\w-]{1,128}$/.test(v)) {
+      next[key] = v;
+    } else if (key === 'url' || key === 'focusViewUrl') {
+      const url = URL.canParse(v) ? new URL(v) : undefined;
+      if (!url || url.protocol !== 'https:' || url.username || url.password || v.length > 2048 ||
+          !/(^|\.)(feishu\.cn|larkoffice\.com|larksuite\.com)$/i.test(url.hostname))
+        throw new Error('请填写飞书多维表格的 HTTPS 链接');
+      next[key] = url.href;
+    } else throw new Error('baseOverview.' + key + ' 不可修改或格式不对');
+  }
+  return next;
+}
+
 function merge(base: unknown, over: unknown): unknown {
   if (!isObject(base) || !isObject(over)) return over === undefined ? base : over;
   const out: Record<string, unknown> = { ...base };
@@ -81,6 +109,8 @@ export function saveConfig(home: string, cfg: DeckConfig): void {
 }
 
 function normalizeConfig(cfg: DeckConfig) {
+  try { cfg.baseOverview = patchBaseOverview(undefined, cfg.baseOverview ?? {}); }
+  catch { cfg.baseOverview = { ...DEFAULT_BASE_OVERVIEW, enabled: false }; }
   for (const k of ['repos', 'ignoreRepos'] as const)
     cfg[k] = [...new Set((Array.isArray(cfg[k]) ? cfg[k] : []).filter(p => typeof p === 'string' && p).map(canonicalPath))];
   if (cfg.entries && (!Array.isArray(cfg.entries) || !cfg.entries.every(k => typeof k === 'string'))) delete cfg.entries;
@@ -189,7 +219,9 @@ export function setConfigValue(cfg: DeckConfig, dottedKey: string, raw: string):
     throw new Error(`${dottedKey} 的值类型不对。`);
   }
   if (Array.isArray(sample) && !Array.isArray(value)) throw new Error(`${dottedKey} 需要 JSON 数组。`);
-  if (path.length === 2 && (path[0] === 'assistant' || path[0] === 'preRunner' || path[0] === 'feishuDigest')) {
+  if (path[0] === 'baseOverview') {
+    next.baseOverview = patchBaseOverview(cfg.baseOverview, path.length === 1 ? value : { [last]: value });
+  } else if (path.length === 2 && (path[0] === 'assistant' || path[0] === 'preRunner' || path[0] === 'feishuDigest')) {
     next[path[0]] = patchEngine(cfg, path[0], { [last]: value });
   } else if (dottedKey === 'assistant' || dottedKey === 'preRunner' || dottedKey === 'feishuDigest') {
     node[last] = patchEngine(cfg, dottedKey, value);

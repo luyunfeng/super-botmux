@@ -8,6 +8,7 @@ import { oneLine, truncate } from '../core/text.js';
 export interface PersonalTimelineItem {
   id: string;
   kind: 'event' | 'task' | 'approval' | 'deadline';
+  status?: string;
   title: string;
   at?: number;
   endAt?: number;
@@ -386,6 +387,7 @@ export async function fetchPersonalFeishu(
         const item: PersonalTimelineItem = {
           id: `task:${id}`,
           kind: 'task',
+          ...(r.status != null ? { status: String(r.status) } : {}),
           title: truncate(oneLine(String(r.summary ?? r.title ?? '待办任务')), 80),
           at,
           dayOnly: r.due?.is_all_day === true,
@@ -407,6 +409,7 @@ export async function fetchPersonalFeishu(
         approvals.push({
           id: `approval:${id}`,
           kind: 'approval',
+          ...(r.status != null ? { status: String(r.status) } : {}),
           urgent: r.is_urgent === true || r.urgent === true,
           title: truncate(oneLine(String(r.title || r.approval_name || '待处理审批')), 80),
           at: parseTs(r.start_time ?? r.create_time),

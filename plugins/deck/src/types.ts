@@ -205,8 +205,17 @@ export interface BotRoleNote {
   updatedAt: number;
 }
 
+export interface BaseOverview {
+  enabled: boolean;
+  baseToken: string;
+  url: string;
+  focusViewUrl: string;
+  dashboardId: string;
+}
+
 /** `~/deck/config.json`. Every field has a default; see core/config.ts. */
 export interface DeckConfig {
+  baseOverview?: BaseOverview;
   entries?: string[];
   allowPersonalTools?: boolean;
   assistantName?: string;

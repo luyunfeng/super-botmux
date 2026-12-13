@@ -531,3 +531,50 @@ it('saves engine, route and quiet-hour changes together under the config lock', 
     notify: { quietHours: [] }, projectRoutes: [] });
   expect(loadConfig(dir).assistant?.model).toBeUndefined();
 });
+
+it('edits only whitelisted Base fields under the config lock and renders the current focus view on /hub', async () => {
+  updateConfig(dir, cfg => ({ ...cfg, web: { bind: '0.0.0.0', port: 9388, publicUrl: 'http://10.37.254.93:9388' } }));
+  const { call } = await boot({ loadConfig: () => loadConfig(dir), updateConfig: fn => updateConfig(dir, fn) });
+  const patch = (baseOverview: unknown) => call('/api/config', { method: 'PATCH', body: { baseOverview } });
+  const defaults = (await (await call('/api/config')).json()).baseOverview;
+  expect(defaults).toEqual({
+    enabled: true, baseToken: 'O559bs25ka87zosUA5Wcr9WInsg', dashboardId: 'blkk0bwaqRInSk8R',
+    url: 'https://bytedance.larkoffice.com/base/O559bs25ka87zosUA5Wcr9WInsg',
+    focusViewUrl: 'https://bytedance.larkoffice.com/base/O559bs25ka87zosUA5Wcr9WInsg?table=tblV4HYYdQc3zLUN&view=vew68nwq2J',
+  });
+  const hub = async () => (await (await call('/hub')).text()).replaceAll('&amp;', '&');
+  expect(await hub()).toContain('href="' + defaults.focusViewUrl + '"');
+  const focusViewUrl = defaults.url + '?table=tblOther&view=vewOther';
+  expect((await patch({ focusViewUrl })).status).toBe(200);
+  expect(loadConfig(dir).baseOverview).toEqual({ ...defaults, focusViewUrl });
+  expect(await hub()).toContain('href="' + focusViewUrl + '"');
+  for (const invalid of [{ enabled: 'true' }, { focusViewUrl: 'javascript:alert(1)' },
+    { url: 'https://feishu.cn.invalid/base/fake' }, { ownerOpenId: 'x' }, { baseToken: 123 }, null]) {
+    expect((await patch(invalid)).status).toBe(400);
+  }
+  expect((await patch({ enabled: false })).status).toBe(200);
+  expect(await hub()).not.toContain('id="go-base"');
+  const cfg = loadConfig(dir);
+  expect(cfg.baseOverview).toEqual({ ...defaults, focusViewUrl, enabled: false });
+  expect(cfg.web).toEqual({ bind: '0.0.0.0', port: 9388, publicUrl: 'http://10.37.254.93:9388' });
+  expect(cfg.notify.quietHours).toContain('12:00-14:00');
+  expect(cfg.notify.quietHours).toContain('22:00-08:00');
+});
+
+it('uses the saved result for digest requests and forces a fresh pass for web and Feishu rescans', async () => {
+  let calls = 0;
+  let digests = 0;
+  const { call } = await boot({
+    fetchPersonal: async () => ({ at: Date.now(), profile: 'test', gaps: [], atMe: [], dms: [], meetings: [], flags: [],
+      tagGroups: [], timeline: [], tasks: [{ id: 'task:1', title: '测试', kind: 'task' }], approvals: [] }),
+    triagePersonal: async () => ({ items: [], digest: 'result-' + ++calls }),
+    digestPersonal: async () => String(++digests),
+  });
+  const post = async (path: string) => (await call('/api/personal/' + path, { method: 'POST', body: {} })).json();
+  expect((await post('digest')).digest.text).toBe('result-1');
+  expect((await post('digest')).actions.metrics.skippedUnchangedCount).toBe(1);
+  expect((await post('triage')).personal.digest.text).toBe('result-2');
+  await server!.triggerPersonalTriage();
+  expect(calls).toBe(3);
+  expect(digests).toBe(0);
+});

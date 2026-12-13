@@ -4,17 +4,18 @@ import { feishuText } from '../../core/feishu-text.js';
 import { HttpError, isStr, readJson, sendJson } from './http.js';
 import type { PersonalFeishuSnapshot } from '../../scan/feishu-personal.js';
 import {
-  buildFallbackPersonalActions, officePriority, reconcilePersonalReplies,
+  buildFallbackPersonalActions, buildPersonalTriagePrompt, officePriority, reconcilePersonalReplies,
   dismissMemorySuggestion,
   dismissPersonalAction,
   loadPersonalActionsState,
   restorePersonalAction,
   saveTriagedPersonalActions,
   visiblePersonalActions,
-  type DevStoryContext,
   type PersonalActionItem,
-  type PersonalStoryEntry,
+  type PersonalActionsState,
+  type TriageCheckpoint,
 } from '../../core/personal-actions.js';
+import { devStoryContext, mergeActions, prepareTriage } from '../../core/triage-delta.js';
 import {
   addHotMemory,
   archiveHotMemory,
@@ -55,6 +56,7 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
       updatedAt: st.updatedAt,
       engine: st.engine,
       running: Boolean(triageInflight),
+      metrics: st.triage?.metrics,
     };
   };
 
@@ -81,87 +83,121 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
     return { ...hot, archives, repoMemories, suggestions };
   };
 
-  const reconcileDebts = (snap: PersonalFeishuSnapshot, items: PersonalActionItem[]) => {
-    const prev = loadPersonalActionsState(opts.deckHome);
+  const reconcileDebts = (snap: PersonalFeishuSnapshot, items: PersonalActionItem[], prev: PersonalActionsState) => {
     const open = prev.items.filter(x => x.source === 'promise-debt' && x.status !== 'resolved' &&
       !items.some(y => y.groupKey === x.groupKey));
     return [...items, ...reconcilePersonalReplies(snap, open).filter(x => open.some(y => x.id === y.id))];
   };
 
-  const loadPersonal = (force = false): Promise<PersonalFeishuSnapshot | undefined> => {
+  // A cached model item can annotate a current request, but must not mask a
+  // different, newer request in the same conversation. Recompute local P0
+  // signals and promise debts from all messages, even on a cache hit.
+  const materialize = (
+    snap: PersonalFeishuSnapshot, modelItems: PersonalActionItem[], prev: PersonalActionsState,
+    unavailable: Set<string>, quick = false,
+  ) => {
+    const t = now();
+    const current = buildFallbackPersonalActions(snap, t);
+    const annotations = reconcilePersonalReplies(snap, modelItems).filter(x =>
+      !x.groupKey || !current.some(y => y.groupKey === x.groupKey && x.id !== y.id &&
+        (y.createdAt >= x.createdAt || officePriority(y, t) === 'P0' || y.source === 'promise-debt')));
+    const reconciled = reconcileDebts(snap, mergeActions(annotations, current), prev);
+    const preserved = prev.items.filter(x => x.source !== 'promise-debt' && !x.startAt &&
+      ((quick && !prev.triage && !x.groupKey) || unavailable.has(x.source) || x.status === 'resolved') &&
+      (x.status !== 'resolved' || t - x.createdAt < 3 * 86400000));
+    return mergeActions(reconciled, preserved);
+  };
+
+  const loadPersonal = (force = false, waitForScan = false): Promise<PersonalFeishuSnapshot | undefined> => {
     if (!opts.fetchPersonal) return Promise.resolve(undefined);
     const fresh = personalCache && now() - personalCache.at < PERSONAL_TTL_MS;
     if (!force && fresh) return Promise.resolve(personalCache);
     if (!personalInflight) {
-      const prevDigest = personalCache?.digest;
       personalInflight = opts.fetchPersonal()
         .then(snap => {
-          if (prevDigest && !snap.digest) snap.digest = prevDigest;
-          personalCache = snap;
           // Persist direct replies before waiting on optional language-model triage.
           const st = loadPersonalActionsState(opts.deckHome);
-          const current = buildFallbackPersonalActions(snap, now());
-          const preserved = st.items.filter(x => x.source !== 'promise-debt' && !x.startAt &&
-            (!x.groupKey || snap.gaps.length || x.status === 'resolved') &&
-            (x.status !== 'resolved' || now() - x.createdAt < 3 * 86400000) &&
-            !current.some(y => x.id === y.id || (x.groupKey && y.groupKey === x.groupKey)));
-          saveTriagedPersonalActions(opts.deckHome, reconcileDebts(snap, [...current, ...preserved]), st.engine ?? '快速初筛', now());
+          const { previous, retained, unavailable } = prepareTriage(snap, devStoryContext(), st.triage);
+          if (previous?.digest && !snap.digest) snap.digest = previous.digest;
+          const current = materialize(snap, retained, st, unavailable, true);
+          saveTriagedPersonalActions(opts.deckHome, current, st.engine ?? '快速初筛', now());
+          personalCache = snap;
           return snap;
         })
         .catch(err => {
           console.error('[deck] personal feishu scan failed:', (err as Error).message);
-          return personalCache;
+          return undefined;
         })
         .finally(() => { personalInflight = undefined; });
     }
-    if (!force && personalCache) return Promise.resolve(personalCache);
-    return personalInflight;
+    if (!force && !waitForScan && personalCache) return Promise.resolve(personalCache);
+    return waitForScan ? personalInflight : personalInflight.then(s => s ?? personalCache);
   };
 
-  const runPersonalTriage = async (forceFetch = false, triageOpts?: { notifyForce?: boolean }): Promise<void> => {
+  const runPersonalTriage = async (forceFetch = false, triageOpts?: { force?: boolean; notifyForce?: boolean; digest?: boolean }): Promise<void> => {
     if (!opts.fetchPersonal) return;
-    if (triageInflight) return triageInflight;
+    if (triageInflight) {
+      if (!triageOpts?.force) return triageInflight;
+      await triageInflight;
+      if (triageInflight) return triageInflight;
+    }
     triageInflight = (async () => {
-      const snap = await loadPersonal(forceFetch);
+      const snap = await loadPersonal(forceFetch, true);
       if (!snap) return;
-      let devCtx: DevStoryContext | undefined;
-      try {
-        const deckSnap = opts.engine.current();
-        if (deckSnap) {
-          devCtx = {
-            agents: deckSnap.agents.slice(0, 8).map(a => ({
-              title: a.summary?.title || a.name || a.title,
-              ...(a.summary?.brief ? { brief: a.summary.brief } : {}),
-              ...(a.repo ? { repo: a.repo.split('/').pop() } : {}),
-              ...(a.branch ? { branch: a.branch } : {}),
-              status: a.status,
-            })),
-            recentCommits: deckSnap.branches
-              .filter(b => b.subject)
-              .sort((a, b) => b.lastCommitAt - a.lastCommitAt)
-              .slice(0, 8)
-              .map(b => `${b.repoName}@${b.name}: ${b.subject}`),
-          };
+      if (opts.triagePersonal || (triageOpts?.digest && opts.digestPersonal)) {
+        const st = loadPersonalActionsState(opts.deckHome);
+        const dev = devStoryContext(opts.engine.current());
+        const hot = loadHotMemory(opts.deckHome).entries;
+        const repos = discoverRepoMemories(trackedRepoRoots(), 12);
+        const plan = prepareTriage(snap, dev, st.triage, { hot, repos, engine: opts.loadConfig().feishuDigest });
+        const { delta, context, scope, records, fingerprint, previous, retained } = plan;
+        const metrics = { ...(st.triage?.metrics ?? { skippedUnchangedCount: 0, estimatedSavedCalls: 0, estimatedSavedTokens: 0 }) };
+        // Estimate input tokens only, at about three UTF-8 bytes per token.
+        const fullBytes = Buffer.byteLength(buildPersonalTriagePrompt(snap, dev, hot, repos));
+        if (previous?.fingerprint === fingerprint && !triageOpts?.force) {
+          metrics.skippedUnchangedCount++;
+          metrics.estimatedSavedCalls++;
+          metrics.estimatedSavedTokens += Math.ceil(fullBytes / 3);
+          saveTriagedPersonalActions(opts.deckHome, st.items, st.engine, now(), undefined, undefined, { ...previous, metrics });
+          return;
         }
-      } catch { /* best effort dev context */ }
-      let triaged: { digest?: string; items: PersonalActionItem[]; storyline?: PersonalStoryEntry[]; memorySuggestions?: string[]; engine?: string } | undefined;
-      if (opts.triagePersonal) {
-        try { triaged = await opts.triagePersonal(snap, devCtx); } catch (err) {
-          console.error('[deck] personal triage failed:', (err as Error).message);
+        if (previous?.fingerprint === fingerprint) {
+          context.reviewDigest = previous.digest?.text || retained.map(x => x.title).join('、') || '暂无待办';
         }
-      }
-      if (personalCache && snap.at < personalCache.at) return;
-      const items = [...(triaged?.items ?? [])];
-      for (const x of buildFallbackPersonalActions(snap, now())) {
-        if (!items.some(y => y.id === x.id || (x.groupKey && x.groupKey === y.groupKey))) items.push(x);
-      }
-      const engine = triaged?.engine ?? '规则兜底';
-      saveTriagedPersonalActions(opts.deckHome, reconcileDebts(snap, items), engine, now(), triaged?.storyline, triaged?.memorySuggestions);
-      if (triaged?.digest && personalCache) {
-        personalCache.digest = { text: triaged.digest, updatedAt: now() };
+        const prompt = buildPersonalTriagePrompt(delta, context, plan.hot, plan.repos);
+        let result;
+        try { result = await opts.triagePersonal?.(delta, context, prompt); }
+        catch (err) { console.error('[deck] personal triage failed:', (err as Error).message); }
+        // Do not commit a failed or superseded pass. The quick scan has
+        // already saved local actions and the next patrol will retry the delta.
+        if (personalCache !== snap) return;
+        if (triageOpts?.digest && !result?.digest && (!opts.triagePersonal || !previous?.digest) && opts.digestPersonal) {
+          // The legacy text-only fallback must obey the same delta boundary.
+          const digest = await opts.digestPersonal(delta).catch(() => undefined);
+          if (personalCache !== snap) return;
+          if (digest) {
+            snap.digest = { text: digest, updatedAt: now() };
+            // A text-only success cannot mark a failed structured pass as complete.
+            if (result || !opts.triagePersonal) result = { items: [], ...result, digest };
+          }
+        }
+        if (result) {
+          const current = loadPersonalActionsState(opts.deckHome);
+          const modelItems = mergeActions(result.items, retained);
+          const digest = result.digest ? { text: result.digest, updatedAt: now() } : previous?.digest;
+          metrics.estimatedSavedTokens += Math.max(0, Math.floor((fullBytes - Buffer.byteLength(prompt)) / 3));
+          const checkpoint: TriageCheckpoint = { scope, fingerprint, records, modelItems, digest, metrics };
+          const stories = result.storyline ?? [];
+          const oldStories = previous ? current.storyline.filter(x => !stories.some(y => x.id === y.id || x.topic === y.topic)) : [];
+          const suggestions = [...new Set([...(result.memorySuggestions ?? []), ...(previous ? current.memorySuggestions ?? [] : [])])];
+          const items = materialize(snap, modelItems, current, plan.unavailable);
+          saveTriagedPersonalActions(opts.deckHome, items, result.engine ?? st.engine, now(),
+            [...stories, ...oldStories].slice(0, 8), suggestions.slice(0, 6), checkpoint);
+          snap.digest = digest;
+        }
       }
       if (triageOpts?.notifyForce && opts.notifier?.notifyPersonalTriage) {
-        void opts.notifier.notifyPersonalTriage({ force: Boolean(triageOpts?.notifyForce) });
+        void opts.notifier.notifyPersonalTriage({ force: true });
       }
     })().finally(() => { triageInflight = undefined; });
     return triageInflight;
@@ -294,7 +330,7 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
 
     if (method === 'POST' && path === '/api/personal/triage') {
       if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
-      await runPersonalTriage(true);
+      await runPersonalTriage(true, { force: true });
       return sendJson(res, 200, { ok: true, personal: personalCache ? { ...personalCache, sentByMe: undefined } : null, actions: actionsPayload(), memory: memoryPayload() });
     }
 
@@ -395,24 +431,18 @@ export function createOfficeRoutes(opts: DeckServerOptions, now: () => number, p
 
     if (method === 'POST' && path === '/api/personal/digest') {
       if (!opts.fetchPersonal) throw new HttpError(503, 'personal_unavailable', '未启用个人飞书聚合');
-      await runPersonalTriage(false);
+      await runPersonalTriage(false, { digest: true });
       const personal = personalCache;
       if (!personal) throw new HttpError(503, 'personal_empty', '暂未拉取到个人飞书消息');
       if (!personal.digest) {
-        let text: string | undefined;
-        if (opts.digestPersonal) {
-          try { text = await opts.digestPersonal(personal); } catch { text = undefined; }
-        }
-        if (!text) {
-          const parts = [
-            personal.meetings.length ? `近 7 天会议 ${personal.meetings.length} 场` : '',
-            personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
-            personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
-            personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
-            personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
-          ].filter(Boolean);
-          text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
-        }
+        const parts = [
+          personal.meetings.length ? `近 7 天会议 ${personal.meetings.length} 场` : '',
+          personal.atMe.length ? `跨群 @你 ${personal.atMe.length} 条（其中待回复 ${personal.atMe.filter(x => x.needsReply).length} 条）` : '',
+          personal.dms.length ? `近 48h 私聊 ${personal.dms.length} 条` : '',
+          personal.tasks.length ? `未完成待办 ${personal.tasks.length} 项` : '',
+          personal.approvals.length ? `待审批 ${personal.approvals.length} 项` : '',
+        ].filter(Boolean);
+        const text = parts.length ? parts.join('；') : '近期暂无需要关注的飞书消息。';
         personal.digest = { text, updatedAt: now() };
       }
       return sendJson(res, 200, { ok: true, digest: personal.digest, personal: { ...personal, sentByMe: undefined }, actions: actionsPayload() });
