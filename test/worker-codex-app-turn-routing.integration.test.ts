@@ -710,7 +710,118 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 25_000);
 
-  it('expands an ordered steered group into N final_output IPCs: N−1 superseded (empty, suppressed, no usage) + 1 real', async () => {
+  it.each(['retry-exhausted-429', 'quoted-429'])('projects only a proven native rate limit: %s', async behavior => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-rate-'));
+    tempDirs.add(dir);
+    const fakeCodex = join(dir, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('rate');
+    const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    const child = spawnWorker(dir, sessionId, fakeCodex, join(dir, 'requests.jsonl'), behavior, logs, messages, (msg, worker) => {
+      const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+        : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+      if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }, { BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('src/codex-app-runner.ts') });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, 'check', {
+        backendType: 'pty', turnId: 'om_rate', codexAppDispatchId: 'dispatch-rate',
+      }));
+      await waitFor(child, logs, () => messages.some(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_rate'));
+      const frames = messages.filter(msg => msg.type === 'screen_update' && msg.structuredNativeGatewayLimit);
+      const finals = messages.filter(msg => msg.type === 'final_output');
+      expect(finals).toHaveLength(1);
+      expect(finals[0]).toMatchObject({ turnId: 'om_rate', turnFailed: true, turnFailureCode: 'codex_app_turn_failed' });
+      if (behavior === 'retry-exhausted-429') {
+        expect(frames).toMatchObject([{ turnId: 'om_rate', status: 'limited', usageLimit: { kind: 'rate', retryLabel: '5-10 min' } }]);
+        expect(finals[0]?.codexAppRateLimitRetryLabel).toBe('5-10 min');
+      } else {
+        expect(frames).toHaveLength(0);
+        expect(finals[0]?.codexAppRateLimitRetryLabel).toBeUndefined();
+      }
+    } finally {
+      await stopChild(child);
+    }
+  }, 25_000);
+
+  it.each(['legacy-rate', 'structured-rate'])('uses the signed runner capability before suppressing screen 429 (%s)', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-rate-capability-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const trigger = join(root, 'print-429');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId(mode);
+    const child = spawnWorker(root, sessionId, fakeCodex, join(root, 'requests.jsonl'), 'success', logs, messages, undefined, {
+      BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('test/fixtures/codex-app-identity-runner.ts'),
+      FAKE_CODEX_IDENTITY_MODE: mode,
+      FAKE_CODEX_IDENTITY_REPORT: join(root, 'proofs.jsonl'),
+      FAKE_CODEX_IDENTITY_TRIGGER: trigger,
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(message => message.type === 'prompt_ready'));
+      writeFileSync(trigger, 'go');
+      await waitFor(child, logs, () => messages.some(message => message.type === 'screen_update' && message.content.includes('429 Too Many Requests')));
+      const frame = messages.find(message => message.type === 'screen_update' && message.content.includes('429 Too Many Requests'));
+      expect(frame?.type === 'screen_update' && frame.usageLimit?.kind).toBe(mode === 'legacy-rate' ? 'rate' : undefined);
+    } finally {
+      await stopChild(child);
+    }
+  }, 25_000);
+
+  it('steers the public messages and keeps the private attachment in its own reply', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
+    tempDirs.add(dir);
+    const fakeCodex = join(dir, 'fake-codex');
+    const log = join(dir, 'requests.jsonl');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('duty');
+    const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    const screenshot = join(dir, 'screenshot.png');
+    writeFileSync(screenshot, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/zQAAAAASUVORK5CYII=', 'base64'));
+    const input = (id: string, substitute: boolean) => ({ text: id, clientUserMessageId: id,
+      ...(id === 'trg_duty_history_D' ? { localImages: [{ path: screenshot, detail: 'original' as const }] } : {}),
+      ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) });
+    const child = spawnWorker(dir, sessionId, fakeCodex, log, 'steer-started-first', logs, messages, (msg, worker) => {
+      const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+        : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+      if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }, { BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('src/codex-app-runner.ts'), FAKE_CODEX_STEER_FIRST_TURN_ONLY: '1' });
+    const ids = ['om_A', 'om_B', 'om_C', 'trg_duty_history_D'];
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, ids[0], {
+        backendType: 'pty', promptCodexAppInput: input(ids[0], true), turnId: ids[0], codexAppDispatchId: 'dispatch0' }));
+      await waitFor(child, logs, () => readRequests(log).some(r => r.method === 'turn/start'));
+      for (const [i, id] of ids.entries()) {
+        if (!i) continue;
+        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, i === 1),
+          codexAppDispatchId: 'dispatch' + i, ...(i === 2 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
+      }
+      const guideTarget = () => messages.filter(m => m.type === 'codex_app_interrupt_target').map(m => m.target)
+        .find(t => t?.guide?.tailId === ids[3]);
+      await waitFor(child, logs, () => !!guideTarget());
+      const target = guideTarget()!;
+      expect(target.guide?.count).toBe(2);
+      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+      child.send({ type: 'codex_app_guide_queue', requestId: 'manual', generation: target.generation,
+        turnEpoch: target.turnEpoch, tailId: ids[3] } satisfies DaemonToWorker);
+      await waitFor(child, logs, () => messages.filter(msg => msg.type === 'final_output').length === 4);
+      const finals = messages.filter(msg => msg.type === 'final_output');
+      expect(finals.map(msg => [msg.codexAppSettlement?.dispatchId, msg.turnId, msg.content])).toEqual(
+        ids.map((id, i) => ['dispatch' + i, id, ['fake answer 1', '', '', 'fake answer 2'][i]]));
+      const requests = readRequests(log);
+      const steers = requests.filter(r => r.method === 'turn/steer');
+      expect(steers).toHaveLength(1);
+      expect(JSON.stringify(steers[0].params.input)).not.toContain(screenshot);
+      const privateStart = requests.find(r => r.method === 'turn/start' && r.params.clientUserMessageId === ids[3]);
+      expect(privateStart?.params.input).toContainEqual({ type: 'localImage', path: screenshot, detail: 'original' });
+    } finally { await stopChild(child); }
+  }, 30_000);
+
+  it.each(['steer', 'steer-429'])('settles only the last member of an ordered steer group with the real outcome (%s)', async behavior => {
     // Blocking 1 end-to-end through the worker: two follow-ups steer into an open
     // turn/start (the `steer` fixture holds the turn open until the 2nd steer,
     // then completes). The worker must expand the one native completion into
@@ -745,7 +856,7 @@ describe('Codex App worker queued-turn attribution', () => {
         FAKE_CODEX_LOG: requestLog,
         FAKE_CODEX_VERSION: '0.136.0',
         // Holds turn/start open; completes after the 2nd steer.
-        FAKE_CODEX_BEHAVIOR: 'steer',
+        FAKE_CODEX_BEHAVIOR: behavior,
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -759,6 +870,9 @@ describe('Codex App worker queued-turn attribution', () => {
       if (message.type === 'error') logs.push(`[worker-ipc-error] ${message.message}\n`);
       // After the runner is ready, queue both steerable follow-ups. They steer
       // into the still-open root turn/start before its final.
+      const requestId = message.type === 'codex_app_dispatch_transition' ? message.requestId
+        : message.type === 'final_output' ? message.codexAppSettlement?.requestId : undefined;
+      if (requestId) child.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
       if (message.type === 'ready' && !firstSent) {
         firstSent = true;
         child.send({
@@ -766,6 +880,7 @@ describe('Codex App worker queued-turn attribution', () => {
           content: '<user_message>follow one</user_message>',
           codexAppInput: { text: 'follow one', clientUserMessageId: 'om_sup_2' },
           turnId: 'om_sup_2',
+          codexAppDispatchId: 'dispatch-sup-2',
           codexAppSteerable: true,
         } as DaemonToWorker);
         child.send({
@@ -773,6 +888,7 @@ describe('Codex App worker queued-turn attribution', () => {
           content: '<user_message>follow two</user_message>',
           codexAppInput: { text: 'follow two', clientUserMessageId: 'om_sup_3' },
           turnId: 'om_sup_3',
+          codexAppDispatchId: 'dispatch-sup-3',
           codexAppSteerable: true,
         } as DaemonToWorker);
       }
@@ -792,6 +908,7 @@ describe('Codex App worker queued-turn attribution', () => {
       larkAppId: 'app_worker_superseded',
       larkAppSecret: 'secret',
       turnId: 'om_sup_1',
+      codexAppDispatchId: 'dispatch-sup-1',
       codexAppSteerable: true,
     };
 
@@ -814,8 +931,19 @@ describe('Codex App worker queued-turn attribution', () => {
       }))).toEqual([
         { turnId: 'om_sup_1', content: '', suppressDelivery: true, disposition: 'steer_superseded', hasUsage: false },
         { turnId: 'om_sup_2', content: '', suppressDelivery: true, disposition: 'steer_superseded', hasUsage: false },
-        { turnId: 'om_sup_3', content: 'fake answer 1', suppressDelivery: false, disposition: undefined, hasUsage: false },
+        { turnId: 'om_sup_3',
+          content: behavior === 'steer-429'
+            ? 'Codex App turn failed: exceeded retry limit, last status: 429 Too Many Requests' : 'fake answer 1',
+          suppressDelivery: false, disposition: undefined, hasUsage: false },
       ]);
+      const limits = messages.filter(message => message.type === 'screen_update' && message.structuredNativeGatewayLimit);
+      if (behavior === 'steer-429') {
+        expect(limits).toMatchObject([{ turnId: 'om_sup_3', status: 'limited', codexAppSteerDispatchId: 'dispatch-sup-3',
+          usageLimit: { source: 'codex-app-terminal' } }]);
+        expect(finals.map(final => final.codexAppRateLimitRetryLabel)).toEqual([undefined, undefined, '5-10 min']);
+      } else {
+        expect(limits).toHaveLength(0);
+      }
       // One turn/start + two turn/steer (ordered steer, not three serial starts).
       const turnMethods = readRequests(requestLog)
         .filter(r => r.method === 'turn/start' || r.method === 'turn/steer')

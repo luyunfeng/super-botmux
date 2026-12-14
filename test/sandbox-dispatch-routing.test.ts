@@ -20,6 +20,9 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { SANDBOX_RELAY_ROUTE_GATE_ENV } from '../src/core/sandbox-send-route.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// These cases pin sandbox dispatch routing, not the multi-topic default (now
+// off); the inline CLI spawns spread process.env, so opt in at file scope.
+process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
 const roots: string[] = [];
 
 afterEach(() => {
@@ -34,7 +37,8 @@ function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{
   return new Promise((resolve, reject) => {
     const child = spawnTsScript(join(__dirname, '..', 'src', 'cli.ts'), args, {
       cwd: join(__dirname, '..'),
-      env,
+      // These cases pin sandbox dispatch routing, not the multi-topic default.
+      env: { BOTMUX_MULTI_TOPIC_ENABLED: 'true', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -408,6 +412,12 @@ describe('sandbox dispatch CLI routing', () => {
       expect(into.code, into.stderr).toBe(0);
       const intoCall = f.hostCalls()[1]!;
       expect(intoCall.argv[intoCall.argv.indexOf('--into') + 1]).toBe('om_root');
+
+      const explicit = await runCli(['send', '同步 @Example', '--mention', 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:Example', '--no-auto-mention'], f.env);
+      expect(explicit.code, explicit.stderr).toBe(0);
+      const explicitCall = f.hostCalls()[2]!;
+      expect(explicitCall.argv).toContain('--no-auto-mention');
+      expect(explicitCall.argv[explicitCall.argv.indexOf('--mention') + 1]).toBe('ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:Example');
     } finally {
       stop();
     }

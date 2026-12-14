@@ -9,6 +9,7 @@ import type { ServerResponse } from 'node:http';
 import { registerAsk, resolveHookAskFromCli } from './ask-broker.js';
 import { parseOption, parseAskQuestions } from './ask-questions.js';
 export { parseAskQuestions } from './ask-questions.js';
+import { sanitizeAskAnswererLabel } from './ask-args.js';
 import type { CreateAskInput, AskResult, AskOption, AskQuestion, CliPermissionOutcome } from './ask-types.js';
 import { isCliPermissionOutcome, shouldReturnAskStartupNotReady, NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
 import type { Locale } from '../i18n/types.js';
@@ -32,6 +33,9 @@ export interface AskApiBody {
   /** Caller kind ('hook' | 'explicit' | …) namespacing the identity so an
    *  explicit `botmux ask` can't re-claim a hook ask's card. Optional. */
   originKind?: string;
+  /** Daemon-internal adapter classification; parseAskBody deliberately rejects
+   *  this key from IPC rather than trusting a caller-supplied safety label. */
+  permissionRequest?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 请求 @ 的人。只是请求：daemon 核实是本应用
    *  通讯录里的真人后才画进卡片（见 verifiedAskMention）。 */
   mentionedOpenId?: string;
@@ -40,7 +44,14 @@ export interface AskApiBody {
   /** Narrows ordinary respondents; the host-verified task owner retains access.
    * Never grants talk/approval authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId`, shown in unauthorized-click toasts. */
+  answererLabel?: string;
+  /** When false, disables settling the ask via free-text thread replies and hides the reply hint. */
+  allowTextReply?: boolean;
   asyncFailure?: 'limit' | 'invalid_questions';
+  /** Return after durable registration and card delivery instead of
+   *  waiting for the answer. Explicit invocations only. */
+  noWait?: boolean;
 }
 
 export type AskApiBodyError =
@@ -62,6 +73,8 @@ export type AskApiBodyError =
   | 'bad_question_shape'
   | 'bad_input'
   | 'bad_answererOpenId'
+  | 'bad_answererLabel'
+  | 'bad_allowTextReply'
   | 'bad_inputMode'
   | 'bad_allowCustom'
   | 'bad_multiSelect'
@@ -70,6 +83,7 @@ export type AskApiBodyError =
   | 'bad_originKind'
   | 'bad_mentionedOpenId'
   | 'bad_acknowledge'
+  | 'bad_noWait'
   | 'bad_asyncUserInput';
 
 /** Validate the request body. Returns either the parsed body or an error code
@@ -137,6 +151,9 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.acknowledge !== undefined && typeof r.acknowledge !== 'boolean') return { error: 'bad_acknowledge' };
 
+  if (r.noWait !== undefined && (typeof r.noWait !== 'boolean' || (r.noWait && originKind !== 'explicit')
+    || (r.noWait && r.acknowledge === true))) return { error: 'bad_noWait' };
+
   if (r.asyncFailure !== undefined && (!isCodexAsyncAskOrigin(originKind)
     || (r.asyncFailure !== 'limit' && r.asyncFailure !== 'invalid_questions'))) return { error: 'bad_asyncUserInput' };
   let questions: AskQuestion[];
@@ -174,10 +191,29 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.answererOpenId !== undefined && (originKind !== 'explicit' || typeof r.answererOpenId !== 'string'
     || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(r.answererOpenId))) return { error: 'bad_answererOpenId' };
+  let answererLabel: string | undefined;
+  if (r.answererLabel !== undefined) {
+    const sanitized = typeof r.answererLabel === 'string' ? sanitizeAskAnswererLabel(r.answererLabel) : undefined;
+    if (originKind !== 'explicit' || r.answererOpenId === undefined || !sanitized) {
+      return { error: 'bad_answererLabel' };
+    }
+    answererLabel = sanitized;
+  }
+  if (
+    r.allowTextReply !== undefined
+    && (
+      typeof r.allowTextReply !== 'boolean'
+      || (r.allowTextReply === false && (originKind !== 'explicit' || questions.some(q => q.inputMode === 'text')))
+    )
+  ) {
+    return { error: 'bad_allowTextReply' };
+  }
   // Native hooks keep their existing text-reply contract; only explicit CLI form asks opt in.
   if (questions.some(q => q.input) && originKind !== 'explicit') return { error: 'bad_input' };
   const parsed: AskApiBody = {
     ...(r.answererOpenId !== undefined ? { answererOpenId: r.answererOpenId as string } : {}),
+    ...(answererLabel !== undefined ? { answererLabel } : {}),
+    ...(r.allowTextReply !== undefined ? { allowTextReply: r.allowTextReply as boolean } : {}),
     sessionId: r.sessionId,
     chatId: r.chatId,
     larkAppId: r.larkAppId,
@@ -188,6 +224,7 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     ...(originKind !== undefined ? { originKind } : {}),
     ...(mentionedOpenId !== undefined ? { mentionedOpenId } : {}),
     ...(r.acknowledge !== undefined ? { acknowledge: r.acknowledge as boolean } : {}),
+    ...(r.noWait !== undefined ? { noWait: r.noWait as boolean } : {}),
     ...(asyncUserInput ? { asyncUserInput } : {}),
     ...(r.asyncFailure ? { asyncFailure: r.asyncFailure as 'limit' | 'invalid_questions' } : {}),
   };
@@ -199,6 +236,28 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     return { error: 'unsupported_fields' };
   }
   return parsed;
+}
+
+/**
+ * `--no-wait` depends on the explicit-Ask receipt plus the sweep to deliver
+ * the later answer as a recovery turn in the same session. Two delivery modes
+ * intentionally have NO such consumer: native-gateway asks are polled by the
+ * gateway inside the original execution and are never re-dispatched, and
+ * document / `doc:` asks are delivered privately and explicitly skipped by the
+ * sweep. Returning `pending` for those would lose the answer after the CLI
+ * exits, so callers must reject `noWait` up front for them.
+ */
+export function noWaitUnsupportedReason(input: {
+  nativeGatewayOrigin?: unknown;
+  deliveryTarget?: unknown;
+  chatId?: string;
+}): 'no_wait_native_gateway_unsupported' | 'no_wait_document_delivery_unsupported' | undefined {
+  if (input.nativeGatewayOrigin !== undefined) return 'no_wait_native_gateway_unsupported';
+  if (input.deliveryTarget !== undefined) return 'no_wait_document_delivery_unsupported';
+  if (typeof input.chatId === 'string' && input.chatId.startsWith('doc:')) {
+    return 'no_wait_document_delivery_unsupported';
+  }
+  return undefined;
 }
 
 /** The requested mention, or undefined when it may not be drawn. A card that mentions a bot is

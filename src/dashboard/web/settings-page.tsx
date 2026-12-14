@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
 import { useT } from './react-hooks.js';
@@ -15,19 +15,24 @@ import {
   confirmLocalForceUpdate,
   localForceUpdateError,
 } from './update-action.js';
+import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
+import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
+import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
 import { dispatchTaskRoutingChanged } from './task-routing-model.js';
+import { normalizeOpenApiBaseUrl } from '../../im/lark/open-api-base-url.js';
+import { larkHosts } from '../../im/lark/lark-hosts.js';
 import {
   AUTO_CLEANUP_HOUR_OPTIONS as IDLE_CLEANUP_HOUR_OPTIONS,
   idleCleanupHoursLabel,
@@ -37,14 +42,25 @@ import {
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
-interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean }
+interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
 
 interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
+  /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
+  botToBotSerialInput: boolean;
+  /** Machine-wide bot↔Bot loop breaker (default ON, 100/30min, sender-isolated). */
+  botLoopBreaker: { enabled: boolean; limit: number };
   worktreeRoot: string;
+  sessionTmpRoot: string;
+  sessionTmpIdleMaxDays: number;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard?: boolean;
+  taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -125,6 +141,7 @@ interface DashboardSettings {
   whiteboard: { enabled: boolean };
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
   sessionCleanup: { archiveCodex?: boolean; enabled: boolean; olderThanHours: IdleCleanupHours; intervalMinutes: number };
+  executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
@@ -158,11 +175,11 @@ type InstallKind = 'npm-global' | 'pnpm-global' | 'yarn-global' | 'bun-global' |
 interface InstallEntry { binPath: string; root: string; kind: InstallKind }
 interface NodeCheck { version: string; major: number; required: number; ok: boolean }
 interface CliRuntimeUpdateStatus {
-  cliId: 'codex';
-  runtimeId: string;
-  displayName: string;
+  cliId: 'codex' | 'claude-code' | 'antigravity' | 'cursor';
+  runtimeId?: string;
+  displayName?: string;
   binPath: string;
-  provider: 'internal' | 'auto' | 'self' | 'npm';
+  provider: 'internal' | 'auto' | 'self' | 'npm' | 'vendor';
   managed: boolean;
   current: string | null;
   latest: string | null;
@@ -236,9 +253,34 @@ export function parseSettings(s: any): DashboardSettings {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
+    // default ON — only an explicit persisted false disables (server snapshot)
+    botToBotSerialInput: s?.botToBotSerialInput !== false,
+    botLoopBreaker: {
+      enabled: s?.botLoopBreaker?.enabled !== false,
+      limit: typeof s?.botLoopBreaker?.limit === 'number'
+        && Number.isSafeInteger(s.botLoopBreaker.limit)
+        && s.botLoopBreaker.limit >= 1 && s.botLoopBreaker.limit <= 10000
+        ? s.botLoopBreaker.limit
+        : 100,
+    },
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
+    sessionTmpRoot: typeof s?.sessionTmpRoot === 'string' ? s.sessionTmpRoot : '',
+    sessionTmpIdleMaxDays: Number.isSafeInteger(s?.sessionTmpIdleMaxDays) && s.sessionTmpIdleMaxDays >= 0
+      ? s.sessionTmpIdleMaxDays
+      : 0,
+    larkOpenApiBaseUrls: {
+      feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
+      lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
+    },
     publicReadOnly: s?.publicReadOnly === true,
+    trustLocalPeer: s?.trustLocalPeer === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    taskProgressInCard: s?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
+      && Number.isFinite(s.taskProgressMinSteps)
+      && s.taskProgressMinSteps >= 2 && s.taskProgressMinSteps <= 10
+      ? Math.round(s.taskProgressMinSteps)
+      : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     chatBotDiscovery: s?.chatBotDiscovery !== false,
@@ -334,9 +376,11 @@ export function parseSettings(s: any): DashboardSettings {
         ? Math.floor(s.sessionCleanup.intervalMinutes)
         : 60,
     },
+    executionConcurrency: s?.executionConcurrency && typeof s.executionConcurrency === 'object'
+      ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
-    multiTopic: { enabled: s?.multiTopic?.enabled !== false, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
+    multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
       enabled: s?.taskRouting?.enabled === true,
@@ -384,8 +428,9 @@ export function SettingsPage() {
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
 
-  const [upStatus, setUpStatus] = useState<UpdateStatus | null>(null);
-  const [upStatusError, setUpStatusError] = useState<string | null>(null);
+  const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
+  const upStatus = versionSnapshot.status as UpdateStatus | null;
+  const upStatusError = versionSnapshot.error ? tr(versionSnapshot.error) : null;
   const [upChangelog, setUpChangelog] = useState<ReleaseNote[] | null>(null);
   const [upChangelogOpen, setUpChangelogOpen] = useState(false);
   const [upChangelogOk, setUpChangelogOk] = useState(true);
@@ -431,25 +476,7 @@ export function SettingsPage() {
   }, []);
 
   const fetchStatus = useCallback(async () => {
-    try {
-      const r = await fetch('/api/update/status');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        const message = [body?.error, body?.detail].find(
-          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
-        );
-        setUpStatus(null);
-        setUpStatusError(message ?? `HTTP ${r.status}`);
-        return;
-      }
-      setUpStatus(body as UpdateStatus);
-      setUpStatusError(null);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setUpStatus(null);
-      setUpStatusError(e instanceof Error ? e.message : String(e));
-    }
+    await dashboardVersionStatus.refresh();
   }, []);
 
   const fetchAutostart = useCallback(async () => {
@@ -877,11 +904,9 @@ export function SettingsPage() {
       busy={upBusy}
       message={upMsg}
       onCheck={() => {
-        setUpStatus(null);
         setUpChangelog(null);
         setUpChangelogOpen(false);
         setUpMsg(null);
-        setUpStatusError(null);
         void fetchStatus();
       }}
       onToggleChangelog={() => {
@@ -963,7 +988,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -994,6 +1019,11 @@ export function SettingsBody(props: {
       s => ({ ...s, scheduleBotGrants: { ...s.scheduleBotGrants, ...patch } }),
     );
   };
+  const builtinSource = settings.maintenance.builtinCodexUpdateSource ?? 'internal';
+  const builtinSources = [
+    { value: 'internal' as const, label: tr('settings.builtinCodexOfficial') },
+    { value: 'none' as const, label: tr('botDefaults.runtimeProviderNone') },
+  ];
   const repoModeOptions = useMemo(() => [
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
@@ -1024,6 +1054,14 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'publicReadOnly'}
             onChange={value => saveBoolean('publicReadOnly', value)}
           />
+          <ToggleRow
+            title={tr('settings.trustLocalPeer')}
+            help={tr('settings.trustLocalPeerHelp')}
+            checked={settings.trustLocalPeer}
+            disabled={dis || savingKey === 'trustLocalPeer'}
+            dataAction="toggle-trust-local-peer"
+            onChange={value => saveBoolean('trustLocalPeer', value)}
+          />
           {bound ? (
             <ToggleRow
               title={tr('settings.remoteAccess')}
@@ -1040,6 +1078,29 @@ export function SettingsBody(props: {
               'oauthRedirectBase',
               { oauthRedirectBase: value },
               s => ({ ...s, oauthRedirectBase: value }),
+            )}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-lark-openapi" title={tr('settings.sectionLarkOpenApi')}>
+          <p className="muted">{tr('settings.openApiBaseUrlHelp')}</p>
+          <OpenApiBaseUrlRow
+            brand="feishu"
+            value={settings.larkOpenApiBaseUrls.feishu}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { feishu: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, feishu: value } }),
+            )}
+          />
+          <OpenApiBaseUrlRow
+            brand="lark"
+            value={settings.larkOpenApiBaseUrls.lark}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { lark: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
             )}
           />
         </SettingsBlock>
@@ -1066,6 +1127,38 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
           />
+          <ToggleRow
+            title={tr('settings.taskProgressInCard')}
+            help={tr('settings.taskProgressInCardHelp')}
+            checked={settings.taskProgressInCard === true}
+            disabled={dis || savingKey === 'taskProgressInCard'}
+            dataAction="toggle-task-progress-in-card"
+            onChange={value => saveBoolean('taskProgressInCard', value)}
+          />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.taskProgressMinStepsHelp')}>{tr('settings.taskProgressMinSteps')}</FieldTitle>
+            <DropdownMenu
+              id="settings-menu-taskProgressMinSteps"
+              className="settings-field-menu"
+              ariaLabel={tr('settings.taskProgressMinSteps')}
+              disabled={dis || savingKey === 'taskProgressMinSteps'}
+              value={String(settings.taskProgressMinSteps ?? 3)}
+              label={tr('settings.taskProgressMinStepsOption', { steps: settings.taskProgressMinSteps ?? 3 })}
+              options={[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => ({
+                value: String(n),
+                label: tr('settings.taskProgressMinStepsOption', { steps: n }),
+              }))}
+              onChange={value => {
+                const nextSteps = Number(value);
+                if (!Number.isInteger(nextSteps) || nextSteps < 2 || nextSteps > 10) return;
+                void props.onSave(
+                  'taskProgressMinSteps',
+                  { taskProgressMinSteps: nextSteps },
+                  cur => ({ ...cur, taskProgressMinSteps: nextSteps }),
+                );
+              }}
+            />
+          </div>
           <ToggleRow
             title={tr('settings.stuckCardInitiatorKeys')}
             help={tr('settings.stuckCardInitiatorKeysHelp')}
@@ -1112,6 +1205,27 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'groupOwnerNotice'}
             dataAction="toggle-group-owner-notice"
             onChange={value => saveBoolean('groupOwnerNotice', value)}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-bot-to-bot" title={tr('settings.sectionBotToBot')}>
+          <ToggleRow
+            title={tr('settings.botToBotSerialInput')}
+            help={tr('settings.botToBotSerialInputHelp')}
+            checked={settings.botToBotSerialInput}
+            disabled={dis || savingKey === 'botToBotSerialInput'}
+            dataAction="toggle-bot-to-bot-serial-input"
+            onChange={value => saveBoolean('botToBotSerialInput', value)}
+          />
+          <BotLoopBreakerRow
+            value={settings.botLoopBreaker}
+            disabled={dis || savingKey === 'botLoopBreaker'}
+            onSave={patch => {
+              void props.onSave(
+                'botLoopBreaker',
+                { botLoopBreaker: patch },
+                s => ({ ...s, botLoopBreaker: { ...s.botLoopBreaker, ...patch } }),
+              );
+            }}
           />
         </SettingsBlock>
         <SettingsBlock id="settings-experimental" title={tr('settings.sectionExperimental')}>
@@ -1353,6 +1467,26 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-session-temp" title={tr('settings.sectionSessionTemp')}>
+          <SessionTmpRootRow
+            value={settings.sessionTmpRoot}
+            disabled={dis || savingKey === 'sessionTmpRoot'}
+            onSave={value => props.onSave(
+              'sessionTmpRoot',
+              { sessionTmpRoot: value },
+              s => ({ ...s, sessionTmpRoot: value }),
+            )}
+          />
+          <SessionTmpIdleMaxDaysRow
+            value={settings.sessionTmpIdleMaxDays}
+            disabled={dis || savingKey === 'sessionTmpIdleMaxDays'}
+            onSave={value => props.onSave(
+              'sessionTmpIdleMaxDays',
+              { sessionTmpIdleMaxDays: value },
+              s => ({ ...s, sessionTmpIdleMaxDays: value }),
+            )}
+          />
+        </SettingsBlock>
         <SettingsBlock id="settings-schedule" title={tr('settings.sectionSchedule')}>
           <TimeZoneRow
             value={settings.scheduleTimeZone}
@@ -1398,11 +1532,22 @@ export function SettingsBody(props: {
             onSave={next => props.onSave('providerRecovery', { providerRecovery: next }, s => ({ ...s, providerRecovery: next }))}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-execution-concurrency" title={tr('settings.sectionExecutionConcurrency')}>
+          <p className="settings-help">{tr('settings.executionConcurrencyNote')}</p>
+          <ExecutionConcurrencyEditor
+            scope="global"
+            value={settings.executionConcurrency}
+            disabled={dis || savingKey === 'executionConcurrency'}
+            onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
+          />
+        </SettingsBlock>
       </SettingsGroup>
-      {/* 表格型区块：不进上面的瀑布流窄栏，单独一组占满宽度。 */}
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
+        </SettingsBlock>
+        <SettingsBlock id="settings-api-tokens" title={tr('apiTokens.sectionTitle')}>
+          <ApiTokensSection />
         </SettingsBlock>
       </SettingsGroup>
       </SettingsModule>
@@ -1525,6 +1670,23 @@ export function SettingsBody(props: {
               }));
             }}
           />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.builtinCodexUpdateSourceHelp')}>{tr('settings.builtinCodexUpdateSource')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.builtinCodexUpdateSource')}
+              disabled={!canWrite || savingKey === 'builtinCodexUpdateSource'}
+              value={builtinSource}
+              label={dropdownLabel(builtinSources, builtinSource)}
+              options={builtinSources}
+              onChange={value => {
+                void props.onSave('builtinCodexUpdateSource', { maintenance: { builtinCodexUpdateSource: value } }, s => ({
+                  ...s,
+                  maintenance: { ...s.maintenance, builtinCodexUpdateSource: value },
+                }));
+              }}
+            />
+          </div>
           <HttpProxyRow
             value={settings.httpProxy}
             disabled={!canWrite || savingKey === 'httpProxy'}
@@ -2042,6 +2204,51 @@ export function TaskRoutingSettingsEditor(props: {
   );
 }
 
+// Move the decimal point of a decimal string by `places` (positive shifts right
+// = ×10^places, negative shifts left = ÷10^|places|). Done on the string so the
+// typed digits survive binary conversion: `92.3 / 100` lands on the neighboring
+// double 0.9229999999999999, and a fixed toPrecision cap would truncate genuine
+// precision such as 99.9999999999999 (rounded to 100).
+function shiftDecimalPoint(text: string, places: number): string {
+  const negative = text.startsWith('-');
+  const t = negative ? text.slice(1) : text;
+  const dot = t.indexOf('.');
+  const intPart = dot === -1 ? t : t.slice(0, dot);
+  const fracPart = dot === -1 ? '' : t.slice(dot + 1);
+  const digits = intPart + fracPart;
+  const dotAt = intPart.length + places;
+  let out: string;
+  if (dotAt <= 0) out = `0.${'0'.repeat(-dotAt)}${digits}`;
+  else if (dotAt >= digits.length) out = `${digits}${'0'.repeat(dotAt - digits.length)}`;
+  else out = `${digits.slice(0, dotAt)}.${digits.slice(dotAt)}`;
+  return (negative ? '-' : '') + out;
+}
+
+// Display a stored fraction as a percent. Start from the exact shortest decimal
+// of the double shifted to a percent (no multiplication artifact), then collapse
+// only provable binary noise: accept a 15-significant-digit rounding solely when
+// it moves the value by at most one ULP. A larger move is real precision the
+// user entered and is shown unchanged. Legacy saves can hold division noise
+// like 0.9229999999999999 for 92.3%; that is exactly one ULP from 92.3 and is
+// cleaned, while 0.999999999999999 (nine ULPs from 1) is preserved.
+const memFracToPct = (frac: number): number => {
+  const asString = String(frac);
+  const pct = /[eE]/.test(asString) ? frac * 100 : Number(shiftDecimalPoint(asString, 2));
+  const rounded = Number(pct.toPrecision(15));
+  const ulp = Number.EPSILON * 2 ** Math.floor(Math.log2(Math.abs(pct) || 1));
+  return Math.abs(rounded - pct) <= ulp ? rounded : pct;
+};
+
+// Save a typed percent as a fraction by shifting the decimal string, so no
+// precision is capped and no division artifact is introduced.
+const memPctToFrac = (draft: string): number => {
+  const trimmed = draft.trim();
+  // <input type="number"> sanitizes to fixed-point decimal; exponent notation
+  // is the only other form and is rare enough for the numeric fallback.
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed) / 100;
+  return Number(shiftDecimalPoint(trimmed, -2));
+};
+
 export function HostOverloadAlertSettingsEditor(props: {
   value: DashboardSettings['hostOverloadAlert'];
   disabled: boolean;
@@ -2067,9 +2274,10 @@ export function HostOverloadAlertSettingsEditor(props: {
   // until a target is chosen; the editor is how you choose one.
   // Local draft for the threshold inputs so typing doesn't fire a save per keystroke.
   const [loadDraft, setLoadDraft] = useState(String(props.value.enterLoadRatio));
-  const [memDraft, setMemDraft] = useState(String(Math.round(props.value.enterMemUsedFrac * 100)));
+  const storedMemPct = memFracToPct(props.value.enterMemUsedFrac);
+  const [memDraft, setMemDraft] = useState(String(storedMemPct));
   useEffect(() => { setLoadDraft(String(props.value.enterLoadRatio)); }, [props.value.enterLoadRatio]);
-  useEffect(() => { setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100))); }, [props.value.enterMemUsedFrac]);
+  useEffect(() => { setMemDraft(String(storedMemPct)); }, [storedMemPct]);
 
   const commitLoad = () => {
     const n = Number(loadDraft);
@@ -2078,9 +2286,11 @@ export function HostOverloadAlertSettingsEditor(props: {
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    const frac = pct / 100;
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && frac !== props.value.enterMemUsedFrac) void props.onSave({ enterMemUsedFrac: frac });
-    else setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100)));
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
+    } else {
+      setMemDraft(String(storedMemPct));
+    }
   };
 
   return (
@@ -2124,7 +2334,7 @@ export function HostOverloadAlertSettingsEditor(props: {
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.hostOverloadAlertEnterMemHelp')}>{tr('settings.hostOverloadAlertEnterMem')}</FieldTitle>
             <input
-              type="number" min={1} max={100} step={1} className="settings-text-input"
+              type="number" min={1} max={100} step="any" className="settings-text-input"
               value={memDraft} disabled={controlsDisabled}
               onChange={e => setMemDraft(e.currentTarget.value)}
               onBlur={commitMem}
@@ -2188,7 +2398,7 @@ function ToggleRow(props: Omit<ComponentProps<typeof BaseToggleRow>, 'TitleCompo
 
 const GROUP_NAME_PREFIX_INPUT_MAX_LENGTH = 32;
 
-/** 定时自动清理空闲会话：开关 + 空闲阈值（自动清理仅 24H/72H/7d；手动清理另有 1H 与全部）+ 检查频率。 */
+/** 定时自动清理空闲会话：开关 + 空闲阈值（自动清理仅 24H/72H/7d/14d/30d；手动清理另有 1H 与全部）+ 检查频率。 */
 function SessionCleanupRow(props: {
   value: { archiveCodex?: boolean; enabled: boolean; olderThanHours: IdleCleanupHours; intervalMinutes: number };
   disabled: boolean;
@@ -2263,8 +2473,53 @@ function SessionCleanupRow(props: {
   );
 }
 
-export function GroupNamePrefixRow(props: {
-  value: string;
+function BotLoopBreakerRow(props: {
+  value: { enabled: boolean; limit: number };
+  disabled: boolean;
+  onSave(patch: { enabled?: boolean; limit?: number }): void;
+}) {
+  const tr = useT();
+  const [limitDraft, setLimitDraft] = useState(String(props.value.limit));
+  useEffect(() => setLimitDraft(String(props.value.limit)), [props.value.limit]);
+  const parsedLimit = Number(limitDraft);
+  const limitValid = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 10_000;
+  const limitDirty = limitValid && parsedLimit !== props.value.limit;
+  return (
+    <div className="settings-bot-loop-breaker">
+      <ToggleRow
+        title={tr('settings.botLoopBreaker')}
+        help={tr('settings.botLoopBreakerHelp')}
+        checked={props.value.enabled}
+        disabled={props.disabled}
+        dataAction="toggle-bot-loop-breaker"
+        onChange={value => props.onSave({ enabled: value })}
+      />
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.botLoopBreakerLimitHelp')}>
+          {tr('settings.botLoopBreakerLimit')}
+        </FieldTitle>
+        <input
+          type="number"
+          min={1}
+          max={10000}
+          step={1}
+          inputMode="numeric"
+          value={limitDraft}
+          disabled={props.disabled || !props.value.enabled}
+          aria-label={tr('settings.botLoopBreakerLimit')}
+          onChange={e => setLimitDraft(e.currentTarget.value)}
+          onBlur={() => {
+            if (limitDirty) props.onSave({ limit: parsedLimit });
+            else setLimitDraft(String(props.value.limit));
+          }}
+          onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function GroupNamePrefixRow(props: {  value: string;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
@@ -2362,6 +2617,96 @@ export function WorktreeRootRow(props: {
   );
 }
 
+export function SessionTmpRootRow(props: {
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  const dirty = draft.trim() !== props.value;
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(draft.trim());
+  };
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sessionTmpRootHelp')}>{tr('settings.sessionTmpRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="sessionTmpRoot"
+          type="text"
+          value={draft}
+          placeholder={tr('settings.sessionTmpRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-session-tmp-root-hint>
+        {props.value
+          ? tr('settings.sessionTmpRootCurrent', { path: props.value })
+          : tr('settings.sessionTmpRootDefault')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action="session-tmp-root-save"
+          disabled={props.disabled || !dirty} onClick={submit}>
+          {tr('settings.sessionTmpRootSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function SessionTmpIdleMaxDaysRow(props: {
+  value: number;
+  disabled: boolean;
+  onSave(value: number): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(String(props.value));
+  useEffect(() => setDraft(String(props.value)), [props.value]);
+  const normalized = draft.trim();
+  const parsed = Number(normalized);
+  const valid = normalized !== '' && Number.isSafeInteger(parsed) && parsed >= 0;
+  const dirty = valid && parsed !== props.value;
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(parsed);
+  };
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sessionTmpIdleMaxDaysHelp')}>{tr('settings.sessionTmpIdleMaxDays')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="sessionTmpIdleMaxDays"
+          type="number"
+          min="0"
+          step="1"
+          value={draft}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-session-tmp-idle-hint>
+        {props.value > 0
+          ? tr('settings.sessionTmpIdleMaxDaysCurrent', { days: props.value })
+          : tr('settings.sessionTmpIdleMaxDaysDefault')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action="session-tmp-idle-save"
+          disabled={props.disabled || !dirty} onClick={submit}>
+          {tr('settings.sessionTmpIdleMaxDaysSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** 从 `location.href` 取当前访问 origin。浏览器最清楚自己是从哪个地址打开的
  *  Dashboard —— 中心化平台的隧道会重写 Host 且不带 X-Forwarded-Host，服务端反而
  *  推不准（见 platform/binding.ts 的注释），所以「一键填入」这颗按钮的价值就在于
@@ -2391,6 +2736,61 @@ export function isValidHttpProxy(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Brand-scoped OpenAPI origin. Blank clears the user layer; a valid origin is
+ *  canonicalized before saving so the returned snapshot and draft converge. */
+export function OpenApiBaseUrlRow(props: {
+  brand: 'feishu' | 'lark';
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  let normalized = '';
+  let valid = draft === '';
+  if (!valid) {
+    try { normalized = normalizeOpenApiBaseUrl(draft); valid = true; }
+    catch { valid = false; }
+  }
+  const dirty = valid ? normalized !== props.value : true;
+  const submit = () => {
+    if (props.disabled || !dirty || !valid) return;
+    void props.onSave(normalized);
+  };
+  const defaultUrl = larkHosts(props.brand).openApi;
+  return (
+    <div className="settings-subfield" data-open-api-base-url={props.brand}>
+      <div className="settings-field-row">
+        <FieldTitle>{tr(props.brand === 'lark' ? 'settings.larkOpenApiBaseUrl' : 'settings.feishuOpenApiBaseUrl')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          data-input={`${props.brand}OpenApiBaseUrl`}
+          value={draft}
+          placeholder={tr('settings.openApiBaseUrlPlaceholder')}
+          disabled={props.disabled}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint">
+        {draft === ''
+          ? tr('settings.openApiBaseUrlDefault', { url: defaultUrl })
+          : valid ? normalized : tr('settings.openApiBaseUrlInvalid')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action={`${props.brand}-open-api-save`}
+          disabled={props.disabled || !dirty || !valid} onClick={submit}>
+          {tr('settings.openApiBaseUrlSave')}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /** Proxy for downloading new botmux binaries from GitHub Releases. */
@@ -2685,7 +3085,8 @@ export function UpdateCard(props: {
   let inner: React.ReactNode;
   if (!props.canWrite) {
     inner = <p className="hint-warn">{tr('update.loginRequired')}</p>;
-  } else if (props.statusError) {
+  } else if (props.statusError && !props.status) {
+    // 首次读取就失败、没有任何缓存快照：只给错误与重试。
     inner = (
       <>
         <p className="hint-warn">{tr('update.checkFailed')}: {props.statusError}</p>
@@ -2696,14 +3097,26 @@ export function UpdateCard(props: {
     inner = <LoadingState label={tr('update.loading')} compact />;
   } else {
     const s = props.status;
+    // 已有缓存快照但最近一次读取失败（可能由顶部刷新等共享读取触发）：保留
+    // 版本、待重启等必要动作，只把更新/回滚按 readFailed fail-closed，并在卡内
+    // 显示失败原因与重试入口，不能用纯错误分支把 Restart 一并移除。
+    const errorBanner = props.statusError ? (
+      <p className="hint-warn" role="alert">{tr('update.checkFailed')}: {props.statusError}</p>
+    ) : null;
+    // 最近一次状态读取失败时，缓存快照的能力字段可能已过期：所有会改版本的
+    // 动作（普通更新、本地更新、强制更新、Install Release）一律禁用，只保留
+    // Check（重试）与 Restart（应用已安装版本）。store 失败时已把
+    // updateSupported/rollbackSupported 置 false，但本地开发与 source-release
+    // 分支不看这两个字段，这里用 statusError 统一兜住。
+    const versionActionBlocked = props.statusError !== null;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || (s.localDevInstall
-      ? !s.localDevUpdatable
-      : !s.updateSupported);
+    const updateDisabled = props.busy || versionActionBlocked || s.sourceReleasePending === true
+      || (s.localDevInstall ? !s.localDevUpdatable : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
     inner = (
       <>
+        {errorBanner}
         <p className="update-version">
           <span>{tr('update.current')}: <strong>v{s.current}</strong></span>{' '}
           <UpdateBadge status={s} />
@@ -2712,7 +3125,7 @@ export function UpdateCard(props: {
         {s.sourceReleasePending ? <p className="hint-warn" data-source-release-pending>{tr('update.source_release_restart_required')}</p> : null}
         {s.sourceReleaseBackup && !props.message ? <p className="hint">{tr('update.sourceReleaseBackup', { path: s.sourceReleaseBackup })}</p> : null}
         {!s.node.ok ? <p className="hint-warn">{tr('update.nodeWarn', { version: s.node.version, required: s.node.required })}</p> : null}
-        {!s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
+        {!s.sourceReleasePending && !s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
         {s.releaseInstallRequired ? <p className="hint">{tr('update.installReleaseHint')}</p> : null}
         {s.localDevInstall ? <p className="hint">{s.localDevUpdatable ? tr('update.localDevUpdatable') : tr('update.localDev')}</p> : null}
         {s.installs.multiple ? <MultiInstallWarning entries={s.installs.entries} /> : null}
@@ -2723,7 +3136,7 @@ export function UpdateCard(props: {
           </button>
           <button type="button" className="page-primary-action" data-up="update" disabled={updateDisabled} onClick={props.onUpdate}>{updateLabel}</button>
           {s.localDevInstall && props.onForceUpdate ? <button type="button" data-up="force-update" disabled={updateDisabled} onClick={props.onForceUpdate}>{tr('update.forceButton')}</button> : null}
-          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
+          {s.sourceReleaseAvailable && props.onInstallRelease ? <button type="button" data-up="install-release" disabled={props.busy || versionActionBlocked || !s.latest} onClick={props.onInstallRelease}>{tr('update.sourceReleaseButton')}</button> : null}
           <button type="button" data-up="restart" disabled={props.busy} onClick={props.onRestart}>{tr('update.btnRestart')}</button>
         </div>
         {s.localDevInstall && props.onForceUpdate ? <p className="hint-warn">{tr('update.forceHint')}</p> : null}
@@ -2748,7 +3161,7 @@ export function UpdateCard(props: {
       title={tr('update.section')}
       titleExtra={props.status?.localDevInstall
         ? <span className="settings-title-note">{props.status.localDevUpdatable ? tr('update.localDevNote') : tr('update.localDev')}</span>
-        : props.status && !props.status.updateSupported
+        : props.status && !props.status.sourceReleasePending && !props.status.updateSupported
           ? <span className="settings-title-note">{tr('update.unsupportedInstall')}</span>
           : null}
     >
@@ -2764,9 +3177,9 @@ export function CliRuntimeUpdates(props: { entries: CliRuntimeUpdateStatus[] }) 
       <strong>{tr('update.runtimeTitle')}</strong>
       <ul>
         {props.entries.map(entry => (
-          <li key={`${entry.runtimeId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
+          <li key={`${entry.runtimeId ?? entry.cliId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
             <div className="cli-runtime-update-head">
-              <span>{entry.displayName}</span>
+              <span>{entry.displayName ?? entry.cliId}</span>
               {entry.updateAvailable && entry.latest ? (
                 <span className="update-badge update-badge-new">
                   {tr('update.runtimeAvailable', { current: entry.current ?? '?', latest: entry.latest })}

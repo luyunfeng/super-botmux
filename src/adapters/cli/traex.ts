@@ -16,7 +16,7 @@ import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallati
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   resolveTraexResumeSessionId,
-  traexHistoryMatchDelta,
+  createTraexHistoryDeltaCursor,
   traexHistorySize,
   findTraexRolloutSetByPid,
   traexHistorySidIsOwned,
@@ -399,7 +399,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         // codex's config schema; disable at the process level, never user-global.
         return [
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
-          '--remote', remoteWsUrl, 'resume', '--no-alt-screen', '-c', 'check_for_update_on_startup=false',
+          '--remote', remoteWsUrl, 'resume', '--no-alt-screen',
+          '-c', 'check_for_update_on_startup=false',
+          // Process-scoped only. A post-turn ghost suggestion is not user input,
+          // but stripped of its dim style it looks like an unsubmitted draft.
+          '-c', 'tui.prompt_suggestions=false',
           ...modelNudgeArgs, remoteThreadId,
         ];
       }
@@ -420,6 +424,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
         ] : []),
         '--no-alt-screen',
+        // Never write ~/.trae/traecli.toml. TRAE's next-prompt suggestion is
+        // ghost text; once ANSI is stripped BotMux can hold the real message
+        // behind it. The static placeholder still renders, and delivery still
+        // refuses a normal-intensity draft.
+        '-c', 'tui.prompt_suggestions=false',
         ...modelNudgeArgs,
         ...goalEnvConfigArgs(),
       ];
@@ -472,9 +481,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
+    writeInputDefersPreparation: true,
+
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       if (traexTerminalInputBlocked(pty)) return {
         submitted: false,
+        submissionDisposition: 'untouched',
         failureReason: 'TRAE native status query did not finish. Close the status page or clear its remaining command in the terminal before sending another task; no task was pasted.',
       };
       // /model is a native menu, not a model turn. Pasting a question into it
@@ -483,8 +495,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // Cancel only these known settings pages, then prove an empty composer
       // before writing any user text. Never select a model with submit retries.
       const pickerFailure = await dismissTraexModelPicker(pty);
-      if (pickerFailure) return { submitted: false, failureReason: pickerFailure };
-      context?.submitGuard?.beforeWrite?.();
+      if (pickerFailure) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: pickerFailure,
+      };
       // Same bracketed-paste strategy as the Codex adapter: multi-line user
       // messages must not be split into separate turns by embedded \n.
       // A boolean false from sendSpecialKeys (e.g. tmux send-keys timing out
@@ -549,9 +564,16 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       //     any-text hit end the loop early (a sibling's identical line can land
       //     on poll N while our owned line appears on poll N+k — returning
       //     no-SID on the first foreign sighting would permanently drop our id).
+      // One incremental cursor per writeInput: the in-band loop and the
+      // worker's deferred 20s receipt recheck all share it, so each poll reads
+      // only newly appended bytes and the owned/any-text closures firing on the
+      // same tick do not re-read the delta twice (#3583). Previously observed
+      // same-text lines keep being re-probed for late pane ownership inside
+      // the cursor, preserving the poll N+k lazy-fd semantics below.
+      const historyCursor = createTraexHistoryDeltaCursor(historyPath, baseByte);
       const ownedMatch = (owned: Set<string> | undefined) =>
-        traexHistoryMatchDelta(historyPath, baseByte, content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
-      const anyMatch = () => traexHistoryMatchDelta(historyPath, baseByte, content);
+        historyCursor.match(content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
+      const anyMatch = () => historyCursor.match(content);
 
       // Every Enter first asks whether the input surface is still the
       // composer: TRAE's question page can pop up in between (an agent asking
@@ -562,6 +584,16 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         try { return (await guard?.blocked(phase)) || undefined; } catch { return undefined; }
       };
 
+      // All adapter reads and correlation preprocessing are complete. Keep the
+      // worker's queue-owned final admission literally next to the paste: its
+      // fresh native-screen check must not be followed by another await or a
+      // long preprocessing window in which any input channel can take the composer.
+      context?.submitGuard?.beforeWrite?.();
+      if (context?.beforeSubmit?.() === false) return {
+        submitted: false,
+        submissionDisposition: 'untouched',
+        failureReason: 'TRAE input ownership changed before submission; the message remains queued.',
+      };
       try {
         if (pty.pasteText) pty.pasteText(content);
         else pty.write(wrapBracketedPaste(content));
@@ -764,6 +796,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Enter meant to submit /rename selects a file instead and the next user
     // message is appended to the still-open rename command. Preserve the title
     // text with a full-width at sign so the command remains a single submit.
+    // Preserve every other title character (including 、): the receipt and
+    // composer probes tolerate native input rewrites without changing the name
+    // the user asked for. Future rewrites cannot weaken the live UUID+baseline
+    // receipt proof.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
     sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(

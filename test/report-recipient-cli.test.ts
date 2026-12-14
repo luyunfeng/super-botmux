@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
 import { isBunRuntime, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import {
   describeReportRelayFallback,
@@ -39,7 +39,7 @@ beforeAll(() => {
     compiledModules = workerTestModules();
     nodeExecutable = resolveNodeExecutable();
   }
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 // Batch concurrent tests into pairs behind an afterAll hook barrier so bare
 // `bun test` (default --max-concurrency=20) never starts later batches'
@@ -540,6 +540,9 @@ describeBatched('report CLI recipient root and authenticated relay', 2, it => {
         ok: true,
         triggerId: 'trigger-report',
         reportTarget: { sessionId: 'orchestrator', larkAppId: 'cli_reviewer' },
+        // Current daemon contract echoes the admitted provenance so the CLI
+        // can credit the exact source turn's bridge marker.
+        reportOrigin: { turnId: 'turn-report', dispatchAttempt: 2 },
       },
     });
     expect(result.status, result.stderr).toBe(0);
@@ -769,7 +772,8 @@ describeBatched('report CLI relay fallback (#2262)', 2, it => {
       args: ['--dispatch-root', 'om_relay_seed'],
       relayStatus: 200,
       relayBody: { ok: true, delivery: 'publish', publishedMessageId: 'om_fallback', deliveryKey: 'f'.repeat(64),
-        projectSynced: false, publicationTarget, relayFallback },
+        projectSynced: false, publicationTarget, relayFallback,
+        reportOrigin: { turnId: 'turn-report', dispatchAttempt: 2 } },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.output).toMatchObject({

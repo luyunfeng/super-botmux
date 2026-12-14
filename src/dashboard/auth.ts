@@ -280,9 +280,17 @@ export function parseCookie(header: string | undefined): string | undefined {
   return undefined;
 }
 
+/**
+ * How long the owner cookie survives browser restarts. A session cookie (no
+ * Max-Age) forced the owner to re-run `?t=<token>` after every browser quit;
+ * this keeps a successful owner login effective across restarts. The cookie
+ * value is the active token, so rotating the token still invalidates it.
+ */
+const DASHBOARD_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
 /** Build the `Set-Cookie` header value for a fresh dashboard token. */
 export function buildSetCookie(token: string): string {
-  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/`;
+  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${DASHBOARD_COOKIE_MAX_AGE_SECONDS}`;
 }
 
 // ─── Per-request auth decision ──────────────────────────────────────────────
@@ -333,7 +341,8 @@ export type WorkbenchH5Capability =
   | 'preview.view'
   | 'preview.operate'
   | 'board.view'
-  | 'board.decide';
+  | 'board.decide'
+  | 'guidance.operate';
 
 export function workbenchH5Capability(method: string, pathname: string): WorkbenchH5Capability | null {
   const normalizedMethod = method.toUpperCase();
@@ -368,6 +377,9 @@ export function workbenchH5Capability(method: string, pathname: string): Workben
     if (normalizedMethod === 'POST' && terminal[1]) return 'terminal.operate';
     return null;
   }
+
+  // H5 operators still need membership in the owning bot's admin list.
+  if (normalizedMethod === 'POST' && /^\/api\/sessions\/[^/]+\/private-guidance$/.test(pathname)) return 'guidance.operate';
 
   // 决策看板：免登名单里的 owner 在飞书侧栏里看事项、写草稿、提交。只放这一组路径，
   // 不放开看板之外的任何管理接口（bot 配置、会话、设置）。
@@ -537,6 +549,7 @@ export function decideDashboardAuth(opts: {
  * 递了显式 write token 仍可直接写终端，本投影不试图（也不可能）描述那条通道。
  */
 export interface WorkbenchOperationCapabilities {
+  canRequestGuidance?: boolean;
   canLocate: boolean;
   canControl: boolean;
   canInteract: boolean;

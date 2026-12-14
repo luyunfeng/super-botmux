@@ -5,7 +5,7 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -154,6 +154,53 @@ describe('bot-config store', () => {
     return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
 
+  it('validates and hot-switches a per-Bot OpenAPI origin on save and unset', async () => {
+    const { registry, store } = await loaded();
+    const switchDomain = vi.fn(() => true);
+    registry.registerLarkDomainConnection('app_default', { switchDomain });
+    switchDomain.mockClear();
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/path'))
+      .toMatchObject({ ok: false, reason: 'invalid_open_api_base_url' });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/')).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBe('https://open-api.example.com');
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open-api.example.com');
+
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open.feishu.cn');
+  });
+
+  it('rejects persisting clientAssertion + custom OpenAPI base before disk, memory or client change', async () => {
+    // R15（Kimi R14 review 6195803998）：/botconfig 写入必须在 rmwBotEntry
+    // 落盘前按候选 effective origin 拒绝组合；走真实 store，断言失败且
+    // 磁盘 bots.json / 内存 config / 已注册 Client 三者均不变。
+    const { registry, store } = await loaded({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const appId = 'app_default';
+    const clientBefore = registry.getBot(appId).client;
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    const result = await store.applyConfigField(appId, spec, 'https://open-api.example.com');
+
+    expect(result).toMatchObject({ ok: false });
+    const reason = String((result as { reason?: string }).reason ?? '');
+    expect(reason).toContain('client_assertion_custom_base_unsupported');
+    expect(reason).toContain('clientAssertion');
+    // 磁盘未写入自定义基址。
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    // 内存 config 未同步。
+    expect(registry.getBot(appId).config.openApiBaseUrl).toBeUndefined();
+    // 落盘前拒绝 → 不触发 refresh，Client 实例保持不变。
+    expect(registry.getBot(appId).client).toBe(clientBefore);
+  });
+
   it('rechecks a card model pick against the persisted custom-only list', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const model = store.findConfigField('model')!;
@@ -206,10 +253,11 @@ describe('bot-config store', () => {
   });
 
   it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
-    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    // Codex now honors cliConfigDir (CODEX_HOME); relay remains an unsupported CLI.
+    const { store } = await loaded({ cliId: 'relay', model: 'opus' });
     const model = store.findConfigField('model')!;
     const r = await store.applyConfigField('app_default', model, 'gpt-5', {
-      selectionKey: 'codex',
+      selectionKey: 'relay',
       cliConfigDir: '/profiles/whatever',
       requirePickerModelChoice: true,
     });
@@ -421,6 +469,28 @@ describe('bot-config store', () => {
     } finally {
       dispose();
     }
+  });
+
+  it.each([
+    ['sandbox', { sandbox: 'oncall' }],
+    ['credential source', { credentialsSourceDir: '/accounts/b' }],
+    ['legacy credential source without cliId', { cliId: undefined, credentialsSourceDir: '/accounts/b' }],
+  ])('shows and persists the isolated recap opt-in through /config (%s)', async (_name, isolation) => {
+    const { registry, store } = await loaded(isolation);
+    const spec = store.findConfigField('replyCardRecap')!;
+    const shown = () => store.getConfigCardData('app_default', [])?.booleans
+      .find((row: { key: string; on: boolean }) => row.key === 'replyCardRecap')?.on;
+    expect(shown()).toBe(false);
+
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(true);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(true);
+    expect(shown()).toBe(true);
+
+    expect(await store.applyConfigField('app_default', spec, false)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(false);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(false);
+    expect(shown()).toBe(false);
   });
 
   it('checks a picker model snapshot inside the file lock before writing effort', async () => {
@@ -677,6 +747,35 @@ describe('bot-config store', () => {
     expect(() => registry.loadBotConfigs()).not.toThrow();
   });
 
+  it('publishes the complete CLI selection to a registry replaced during rename', async () => {
+    const runtime = { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' } as const;
+    const { registry, store } = await loaded({
+      cliId: 'codex', cliRuntime: { ...runtime, update: { provider: 'none' } }, cliPathOverride: runtime.executable,
+    });
+    const oldConfig = registry.getBot('app_default').config;
+    const actualRename = fsp.rename;
+    let replacedByReload = false;
+    const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (!replacedByReload && String(newPath) === configPath) {
+        registry.loadBotConfigs().forEach((cfg: any) => registry.registerBot(cfg));
+        replacedByReload = registry.getBot('app_default').config !== oldConfig;
+      }
+      return actualRename(oldPath, newPath);
+    });
+    try {
+      expect(await store.applyConfigField('app_default', store.findConfigField('cli')!, 'kimi'))
+        .toMatchObject({ ok: true });
+    } finally {
+      renameSpy.mockRestore();
+    }
+    expect(replacedByReload).toBe(true);
+    expect(readConfig()).toMatchObject({ cliId: 'kimi' });
+    const live = registry.getBot('app_default').config;
+    expect(live).toMatchObject({ cliId: 'kimi' });
+    expect(live.cliRuntime).toBeUndefined();
+    expect(live.cliPathOverride).toBeUndefined();
+  });
+
   it.each([
     ['codex', { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' }],
     ['kimi', { id: 'codem', displayName: 'CodeM', executable: '/opt/bin/codem-wrapper' }],
@@ -729,6 +828,29 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', replyDelivery: 'send' });
     const { effectiveReplyDelivery } = await import('../src/core/reply-delivery.js');
     expect(effectiveReplyDelivery('app_default', cliId)).toBe('transcript');
+  });
+
+  it('saves an unrelated field while preserving an unrecognized model/effort pair on disk', async () => {
+    const model = 'grok-uncatalogued';
+    const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh' });
+    const registered = registry.getBot('app_default').config;
+    expect(registered.reasoningEffort).toBeUndefined();
+
+    const field = store.findConfigField('promptInjection')!;
+    expect(await store.applyConfigField('app_default', field, 'none')).toMatchObject({ ok: true });
+    expect(readConfig()).toMatchObject({ cliId: 'grok', model, reasoningEffort: 'xhigh', promptInjection: 'none' });
+    expect(registered.promptInjection).toBe('none');
+    expect(registered.reasoningEffort).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+
+    const persisted = readFileSync(configPath, 'utf8');
+    expect(await store.applyConfigField('app_default', store.findConfigField('reasoningEffort')!, 'xhigh'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(await store.applyConfigField('app_default', store.findConfigField('model')!, 'another-uncatalogued-model'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(readFileSync(configPath, 'utf8')).toBe(persisted);
+    expect(registered.model).toBe(model);
+    expect(registered.reasoningEffort).toBeUndefined();
   });
 
   it.each(['grok-4.7', 'grok-4.7-build-fast'])('toggles zero injection without dropping %s xhigh', async model => {
@@ -1165,6 +1287,26 @@ describe('bot-config store', () => {
     expect(readConfig().noProgressNotify).toBeUndefined();
   });
 
+  it('stores a per-bot executionConcurrency override, cold-loads it and rejects invalid limits', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('executionConcurrency')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 3,
+      perInitiator: { ou_capacity: 1, ou_unlimited: 'unlimited' as const }, maxQueuedSessions: 10 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(readConfig().executionConcurrency).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((config: any) => cold.registry.registerBot(config));
+    expect(cold.registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(store.coerceConfigValue(spec, JSON.stringify({ enabled: true, totalPerBot: -1 })).ok).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().executionConcurrency).toBeUndefined();
+  });
+
   it('stores a per-bot providerRecovery override, survives a reload, rejects bad values and unsets', async () => {
     const { store, registry } = await loaded();
     const spec = store.findConfigField('providerRecovery')!;
@@ -1184,6 +1326,57 @@ describe('bot-config store', () => {
     if (!bad.ok) expect(bad.reason).toMatch(/^invalid_provider_recovery: /);
     expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
     expect(readConfig().providerRecovery).toBeUndefined();
+  });
+
+  it('stores a per-bot idleAutoCompact default, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('idleAutoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, minutes: 50, notify: 'compacted' };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    expect(readConfig().idleAutoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    for (const badValue of [{ minutes: 60 }, { notify: 'some' }, { enabled: 'yes' }, { minContextTokens: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_idle_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().idleAutoCompact).toBeUndefined();
+  });
+
+  it('stores a per-bot autoCompact cap, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('autoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, threshold: 60, maxTokens: 120_000 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.autoCompact).toEqual(value);
+    expect(readConfig().autoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.autoCompact).toEqual(value);
+    // 0/null are explicit disable markers and must survive coercion.
+    for (const marker of [0, null]) {
+      const marked = store.coerceConfigValue(spec, JSON.stringify({ maxTokens: marker }));
+      expect(marked).toEqual({ ok: true, value: { maxTokens: marker } });
+    }
+    for (const badValue of [{ threshold: 0 }, { threshold: 101 }, { maxTokens: -1 }, { maxTokens: 1.5 }, { enabled: 'yes' }, { unknown: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().autoCompact).toBeUndefined();
   });
 
   it('keeps CLI progress notices and prompt-cache configuration independent across reload and unset', async () => {
@@ -1409,6 +1602,32 @@ describe('bot-config store', () => {
     expect(snapshot.ok && snapshot.rows.find(field => field.key === 'archiveCodex')?.value).toBe('inherit');
     const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), archiveCodex: 'false' }]));
     expect(invalid.archiveCodex).toBeUndefined();
+  });
+
+  it('botToBotSerialInput tri-state round-trips through /botconfig and unset restores inherit', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('botToBotSerialInput')!;
+    expect(spec.key).toBe('botToBotSerialInput');
+    expect(spec.effect).toBe('immediate');
+    // The field is a tri-state override of a default-ON global: both explicit
+    // booleans persist as-is (true pins serial even though the built-in default
+    // is on), unlike a default-OFF boolean where false would be dropped.
+    for (const enabled of [true, false]) {
+      expect((await store.applyConfigField('app_default', spec, enabled)).ok).toBe(true);
+      expect(readConfig().botToBotSerialInput).toBe(enabled);
+      expect(registry.getBot('app_default').config.botToBotSerialInput).toBe(enabled);
+      const [reloaded] = registry.parseBotConfigsFromText(readFileSync(configPath, 'utf8'));
+      expect(reloaded.botToBotSerialInput).toBe(enabled);
+    }
+    // Clearing the field removes the key and the live override; the config card
+    // renders the unset state as "inherit" (the global/default layer decides).
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('botToBotSerialInput');
+    expect(registry.getBot('app_default').config.botToBotSerialInput).toBeUndefined();
+    const snapshot = store.getConfigSnapshot('app_default');
+    expect(snapshot.ok && snapshot.rows.find(field => field.key === 'botToBotSerialInput')?.value).toBe('inherit');
+    const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), botToBotSerialInput: 'false' }]));
+    expect(invalid.botToBotSerialInput).toBeUndefined();
   });
 
   it('displayName round-trips, fires the refresher hook, and clears on null', async () => {
@@ -2149,6 +2368,40 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.cardActionAckTimeoutMs).toBeUndefined();
   });
 
+  it('herdrIdlePollMaxMs enforces its range and applies from the next session', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('herdrIdlePollMaxMs')!;
+    expect(spec).toMatchObject({
+      kind: 'number',
+      effect: 'next-session',
+      clearable: true,
+      min: 500,
+      max: 120_000,
+    });
+    expect(store.coerceConfigValue(spec, 500)).toEqual({ ok: true, value: 500 });
+    expect(store.coerceConfigValue(spec, '30000')).toEqual({ ok: true, value: 30_000 });
+    expect(store.coerceConfigValue(spec, 499)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 120_001)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 1_000.5)).toEqual({ ok: false, reason: 'invalid_number' });
+
+    const set = await store.applyConfigField('app_default', spec, 30_000);
+    expect(set).toMatchObject({ ok: true, newText: '30000', effect: 'next-session' });
+    expect(readConfig().herdrIdlePollMaxMs).toBe(30_000);
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBe(30_000);
+
+    const unset = await store.applyConfigField('app_default', spec, null);
+    expect(unset.ok).toBe(true);
+    expect(readConfig().herdrIdlePollMaxMs).toBeUndefined();
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+  });
+
+  it('drops an out-of-range herdrIdlePollMaxMs from bots.json with a warning instead of failing to load', async () => {
+    const { registry } = await loaded({ herdrIdlePollMaxMs: 50 });
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+    const { registry: valid } = await loaded({ herdrIdlePollMaxMs: 60_000 });
+    expect(valid.getBot('app_default').config.herdrIdlePollMaxMs).toBe(60_000);
+  });
+
   it('session owner reminder config round-trips and hot-updates the registered Bot', async () => {
     const { registry } = await loaded();
     const reminderStore = await import('../src/services/session-owner-reminder-config-store.js');
@@ -2708,11 +2961,64 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.customPassthroughCommands).toBeUndefined();
   });
 
+  it('stringList (disabledPassthroughCommands) coerces, persists immediately, and clears on empty', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('disabledPassthroughCommands')!;
+    expect(spec.kind).toBe('stringList');
+    expect(spec.effect).toBe('immediate');
+    expect(store.coerceConfigValue(spec, 'Usage, /DIFF /usage /status /b@d /foo:bar'))
+      .toEqual({ ok: true, value: ['/usage', '/diff', '/foo:bar'] });
+    expect(store.coerceConfigValue(spec, '/status /!bad')).toEqual({ ok: false, reason: 'empty' });
+
+    const r1 = await store.applyConfigField('app_default', spec, ['/usage', '/diff']);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.oldText).toBe('∅');
+      expect(r1.newText).toBe('/usage, /diff');
+      expect(r1.effect).toBe('immediate');
+    }
+    expect(readConfig().disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+
+    const r2 = await store.applyConfigField('app_default', spec, []);
+    expect(r2.ok).toBe(true);
+    expect(readConfig().disabledPassthroughCommands).toBeUndefined();
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toBeUndefined();
+  });
+
   it('getConfigCardData surfaces customPassthroughCommands as a space-joined string', async () => {
     const { store } = await loaded({ customPassthroughCommands: ['/goal', '/export'] });
     expect(store.getConfigCardData('app_default')?.customPassthroughCommands).toBe('/goal /export');
     const { store: store2 } = await loaded();
     expect(store2.getConfigCardData('app_default')?.customPassthroughCommands).toBeNull();
+  });
+
+  it('persists the document delivery opt-in without erasing it when identity mode changes, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('larkBotDocumentDelivery')!;
+    expect(spec).toBeDefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+    expect(store.coerceConfigValue(spec, 'not-boolean')).toMatchObject({ ok: false });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().larkBotDocumentDelivery).toBe(true);
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    for (const policy of [
+      { enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: false, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: true, capabilities: ['lark-user', 'bytecloud'], bytecloudExecution: 'trigger-user' },
+    ]) {
+      const authSpec = store.findConfigField('triggerUserAuth')!;
+      const parsed = store.coerceConfigValue(authSpec, JSON.stringify(policy));
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) expect(await store.applyConfigField('app_default', authSpec, parsed.value)).toMatchObject({ ok: true });
+      expect(readConfig().larkBotDocumentDelivery).toBe(true);
+      expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBeUndefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
   });
 
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {

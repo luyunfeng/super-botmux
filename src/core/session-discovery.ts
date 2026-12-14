@@ -125,6 +125,9 @@ const CLI_COMM_MAP: Record<string, CliId> = {
   reasonix: 'reasonix',
   'reasonix.js': 'reasonix',
   agy: 'antigravity',
+  // 部分环境的 `~/.local/bin/agy` 是启动 wrapper 脚本，最终 exec 真实二进制
+  // `agy-real`；补齐映射以便沙箱叶进程证明（attestSandboxedCliLeaf）与 `/adopt` 发现。
+  'agy-real': 'antigravity',
   antigravity: 'antigravity',
 };
 
@@ -330,6 +333,47 @@ function hasCursorAgentLocalExecutableArgv(comm: string, argv: string[]): boolea
   return processExecutableArgvSlots(comm, argv).some(isCursorAgentLocalExecutable);
 }
 
+/** `agy-real` 仅从原生 comm 或受限可执行 argv 槽位识别，绝不从无关脚本的普通程序参数误判。 */
+function isAntigravityRealExecutable(arg: string): boolean {
+  const base = executableBasename(arg);
+  return (base.startsWith('.') ? base.slice(1) : base) === 'agy-real';
+}
+
+function hasAntigravityRealExecutableArgv(comm: string, argv: string[]): boolean {
+  // Node 24 names its main thread MainThread even when argv[0] is the
+  // interpreter. Resolve the launcher from argv[0] in that case so the
+  // interpreter's flag arity (e.g. node's --no-warnings) is honored instead
+  // of parsing with the thread-name comm. Native Cursor processes can use the
+  // same comm with a non-interpreter argv[0]; those stay out of the
+  // script-slot path.
+  const slotComm = antigravitySlotComm(comm, argv[0]);
+  if (slotComm === undefined) return false;
+  return processExecutableArgvSlots(slotComm, argv).some(isAntigravityRealExecutable);
+}
+
+/**
+ * Comm to feed the constrained argv-slot parser for the agy-real check.
+ * Ordinary interpreter comms are returned unchanged. A `MainThread` comm is a
+ * thread name rather than an executable, so derive the launcher from argv[0]:
+ * a known interpreter (node/nodejs/bun/…, including versioned names) yields
+ * its canonical name, while a Cursor-native argv0 or an argv0 that resolves
+ * back to `MainThread` (covering `MainThread` and dot-prefixed `.MainThread`)
+ * fails closed with undefined.
+ */
+function antigravitySlotComm(comm: string, argv0: string | undefined): string | undefined {
+  const normalizedComm = comm.startsWith('.') ? comm.slice(1) : comm;
+  if (normalizedComm !== 'MainThread') return comm;
+  if (!argv0) return undefined;
+  const executable = executableBasename(argv0);
+  if (!executable) return undefined;
+  const launcher = wrapperGenericLauncherComm(executable);
+  // wrapperGenericLauncherComm accepts MainThread (it is in the launcher set)
+  // and strips a leading dot, so MainThread/.MainThread resolves to the thread
+  // name rather than an interpreter and must stay excluded.
+  if (!launcher || launcher === 'MainThread') return undefined;
+  return launcher;
+}
+
 export function cliIdForComm(
   comm: string,
   filterCliId?: CliId,
@@ -508,12 +552,16 @@ export function cliIdFromCommArgv(
     // MainThread and interpreter names are shared with unrelated programs.
     // Agent Local therefore requires an explicit Cursor filter AND a
     // constrained executable argv slot; never accept its name from a later
-    // program argument. Other long-standing launcher identities are unchanged.
+    // program argument. `agy-real` follows the same constrained-slot boundary
+    // so `node unrelated.js agy-real` never enters `/adopt`. Other
+    // long-standing launcher identities are unchanged.
     if (filterCliId === 'cursor' && hasCursorAgentLocalExecutableArgv(comm, argv)) {
       detected = 'cursor';
+    } else if (hasAntigravityRealExecutableArgv(comm, argv)) {
+      detected = 'antigravity';
     } else {
       for (const arg of argv) {
-        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg)) continue;
+        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg) || isAntigravityRealExecutable(arg)) continue;
         const id = cliIdForComm(basename(arg), filterCliId);
         if (id) { detected = id; break; }
       }
@@ -566,13 +614,20 @@ export function readComm(pid: number): string | undefined {
   }
 }
 
-/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
- * loaded executable can disambiguate them: argv[0] / the installation symlink
- * can still carry the alias, or can have been retargeted since this pid started.
- * Keep unknown identities on the legacy mapping; never choose a CLI merely
- * because that is what the caller wants. No cache: a pid may be reused. */
-function resolveTraeAliasComm(pid: number, comm: string): string {
-  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+/**
+ * Basename of the executable the pid has LOADED (the kernel image behind the
+ * process), distinct from its comm and argv[0]. Linux reads `/proc/<pid>/exe`;
+ * when that is unavailable (or on macOS/other Unix) falls back to the first
+ * `lsof -d txt` record. Returns undefined when the process is gone or
+ * inspection is denied.
+ *
+ * This is the deterministic identity signal for alias/launcher shapes: a shell
+ * wrapper script whose FILE is named `traex` gets comm `traex` on Linux (the
+ * shebang process is named after the script basename — measured on 5.15),
+ * while its loaded executable is the interpreter (`dash`/`bash`/`node`); the
+ * native TRAE binary's loaded image is `traex`. No cache: a pid may be reused.
+ */
+export function readLoadedExecutableBasename(pid: number): string | undefined {
   let executable: string | undefined;
   if (IS_LINUX) {
     try { executable = readlinkSync(`/proc/${pid}/exe`); } catch { /* fall back to lsof */ }
@@ -590,9 +645,19 @@ function resolveTraeAliasComm(pid: number, comm: string): string {
       if (lines[0] === `p${pid}` && lines[1] === 'ftxt' && lines[2]?.startsWith('n/')) {
         executable = lines[2].slice(1);
       }
-    } catch { /* inspection denied / process exited: keep the legacy alias */ }
+    } catch { /* inspection denied / process exited */ }
   }
-  const name = executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+  return executable ? basename(executable.replace(/ \(deleted\)$/, '')) : undefined;
+}
+
+/** `traecli` is a legacy CoCo alias AND a modern TRAE process title. Only the
+ * loaded executable can disambiguate them: argv[0] / the installation symlink
+ * can still carry the alias, or can have been retargeted since this pid started.
+ * Keep unknown identities on the legacy mapping; never choose a CLI merely
+ * because that is what the caller wants. No cache: a pid may be reused. */
+function resolveTraeAliasComm(pid: number, comm: string): string {
+  if ((comm.startsWith('.') ? comm.slice(1) : comm) !== 'traecli') return comm;
+  const name = readLoadedExecutableBasename(pid);
   return name === 'traex' || name === 'coco' ? name : comm;
 }
 

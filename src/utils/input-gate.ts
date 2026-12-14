@@ -1,3 +1,4 @@
+import { busyProbeRegion } from './busy-probe.js';
 import { stripAnsiScreenText } from './idle-detector.js';
 
 /**
@@ -11,11 +12,16 @@ import { stripAnsiScreenText } from './idle-detector.js';
  *  - `isFlushing`     — a drain loop is already running; let it pick this up.
  *  - type-ahead       — the adapter (Codex/CoCo/Claude/antigravity) can accept
  *                       input while BUSY: the TUI parks it, or steers it into
- *                       the active turn. Antigravity's Queue waits for the turn
+ *                       the active turn (Claude Code 2.1+ may absorb it into
+ *                       the running turn too). Antigravity's Queue waits for the turn
  *                       to end; Send Immediately forwards without cancelling
  *                       the current tool. That Enter is unsafe on agy's
  *                       permission dialog, so the policy drops type-ahead when
- *                       the bot disables the approval bypass.
+ *                       the bot disables the approval bypass. Callers pass
+ *                       `supportsTypeAhead` false for an input that must start
+ *                       its own turn (`queueAfterActiveTurn`: group serial input,
+ *                       schedules, bot→bot without `@steer`), so it waits for
+ *                       `isPromptReady`.
  *
  * The catch the type-ahead case must respect: parking only works once the TUI
  * is actually up. During STARTUP (and tmux re-attach) the input box doesn't
@@ -38,8 +44,13 @@ export function shouldWriteNow(state: {
   startupComplete?: boolean;
   /** A stale Codex App runner must not receive normal or type-ahead input. */
   holdForRunnerReload?: boolean;
+  /** Pi's native session_start submit-ready proof has not arrived yet: its
+   *  editor exists, but handleStartupSubmit() would restore the text instead of
+   *  submitting it (see adapters/cli/pi-submit-ready.ts). */
+  holdForPiSubmitReady?: boolean;
 }): boolean {
   if (state.holdForRunnerReload) return false;
+  if (state.holdForPiSubmitReady) return false;
   if (state.isPromptReady || state.isFlushing) return true;
   // Type-ahead is only safe after the TUI has booted at least once.
   return state.supportsTypeAhead && (!state.awaitingFirstPrompt || state.startupComplete === true);
@@ -434,6 +445,40 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
 }
 
 /**
+ * Cursor's composer placeholder is also quoted inside scrollback and tool
+ * output. The shared `readyPattern` arrow alternative is unanchored (it serves
+ * idle detection), so for a FIRST write we require the `→`/`>` marker at the
+ * start of a composer row (leading whitespace allowed). An inline quote such as
+ * `Discussing "→ Add a follow-up" earlier` must not count even when it falls
+ * inside `busyProbeRegion`'s retained tail. The placeholder vocabulary must
+ * stay in sync with `CURSOR_PLACEHOLDER` in `adapters/cli/cursor.ts`.
+ */
+const CURSOR_FIRST_WRITE_COMPOSER_ROW = new RegExp(
+  String.raw`^[ \t]*(?:→[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)|>[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)(?:[ \t]{2,}ctrl\+c to stop)?[ \t]*\r?$)`,
+  'm',
+);
+
+/**
+ * Single source of truth for checking whether a rendered viewport shows a
+ * CLI's mounted prompt/composer for first-write liveness and argv-baked
+ * opening-turn type-ahead. For Cursor, scope the check to the bottom composer
+ * region (`busyProbeRegion`) so quoted prompt text higher up in scrollback
+ * never falsely counts as a mounted composer.
+ */
+export function matchesFirstWritePrompt(
+  readyPattern: RegExp | undefined,
+  viewport: string | undefined,
+  cliId?: string,
+): boolean {
+  if (!readyPattern || !viewport) return false;
+  if (cliId === 'cursor') {
+    return CURSOR_FIRST_WRITE_COMPOSER_ROW.test(busyProbeRegion(viewport, 'cursor'));
+  }
+  const region = stripAnsiScreenText(viewport);
+  return readyPattern.test(region);
+}
+
+/**
  * May the FIRST write of a fresh CLI spawn (startup commands or the first
  * queued prompt) be typed now?
  *
@@ -472,6 +517,8 @@ export function decideFirstWriteLiveness(state: {
   /** The adapter's verdict on the backend's own input state; undefined when
    *  the adapter or backend cannot judge it. */
   inputBoxReady?: boolean;
+  /** Adapter id used to scope composer matching (e.g. Cursor bottom region). */
+  cliId?: string;
 }): { write: boolean; reason: 'input-box-ready' | 'input-box-not-ready' | 'no-ready-pattern' | 'no-viewport' | 'ready-signal' | 'prompt-visible' | 'hard-cap' | 'prompt-not-visible' } {
   if (state.inputBoxReady !== undefined) {
     return state.inputBoxReady
@@ -481,7 +528,89 @@ export function decideFirstWriteLiveness(state: {
   if (!state.readyPattern) return { write: true, reason: 'no-ready-pattern' };
   if (state.readySignal) return { write: true, reason: 'ready-signal' };
   if (state.viewport === undefined) return { write: true, reason: 'no-viewport' };
-  if (state.readyPattern.test(stripAnsiScreenText(state.viewport))) return { write: true, reason: 'prompt-visible' };
+  if (matchesFirstWritePrompt(state.readyPattern, state.viewport, state.cliId)) return { write: true, reason: 'prompt-visible' };
   if (state.hardCapReached) return { write: true, reason: 'hard-cap' };
   return { write: false, reason: 'prompt-not-visible' };
+}
+
+/**
+ * For a CLI whose opening prompt was baked into launch argv
+ * (`spawnArgvNeedsWorkingSeed`), the TUI boots straight into a busy first turn
+ * and never emits an opening idle edge before that turn finishes. When the
+ * adapter supports type-ahead and has no skeleton-banner `startupPendingPattern`
+ * gate (Codex/TraeX own their own banner latch), observing its real composer
+ * (`readyPattern`) on screen proves the TUI has booted far enough to accept
+ * mid-turn follow-ups without declaring the first turn idle.
+ */
+export function isArgvFirstTurnTypeAheadBooted(state: {
+  spawnArgvNeedsWorkingSeed: boolean;
+  supportsTypeAhead: boolean;
+  hasReadyPattern: boolean;
+  hasStartupPendingPattern: boolean;
+  composerVisible: boolean;
+  startupBlockerVisible?: boolean;
+  /**
+   * The composer was already proven and the first write released this spawn
+   * (`firstWriteLivenessConfirmed`). Cursor can scroll the composer out of the
+   * captured tail while a tool view runs; the one-time proof still establishes
+   * type-ahead safety for later follow-ups. Per-frame blocker/startup gates and
+   * the full `flushPending` checks remain in force.
+   */
+  firstWriteConfirmed?: boolean;
+}): boolean {
+  if (!state.spawnArgvNeedsWorkingSeed) return false;
+  if (!state.supportsTypeAhead) return false;
+  if (!state.hasReadyPattern) return false;
+  if (state.hasStartupPendingPattern) return false;
+  if (state.startupBlockerVisible) return false;
+  return state.composerVisible || state.firstWriteConfirmed === true;
+}
+
+/**
+ * When a follow-up arrives during an argv-baked opening turn BEFORE the CLI's
+ * composer has rendered (`isArgvFirstTurnTypeAheadBooted` is still false),
+ * arm the first-write liveness poll so the queued message flushes as soon as
+ * the composer appears instead of sitting until the first turn finishes.
+ */
+export function shouldArmArgvFirstTurnTypeAheadRecheck(state: {
+  awaitingFirstPrompt: boolean;
+  spawnArgvNeedsWorkingSeed: boolean;
+  supportsTypeAhead: boolean;
+  hasReadyPattern: boolean;
+  hasStartupPendingPattern: boolean;
+  startupPending: boolean;
+  firstWriteConfirmed: boolean;
+}): boolean {
+  if (!state.awaitingFirstPrompt) return false;
+  if (!state.spawnArgvNeedsWorkingSeed) return false;
+  if (!state.supportsTypeAhead) return false;
+  if (!state.hasReadyPattern) return false;
+  if (state.hasStartupPendingPattern || state.startupPending) return false;
+  if (state.firstWriteConfirmed) return false;
+  return true;
+}
+
+/**
+ * At `releaseFirstPromptTimeout`, `deferPromptReadyWhileBusy` correctly vetoes
+ * `markPromptReady()` while an opening turn is actively running. However, for
+ * type-ahead adapters `awaitingFirstPrompt` has already been cleared and any
+ * queued follow-ups can still drain via `flushPending()` without falsely
+ * marking the CLI idle.
+ */
+export function shouldFlushTypeAheadOnBusyFirstPromptTimeout(state: {
+  supportsTypeAhead: boolean;
+  hasPendingInput: boolean;
+  /**
+   * Positive input evidence for this spawn: the composer is visible right now,
+   * the backend judges the input box ready, or the first write was already
+   * confirmed. The hard-cap fallback in `decideFirstWriteLiveness` must not by
+   * itself admit a write on the NEW busy-defer branch: that branch already
+   * proved the CLI is mid-turn (e.g. an Antigravity cold resume whose transcript
+   * still holds an open tool call) while the composer may not be mounted yet.
+   */
+  hasComposerEvidence: boolean;
+}): boolean {
+  return decideHardTimeoutAction(state.supportsTypeAhead) === 'flush'
+    && state.hasPendingInput
+    && state.hasComposerEvidence;
 }

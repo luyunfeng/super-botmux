@@ -34,16 +34,18 @@ describe('Dashboard asynchronous executable discovery', () => {
   it('resolves a shared default only once and keeps unavailable targets isolated', async () => {
     const resolve = vi.fn(async command => {
       if (command === 'broken') throw new Error('not found');
-      return command === 'codex' ? '/test/bin/codex' : command;
+      return '/test/bin/' + command;
     });
     const targets = await resolveDashboardRuntimeUpdateTargets([
       { cliId: 'codex' }, { cliId: 'codex-app' },
       { cliId: 'codex', cliPathOverride: 'broken' },
       { cliId: 'claude-code' },
     ], resolve);
-    expect(resolve.mock.calls.map(([command]) => command).sort()).toEqual(['broken', 'codex']);
-    expect(targets).toHaveLength(1);
-    expect(targets[0]).toMatchObject({ runtimeId: 'codex', binPath: '/test/bin/codex' });
+    expect(resolve.mock.calls.map(([command]) => command).sort()).toEqual(['broken', 'claude', 'codex']);
+    expect(targets).toMatchObject([
+      { runtimeId: 'codex', binPath: '/test/bin/codex' },
+      { runtimeId: 'claude-code', binPath: '/test/bin/claude' },
+    ]);
   });
 
   it('keeps relative update targets and normalizes a blank legacy override to the default', async () => {
@@ -61,4 +63,24 @@ describe('Dashboard asynchronous executable discovery', () => {
     expect(defaultResolve).toHaveBeenCalledWith('codex');
     expect(official[0]).toMatchObject({ binPath: '/test/bin/codex', runtimeId: 'codex' });
   });
+});
+
+it('hides both built-in adapters immediately while leaving an independent custom runtime visible', async () => {
+  const configs = [
+    { cliId: 'codex' }, { cliId: 'codex-app' },
+    { cliId: 'codex', cliPathOverride: '/tmp/vendor/codex' },
+  ];
+  const resolve = async (command: string) => command === 'codex' ? '/tmp/official/codex' : command;
+  const visible = await resolveDashboardRuntimeUpdateTargets(configs, resolve, () => 'none');
+  expect(visible.map(target => target.binPath)).toEqual(['/tmp/vendor/codex']);
+  expect(await resolveDashboardRuntimeUpdateTargets(configs, resolve, () => 'internal')).toHaveLength(2);
+});
+
+
+it.each(['none', 'internal'] as const)('preserves the conflict policy on one shared executable (built-in source %s)', async source => {
+  const targets = await resolveDashboardRuntimeUpdateTargets([
+    { cliId: 'codex-app' },
+    { cliId: 'codex', cliRuntime: { id: 'vendor', executable: 'vendor', update: { provider: 'self' } } },
+  ], async () => '/same/install/codex', () => source);
+  expect(targets).toEqual([]);
 });

@@ -6,6 +6,7 @@ import { withManagedDirectoriesAsync } from './managed-directory-retention.js';
 import { promises as fsp } from 'node:fs';
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { notifyAwaySummaryFocusRevoked } from './away-summary-focus-revocation.js';
+import { canonicalSandboxWire, normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
 import { assertQuotaFallbackGraphAcyclic } from './quota-fallback.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { assertCodexInstanceConfigWrite } from './codex-instance-config-guard.js';
@@ -39,7 +40,12 @@ export function assertNextBotsGenerationContent(previous: any[], next: any[]): v
   assertChangedBotsCodexProfile(previous, next);
 }
 
-export async function writeRawConfigAtomic(path: string, raw: any[]): Promise<void> {
+export async function writeRawConfigAtomic(
+  path: string,
+  raw: any[],
+  onAfterRename?: () => void | Promise<void>,
+  onBeforeRename?: () => void | Promise<void>,
+): Promise<void> {
   assertDurableConfigMutationAllowed('bots');
   let previous: any[] = [];
   try { previous = await readRawConfig(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -53,7 +59,16 @@ export async function writeRawConfigAtomic(path: string, raw: any[]): Promise<vo
   // bots.json 含 appSecret —— 临时文件即以 0o600 写入，rename 后保持私有权限。
   await withManagedDirectoriesAsync(raw, async () => {
     await fsp.writeFile(tmp, JSON.stringify(raw, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-    await fsp.rename(tmp, path);
+    try {
+      // A caller holding a logical generation can still abandon the commit after
+      // the tmp write but before it becomes the visible bots.json generation.
+      await onBeforeRename?.();
+      await fsp.rename(tmp, path);
+    } catch (error) {
+      await fsp.unlink(tmp).catch(() => {});
+      throw error;
+    }
+    await onAfterRename?.();
   }, undefined, path);
 }
 
@@ -61,15 +76,31 @@ export function findEntryIndex(raw: any[], larkAppId: string): number {
   return raw.findIndex((e: any) => e?.larkAppId === larkAppId);
 }
 
-function notifyReplyCardRecapRevocation(previousRaw: any[], nextRaw: any[], larkAppId: string): void {
-  const wasEnabled = previousRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
-  const isEnabled = nextRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
-  if (wasEnabled && !isEnabled) {
-    // Publish the live value BEFORE notifying workers. The await that follows
-    // the commit lets queued card settlements run before the caller's own
-    // post-rmw sync; they must see off here rather than issue a fresh request.
-    try { getBot(larkAppId).config.replyCardRecap = undefined; } catch { /* CLI process / unregistered bot */ }
-    notifyAwaySummaryFocusRevoked(larkAppId);
+function publishReplyCardRecapCommit(previousRaw: any[], nextRaw: any[], larkAppId: string): void {
+  const previousEntry = previousRaw.find(entry => entry?.larkAppId === larkAppId);
+  const nextEntry = nextRaw.find(entry => entry?.larkAppId === larkAppId);
+  const previous = normalizeReplyCardRecapConfig(previousEntry);
+  const next = normalizeReplyCardRecapConfig(nextEntry);
+  if (JSON.stringify(previous) === JSON.stringify(next)) return;
+
+  // Publish EVERY committed policy direction (including OFF→ON) to the current
+  // registry object before notification or later bookkeeping. A registry reload
+  // may have replaced the caller's captured object, and post-rename failure must
+  // not strand durable ON/OFF behind stale in-memory state.
+  try {
+    const cfg = getBot(larkAppId).config;
+    if (nextEntry) {
+      cfg.cliId = next.cliId as typeof cfg.cliId;
+      cfg.sandbox = canonicalSandboxWire(next.sandbox) as typeof cfg.sandbox;
+      cfg.readIsolation = next.readIsolation;
+      cfg.credentialsSourceDir = next.credentialsSourceDir as typeof cfg.credentialsSourceDir;
+    }
+    cfg.replyCardRecap = next.replyCardRecap as typeof cfg.replyCardRecap;
+  } catch { /* CLI process / unregistered bot */ }
+
+  const transition = { previous, next };
+  if (replyCardRecapTransitionMayRevoke(transition)) {
+    notifyAwaySummaryFocusRevoked(larkAppId, transition);
   }
 }
 
@@ -83,13 +114,19 @@ export function requireConfigPath(): string {
  * 在跨进程锁内对某个 bot 条目做 read-modify-write。`mutate` 拿到最新磁盘快照决定
  * 写什么；返回 `{ write:false }` 表示不写。沿用 oncall-store 原有语义。
  * `options.path` 给没加载过 bot registry 的调用方（如 CLI）显式指定 bots.json。
- * `options.onCommitted` 在原子写成功后、文件锁释放前执行，供需要与磁盘
- * 代际严格有序的内存快照发布使用；失败写入不会触发。
+ * `options.onCommitted` 在 bots.json rename 成功后立即执行，早于 managed-directory
+ * reservation release 与文件锁释放，供需要与磁盘代际严格有序的内存快照发布使用；
+ * rename 失败的写入不会触发。
+ * `options.beforeCommit` 在 tmp 写完、rename 前执行，供逻辑代际守卫中止过期写入。
  */
 export async function rmwBotEntry<T>(
   larkAppId: string,
   mutate: (entry: any, raw: any[]) => { write: boolean; result: T } | T | Promise<{ write: boolean; result: T } | T>,
-  options: { path?: string; onCommitted?: () => void | Promise<void> } = {},
+  options: {
+    path?: string;
+    onCommitted?: () => void | Promise<void>;
+    beforeCommit?: () => void | Promise<void>;
+  } = {},
 ): Promise<{ ok: true; result: T } | { ok: false; reason: string }> {
   const path = options.path ?? requireConfigPath();
   return runDurableConfigMutation({
@@ -121,8 +158,12 @@ export async function rmwBotEntry<T>(
       const persist = async () => {
         const parseError = changedEntryParseError();
         if (parseError) return { ok: false as const, reason: parseError };
-        await writeRawConfigAtomic(path, raw);
-        notifyReplyCardRecapRevocation(previousRaw, raw, larkAppId);
+        await writeRawConfigAtomic(path, raw, async () => {
+          // Preserve the pre-existing live-revocation order while keeping both
+          // post-rename effects inside the managed-directory reservation.
+          publishReplyCardRecapCommit(previousRaw, raw, larkAppId);
+          await options.onCommitted?.();
+        }, options.beforeCommit);
         return { ok: true as const };
       };
       if (out && typeof out === 'object' && 'write' in (out as any)) {
@@ -132,7 +173,6 @@ export async function rmwBotEntry<T>(
           if (invariantError) return { ok: false as const, reason: invariantError };
           const w = await persist();
           if (!w.ok) return { ok: false as const, reason: w.reason };
-          await options.onCommitted?.();
         }
         return { ok: true as const, result: wrap.result };
       }
@@ -140,7 +180,6 @@ export async function rmwBotEntry<T>(
       if (invariantError) return { ok: false as const, reason: invariantError };
       const w = await persist();
       if (!w.ok) return { ok: false as const, reason: w.reason };
-      await options.onCommitted?.();
       return { ok: true as const, result: out as T };
     }),
   });

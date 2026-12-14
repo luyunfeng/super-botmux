@@ -19,6 +19,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { beginBytedcliLogin, mintBytedcliJwts, type BytedcliJwts } from '../services/bytedcli-auth.js';
 import { resolveLarkCliHomeForTurn, beginLarkCliLogin } from '../services/lark-cli-auth.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import type { BotConfig } from '../bot-registry.js';
 import { isLarkToolBound } from './lark-tool-binding.js';
 import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
@@ -122,6 +123,8 @@ export function publishDelegationRefusal(args: {
 }
 
 export interface PublishTurnIdentityArgs {
+  /** Host-selected necessary tools; omitted preserves ordinary publication. */
+  tools?: readonly TriggerUserAuthTool[];
   currentPolicy?: () => TriggerUserAuthConfig | undefined;
   botConfig: BotConfig;
   sessionDataDir: string;
@@ -215,6 +218,15 @@ export function trackTurnIdentityPublication<T>(sessionDataDir: string, sessionI
 export function publishTurnCliIdentity(
   args: PublishTurnIdentityArgs,
 ): Promise<ToolIdentityOutcome[]> {
+  // Capture revocation authority before the first provider wait. All initial
+  // publications and the renewal/retry closures retain this same fence.
+  const keys = new Set([args.senderOpenId, args.delegatedIdentity?.credentialOpenId,
+    args.delegatedIdentity?.targetOpenId, args.delegatedIdentity?.unionId].filter((key): key is string => !!key));
+  for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
+  const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
+  const originalValidation = args.validateBeforeWrite;
+  args = { ...args, validateBeforeWrite: () => publicationValid(originalValidation)
+    && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch) };
   registerBytedcliSessionPolicyReader(args.sessionDataDir, args.sessionId,
     args.currentPolicy ?? (() => args.botConfig.triggerUserAuth));
   return trackTurnIdentityPublication(args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(args));
@@ -244,7 +256,7 @@ async function publishTurnCliIdentityNow(
   // outcomes keep the TRIGGER_USER_AUTH_TOOLS order, each tool still fails
   // closed on its own, and this settles only after every tool has settled, so
   // a turn is never released with one identity still being written.
-  const settled = await Promise.allSettled(TRIGGER_USER_AUTH_TOOLS.map(tool => publishToolIdentity(tool, args, privateChat)));
+  const settled = await Promise.allSettled((args.tools ?? TRIGGER_USER_AUTH_TOOLS).map(tool => publishToolIdentity(tool, args, privateChat)));
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
@@ -388,7 +400,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -1584,6 +1596,8 @@ async function resolveIdentityFor(
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
       senderOpenId,
+      undefined,
+      botConfig.openApiBaseUrl,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

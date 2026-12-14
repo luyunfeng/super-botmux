@@ -107,13 +107,16 @@ export function appendDispatchReportProtocolWithDelivery(
   brief: string,
   dispatchRootId: string,
   delivery: DispatchResultDelivery,
+  kickoffId?: string,
 ): string {
   const root = dispatchRootId.trim();
   if (!DISPATCH_ROOT_ID_RE.test(root)) throw new Error('dispatch report protocol requires a valid om_ root id');
+  if (kickoffId !== undefined && !DISPATCH_ROOT_ID_RE.test(kickoffId)) throw new Error('invalid dispatch kickoff id');
+  const kickoffFlag = kickoffId ? ` --dispatch-kickoff ${kickoffId}` : '';
   const deliveryFlag = delivery === 'reply' ? ' --status completed' : delivery === 'relay' ? '' : ` --delivery ${delivery}`;
   return brief.trimEnd()
     + '\n\n— 完成回报 —\n'
-    + `干完后运行 \`botmux report --dispatch-root ${root}${deliveryFlag} "子项目完成 + 产出位置/摘要"\`。`
+    + `干完后运行 \`botmux report --dispatch-root ${root}${kickoffFlag}${deliveryFlag} "子项目完成 + 产出位置/摘要"\`。`
     + (delivery === 'reply'
       ? '最终结果由运行层原样投递到派单来源话题，不启动来源 Bot 的模型。仅最终完成才用 completed；澄清或阻碍用 --status blocked，进度用 --status in_progress，仍沿原会话回传。'
       : delivery === 'relay'
@@ -139,10 +142,11 @@ export function buildDispatchCompletionBrief(input: {
   exactReportRootEnabled: boolean;
   sameTopicSendEnabled: boolean;
   resultDelivery?: DispatchResultDelivery;
+  kickoffId?: string;
 }): string {
   const resultDelivery = input.resultDelivery ?? 'relay';
   const withReport = input.exactReportRootEnabled || resultDelivery !== 'relay'
-    ? appendDispatchReportProtocolWithDelivery(input.brief, input.dispatchRootId, resultDelivery)
+    ? appendDispatchReportProtocolWithDelivery(input.brief, input.dispatchRootId, resultDelivery, input.kickoffId)
     : appendLegacyDispatchReportProtocol(input.brief);
   return input.sameTopicSendEnabled && resultDelivery === 'relay'
     ? appendDispatchCompletionProtocol(withReport)
@@ -658,6 +662,7 @@ export function resolveReportPlacement(input: {
 }
 
 export interface DispatchAcceptanceSession {
+  sessionId?: string;
   larkAppId?: string;
   chatId?: string;
   scope?: 'thread' | 'chat';
@@ -676,6 +681,13 @@ export interface DispatchAcceptanceSession {
     rootMessageId?: string;
     committedAt?: string;
     workerGeneration?: number;
+    dispatchAttempt?: number;
+  }>;
+  /** Rootless Super-Agent 合成回合的精确 Worker commit（sessionId+turnId 证明，无 Lark root 回退）。 */
+  superAgentInputReceipts?: Record<string, {
+    committedAt: string;
+    workerGeneration: number;
+    dispatchAttempt?: number;
   }>;
 }
 
@@ -691,6 +703,7 @@ export function recordDispatchInputCommit(
   turnId: string,
   workerGeneration: number,
   committedAt = new Date().toISOString(),
+  dispatchAttempt?: number,
 ): boolean {
   const exactTurnId = turnId.trim();
   if (!exactTurnId) return false;
@@ -704,12 +717,28 @@ export function recordDispatchInputCommit(
       ? session.currentReplyTarget.rootMessageId
       : undefined)
     ?? (session.scope !== 'chat' ? session.rootMessageId : undefined);
-  if (!rootMessageId) return false;
   const committedAtMs = Date.parse(committedAt);
   if (!Number.isFinite(committedAtMs)) return false;
+  if (!rootMessageId) {
+    // 普通 om_* 仍必须 fail closed，禁止回退到陈旧 root。Super-Agent 的 rootless
+    // chat-scope adopt 则用独立 sessionId+turnId 收据证明 Worker 已提交输入。
+    if (!exactTurnId.startsWith('sa-') || !session.sessionId) return false;
+    const receipts = { ...(session.superAgentInputReceipts ?? {}) };
+    receipts[exactTurnId] = {
+      committedAt,
+      workerGeneration,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    };
+    const ordered = Object.entries(receipts)
+      .sort((a, b) => Date.parse(b[1].committedAt) - Date.parse(a[1].committedAt))
+      .slice(0, MAX_DISPATCH_INPUT_RECEIPTS);
+    session.superAgentInputReceipts = Object.fromEntries(ordered);
+    return true;
+  }
 
   const receipts = { ...(session.dispatchInputReceipts ?? {}) };
-  receipts[exactTurnId] = { rootMessageId, committedAt, workerGeneration };
+  receipts[exactTurnId] = { rootMessageId, committedAt, workerGeneration,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
   const ordered = Object.entries(receipts)
     .sort((a, b) => {
       const aMs = Date.parse(a[1].committedAt ?? '');

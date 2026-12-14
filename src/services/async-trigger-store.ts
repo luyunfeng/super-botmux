@@ -288,6 +288,29 @@ export function recordCompletedStrict(
   });
 }
 
+/** Repair the missing second write after a committed execution. The JSON
+ * receipt has no attempt number, so the caller must prove a unique execution.
+ * Recheck pending, steer ownership and bot identity inside the writer lock. */
+export function canRecoverCompletion(result: PersistedAsyncTriggerResult): boolean {
+  return (result.status === 'pending' && !result.steerParkedBy)
+    || (result.status === 'failed' && result.reason === 'dispatch_unknown');
+}
+
+export function repairPendingCompletion(
+  sessionId: string, triggerId: string, owner: string, createdAt: number, content: string,
+): ReturnType<typeof lookup> {
+  return withFileLockSync(getFilePath(sessionId), () => {
+    const file = loadStrict(sessionId);
+    const result = file.results[triggerId];
+    if (!owner || file.ownerLarkAppId !== owner || !isValidPersistedResult(result)) return undefined;
+    if (result.createdAt === createdAt && canRecoverCompletion(result)) {
+      file.results[triggerId] = { status: 'completed', createdAt, completedAt: Date.now(), content };
+      saveStrict(sessionId, file);
+    }
+    return { triggerId, ownerLarkAppId: owner, result: file.results[triggerId] };
+  });
+}
+
 /** Park a PENDING steer-group member behind its immediate FIFO successor.
  *  Restart insurance for HTTP `options.steer` (codex-app native turn/steer):
  *  the live daemon fans the group's merged real final out in-memory; if it dies
@@ -476,6 +499,29 @@ export function recordTerminalFailureStrict(
   });
 }
 
+/** Hand off a committed capacity rejection without inventing an async trigger
+ * for an ordinary IM input or overwriting a stronger native terminal. The
+ * pending check and write share the result lock, so a concurrent completion,
+ * interruption or worker failure cannot be replaced between read and write. */
+export function settlePendingCapacityTrigger(
+  sessionId: string, triggerId: string, failedAt: number, ownerLarkAppId: string, terminalErrorCode: string,
+): void {
+  if (!ownerLarkAppId || !terminalErrorCode) throw new Error('capacity terminal requires owner and reason');
+  ensureDir();
+  withFileLockSync(getFilePath(sessionId), () => {
+    const file = loadStrict(sessionId);
+    if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('capacity terminal async owner mismatch');
+    const prev = file.results[triggerId];
+    if (prev === undefined) return;
+    if (!isValidPersistedResult(prev)) throw new Error('capacity terminal async result is corrupt');
+    if (file.ownerLarkAppId !== ownerLarkAppId) throw new Error('capacity terminal async owner missing');
+    if (prev.status !== 'pending') return;
+    file.results[triggerId] = { status: 'failed', createdAt: prev.createdAt, failedAt,
+      errorCode: 'trigger_failed', reason: 'turn_terminal', terminalErrorCode };
+    saveStrict(sessionId, file);
+  });
+}
+
 /** Persist a user-requested interrupt after the worker has positively confirmed
  * it matched and delivered Ctrl+C to the exact live turn. Completion remains
  * stronger evidence: an already captured final is never replaced. */
@@ -524,6 +570,28 @@ export function lookup(sessionId: string, triggerId?: string): {
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
 }
 
+/** True when the session's async-trigger file owned by `ownerLarkAppId`
+ *  contains at least one trigger record other than `excludeTriggerId`.
+ *
+ *  Uses the STRICT loader: a present-but-unreadable file (EIO/EACCES/EISDIR,
+ *  e.g. the path was replaced by a directory), corrupt JSON or invalid shape
+ *  THROWS instead of folding into "no sibling". Boot reconcile calls this while
+ *  deciding whether a failed FRESH lease may quarantine+close a shared virtual
+ *  session; a soft read here would turn a transient second-read fault into
+ *  "no other owned turn" and wrongly close a session that still holds a
+ *  completed sibling (R11 adversarial finding 2, #4415). The caller's
+ *  phase-2 catch routes the throw into the fail-closed reconcile path. */
+export function hasOtherOwnedTrigger(
+  sessionId: string,
+  excludeTriggerId: string,
+  ownerLarkAppId: string,
+): boolean {
+  if (!ownerLarkAppId) return false;
+  const file = loadStrict(sessionId); // ENOENT → empty; unreadable/corrupt → throws
+  if (file.ownerLarkAppId !== ownerLarkAppId) return false;
+  return Object.keys(file.results).some(id => id !== excludeTriggerId);
+}
+
 /** STRICT variant of `lookup`: ONLY a genuinely absent file (ENOENT) or an
  *  absent trigger id yields `undefined`. A present-but-unreadable file
  *  (EIO/EACCES), corrupt JSON, or invalid shape THROWS. Use this wherever a
@@ -566,6 +634,7 @@ export function lookupStrict(sessionId: string, triggerId?: string): {
 export function followSteerParkedChain(
   sessionId: string,
   firstSuccessorTurnId: string,
+  read: typeof lookup = lookup,
 ): {
   triggerId: string;
   result: PersistedAsyncTriggerResult;
@@ -576,7 +645,7 @@ export function followSteerParkedChain(
   while (next !== undefined) {
     if (visited.has(next)) return undefined;
     visited.add(next);
-    const hit = lookup(sessionId, next);
+    const hit = read(sessionId, next);
     if (!hit) return undefined;
     if (hit.result.status === 'completed' || hit.result.status === 'failed' || hit.result.status === 'interrupted') return hit;
     next = hit.result.steerParkedBy;

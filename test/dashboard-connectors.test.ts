@@ -1,5 +1,8 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { CONNECTOR_INSTRUCTION_MAX_LENGTH } from '../src/dashboard/connector-limits.js';
+import { DropdownField } from '../src/dashboard/web/field-controls.js';
+import { t, ui } from '../src/dashboard/web/ui.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -43,7 +46,7 @@ describe('dashboard connector payload logging controls', () => {
       verify: { type: 'token' as const },
       target: { mode: 'dynamic' as const, kind: 'turn' as const, botId: 'cli_alerts' },
       promptEnvelope: { sourceName: 'alerts' },
-      loggingPolicy: { storePayload: true, storeHeaders: true, retentionDays: 14 },
+      loggingPolicy: { storePayload: true, storeHeaders: false, retentionDays: 3 },
     };
     const puts: Array<{ url: string; body: any }> = [];
     vi.stubGlobal('location', { origin: 'https://dashboard.example' });
@@ -78,18 +81,61 @@ describe('dashboard connector payload logging controls', () => {
     await act(async () => { await action('日志停存请求体').props.onClick(); });
     expect(puts[0]).toEqual({
       url: '/api/connectors/conn_logging',
-      body: { loggingPolicy: { storePayload: false, storeHeaders: true, retentionDays: 14 } },
+      body: { loggingPolicy: { storePayload: false } },
     });
+    expect(connector.loggingPolicy).toEqual({ storePayload: false, storeHeaders: false, retentionDays: 3 });
     expect(metadata()).toContain('日志不存请求体');
     expect(action('日志记录请求体')).toBeDefined();
 
     await act(async () => { await action('日志记录请求体').props.onClick(); });
+    expect(connector.loggingPolicy).toEqual({ storePayload: true, storeHeaders: false, retentionDays: 3 });
     expect(puts[1]).toEqual({
       url: '/api/connectors/conn_logging',
-      body: { loggingPolicy: { storePayload: true, storeHeaders: true, retentionDays: 14 } },
+      body: { loggingPolicy: { storePayload: true } },
     });
     expect(metadata()).not.toMatch(/参数留存|请求体/);
     expect(action('日志停存请求体')).toBeDefined();
+  });
+
+  it('edits a webhook CLI or template and can clear a stale reference back to inherit', async () => {
+    let agent: unknown = { kind: 'template', agentId: 'ag_deleted' };
+    const writes: unknown[] = [];
+    const connector = () => ({ id: 'hook', name: 'Reports', enabled: true, verify: { type: 'token' },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'cli_test', agent },
+      promptEnvelope: { sourceName: 'Reports' } });
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/connectors/hook' && init?.method === 'PUT') {
+        agent = JSON.parse(String(init.body)).target.agent;
+        writes.push(agent);
+        return jsonResponse({ ok: true, connector: connector() });
+      }
+      if (url === '/api/bots') return jsonResponse({ bots: [{ larkAppId: 'cli_test', botName: 'Tester' }] });
+      if (url === '/api/groups') return jsonResponse({ chats: [] });
+      if (url === '/api/connectors') return jsonResponse({ connectors: [connector()] });
+      if (url === '/api/agents') return jsonResponse({ agents: [
+        { id: 'ag_ciagent', name: 'CI', exec: { cliId: 'codex' } },
+        { id: 'ag_noexec', name: 'Workspace only' },
+      ] });
+      return jsonResponse({ options: [{ id: 'forge-x-traex', label: 'Forge x TraeX' }] });
+    }));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' })); });
+    const click = async (label: string) => {
+      const button = renderer!.root.findAllByType('button').find(candidate => text(candidate) === label);
+      await act(async () => { await button!.props.onClick(); });
+    };
+    const field = () => renderer!.root.findByType(DropdownField);
+    await click('编辑');
+    expect(field().props.options).toContainEqual(expect.objectContaining({ value: 'template:ag_deleted', disabled: true }));
+    expect(field().props.options.map((option: { value: string }) => option.value))
+      .toEqual(['', 'weighted', 'cli:forge-x-traex', 'template:ag_ciagent', 'template:ag_deleted']);
+    for (const value of ['cli:forge-x-traex', 'template:ag_ciagent', '']) {
+      await act(async () => field().props.onChange(value));
+      await click('保存');
+      await click('编辑');
+      expect(field().props.value).toBe(value);
+    }
+    expect(writes).toEqual([{ kind: 'cli', selectionKey: 'forge-x-traex' }, { kind: 'template', agentId: 'ag_ciagent' }, null]);
   });
 
   it('saves the thinking bubble setting independently from final output and restores it when reopened', async () => {
@@ -139,6 +185,76 @@ describe('dashboard connector payload logging controls', () => {
 });
 
 describe('dashboard connector instruction editing', () => {
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  const originalLocale = ui.locale;
+
+  afterEach(async () => {
+    if (renderer) await act(async () => renderer!.unmount());
+    renderer = undefined;
+    ui.setLocale(originalLocale);
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['create', 'zh'], ['create', 'en'], ['edit', 'zh'], ['edit', 'en'],
+  ] as const)('shows a live inline instruction error, blocks %s, and keeps the draft (%s)', async (mode, locale) => {
+    vi.stubGlobal('window', { localStorage: { setItem() {} } });
+    vi.stubGlobal('document', { documentElement: { lang: '' } });
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    ui.setLocale(locale);
+    const max = CONNECTOR_INSTRUCTION_MAX_LENGTH;
+    const atLimit = 'a'.repeat(max);
+    const overLimit = mode === 'create' ? 'a'.repeat(256 * 1024 + 1) : `${atLimit}!`;
+    const writes: Array<{ url: string; method: string; instruction: string }> = [];
+    const connector = {
+      id: 'conn_instruction', name: 'Alerts', enabled: true, verify: { type: 'token' },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      promptEnvelope: { sourceName: 'alerts' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' || init?.method === 'PUT') {
+        const { promptEnvelope } = JSON.parse(String(init.body));
+        writes.push({ url, method: init.method, instruction: promptEnvelope.instruction });
+        return jsonResponse({ ok: true, connector });
+      }
+      if (url === '/api/bots') return jsonResponse({ bots: [{ larkAppId: 'app1', botName: 'Alert Bot' }] });
+      if (url === '/api/groups') return jsonResponse({ chats: [] });
+      if (url === '/api/connectors') return jsonResponse({ connectors: [connector] });
+      return jsonResponse({});
+    }));
+
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' })); });
+    const root = renderer!.root;
+    const openLabel = t(mode === 'create' ? 'connectors.createTitle' : 'connectors.btnEdit');
+    const open = root.findAllByType('button').find(button => text(button) === openLabel)!;
+    await act(async () => open.props.onClick());
+    if (mode === 'create') {
+      await act(async () => root.findByProps({ id: 'cn-name' }).props.onChange({ currentTarget: { value: connector.name } }));
+    }
+    const field = () => root.findByProps({ id: 'cn-instruction' });
+    const fieldDescriptions = () => field().parent!.findAllByType('small').map(text);
+    const setInstruction = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
+    const submit = () => act(async () => root.findByProps({ id: 'cn-create' }).props.onClick());
+    const draft = ` ${overLimit} `;
+    const message = t('connectors.errInstructionTooLong', { max });
+    await setInstruction(draft);
+    expect(fieldDescriptions()).toEqual([`${overLimit.length}/${max}`, message]);
+    await submit();
+
+    expect(writes).toHaveLength(0);
+    expect(field().props.value).toBe(draft);
+    expect(fieldDescriptions()).toContain(message);
+
+    await setInstruction(` ${atLimit} `);
+    expect(fieldDescriptions()).toEqual([`${max}/${max}`]);
+    await submit();
+    expect(writes).toEqual([{
+      url: mode === 'create' ? '/api/connectors' : '/api/connectors/conn_instruction',
+      method: mode === 'create' ? 'POST' : 'PUT',
+      instruction: atLimit,
+    }]);
+  });
+
   it('keeps the legacy workflow kind visible but disabled in the create surface', () => {
     const options = buildConnectorKindOptions((key) => key);
     expect(options).toEqual([

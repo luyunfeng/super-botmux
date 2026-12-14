@@ -30,6 +30,14 @@ function codexItems(items: Record<string, unknown>[]): ReturnType<typeof parseCo
 }
 
 describe('Codex item_completed insight', () => {
+  it.each(['', 'collected'])('preserves a successful command exit code with output %j', stdout => {
+    const parsed = codexItems([{type:'CommandExecution',command:['bun','helper.mjs'],status:'completed',exit_code:0,stdout}]);
+    expect(parsed.spans[0]).toMatchObject({status:'ok',result:{category:stdout?'ok':'no_output',exitCode:0}});
+  });
+  it('keeps an unobserved command exit code unknown', () => {
+    const parsed = codexItems([{type:'CommandExecution',command:['bun','helper.mjs'],status:'completed',stdout:'collected'}]);
+    expect(parsed.spans[0].result?.exitCode).toBeUndefined();
+  });
   it('unwraps failed shell commands and projects duration, intent and scrubbed output', () => {
     const parsed = codexItems([{
       type: 'CommandExecution', id: 'exec-1', command: ['/usr/bin/zsh', '-lc', 'npm test'],
@@ -178,7 +186,7 @@ describe('Codex item_completed insight', () => {
     ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
     const parsed = parseCodexInsight(path);
     expect(parsed.spans.map(span => [span.tool, span.phase, span.status])).toEqual([
-      ['write_stdin', 'edit', 'error'],
+      ['write_stdin', 'run', 'error'],
       ['exec_command', 'run', 'ok'],
       ['apply_patch', 'edit', 'ok'],
       ['apply_patch', 'edit', 'ok'],

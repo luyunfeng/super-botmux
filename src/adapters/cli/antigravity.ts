@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_HOOK_INSTALL } from '../hook-installer.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { parseAntigravityModels } from './antigravity-models.js';
 import { existsSync, statSync, openSync, readSync, closeSync, fstatSync, readFileSync } from 'node:fs';
@@ -8,7 +9,8 @@ import { statuslineHookCommand } from '../hook-command.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { stripAnsiScreenText, type ProgramStatusEvent } from '../../utils/idle-detector.js';
+import { matchAntigravityBlockingPage } from '../../utils/antigravity-blocking-page.js';
 import {
   cliUsageLimitEpisodeKey,
   isAntigravityNativeLimit,
@@ -18,6 +20,7 @@ import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec }
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
+import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
 import {
   drainAntigravityTranscript,
@@ -32,6 +35,10 @@ import {
   snapshotAntigravityConversations,
   type AntigravitySubmitBaseline,
 } from '../../services/antigravity-submit-ledger.js';
+import {
+  antigravityTerminalStateDir,
+  antigravityTerminalStateName,
+} from '../../services/antigravity-acp-state.js';
 
 /**
  * Adapter for Google Antigravity CLI (`agy`).
@@ -97,6 +104,60 @@ import {
  *      next message reaches the model.
  */
 
+const ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG = 'Approve plan';
+
+/**
+ * Translate Antigravity CLI's non-modal artifact-review OSC 7501 report
+ * (`state=blocked:kind=permission:msg="Approve plan"`) into a root-only
+ * `clear-root` action so IdleDetector retracts only the root record and hands
+ * turn settlement back to the authoritative screen + transcript path when no
+ * child records remain busy.
+ *
+ * In `agy` (`termstatus.Derive`), any artifact created with
+ * `RequestFeedback: true` causes the turn to end with `blocked / permission /
+ * "Approve plan"` instead of `done`/`idle`, even though the CLI never opens a
+ * modal dialog — it renders the idle `>` composer with a non-modal
+ * `N artifact · /artifact to review` hint and accepts ordinary user replies.
+ * Keeping that event as `blocked` deadlocks quiet-final delivery, idle probes,
+ * `--resume` startup, and follow-up input.
+ *
+ * Fail-closed guards:
+ * - Root reports only (`event.id === undefined`) — never normalizes child events,
+ *   and `clear-root` preserves any active child records (`working`/`blocked`)
+ *   and `evictedBusyIds` instead of wiping the whole status table.
+ * - Exact `blocked` + `kind === 'permission'` + trimmed `msg === 'Approve plan'`
+ *   (real tool approvals `"Approve ..."`, `"Approve subagent action"`,
+ *   `"Trust this folder?"`, `auth`, `question`, and bare `permission` without
+ *   `msg` stay `blocked`).
+ * - If an authoritative screen capture shows an actual blocking modal page
+ *   (`matchAntigravityBlockingPage(screen)`), keep `blocked` intact.
+ * - Retracts root authority (never synthesizes `done`/`idle`), so no premature
+ *   `idle` edge fires before the screen/transcript proves the turn settled.
+ */
+export function normalizeAntigravityProgramStatusEvent(
+  event: ProgramStatusEvent,
+  ctx?: { getCurrentScreen?: () => string },
+): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } {
+  if (
+    event.id !== undefined
+    || event.state !== 'blocked'
+    || event.kind !== 'permission'
+    || event.msg?.trim() !== ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG
+  ) {
+    return event;
+  }
+  try {
+    const screen = ctx?.getCurrentScreen?.();
+    if (screen && matchAntigravityBlockingPage(screen)) {
+      return event;
+    }
+  } catch {
+    // Capture failure falls through to `clear-root`, which still preserves
+    // active child records and requires screen/transcript settlement.
+  }
+  return { action: 'clear-root', ...(event.app ? { app: event.app } : {}) };
+}
+
 /** First agy release whose OSC 7501 reports are enabled by botmux:
  *  1.4.0 introduced OSC 7501 (`AGY_CLI_OSC7501=on` / `AGY_CLI_OSC7501_MESSAGES=brief`),
  *  and 1.5.10 fixed premature `done` while waiting for background subagents/tasks
@@ -104,10 +165,42 @@ import {
  *  the screen + transcript path unchanged. */
 export const ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION = '1.5.10';
 
+/** Global passthrough commands that unconditionally open an interactive TUI
+ *  modal in Antigravity (`esc Close`, never returning output to IM) and steal
+ *  keyboard focus until `Esc` is pressed — wedging all subsequent IM messages
+ *  behind `submit_unconfirmed`. Verified on agy 1.5.22:
+ *    - `/usage`   → UsageModel ("Models & Quota")
+ *    - `/context` → ContextModel
+ *    - `/mcp`     → MCPModel
+ *    - `/diff`    → DiffModel */
+export const ANTIGRAVITY_EXCLUDED_PASSTHROUGH_COMMANDS: readonly string[] = [
+  '/usage',
+  '/context',
+  '/mcp',
+  '/diff',
+];
+
+/** Antigravity passthrough commands that open a blocking interactive selector
+ *  when sent WITHOUT arguments, while executing safely inline when given
+ *  arguments. Verified in a real PTY on agy 1.5.22 with the authenticated
+ *  fleet HOME (the production state):
+ *    - `/model`  (bare → Switch Model selector; `/model <name>` → inline switch)
+ *    - `/effort` (bare → Set Effort selector; `/effort <level>` → inline set)
+ *    - `/plugin` (bare → Plugins modal; `/plugin list` → inline plugin list)
+ *  All three bare modals steal focus and wait for `esc`, so their content
+ *  never reaches Lark and later messages wedge behind them (same failure
+ *  shape as the excluded four). Note: an isolated HOME with invalid/dummy
+ *  credentials runs a degraded CLI where bare `/plugin` answers
+ *  `Unknown command` and bare `/effort` only prints a hint — that probe
+ *  environment does not match the authenticated bots this adapter serves;
+ *  do not narrow this list from degraded-session observations alone. */
+export const ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS: readonly string[] = [
+  '/model',
+  '/effort',
+  '/plugin',
+];
+
 const HISTORY_PATH = join(homedir(), '.gemini', 'antigravity-cli', 'history.jsonl');
-/** agy hard-truncates history.jsonl's display value at this UTF-8 byte offset.
- *  The full USER_INPUT in transcript_full.jsonl is not truncated. */
-const HISTORY_DISPLAY_BYTES = 8_192;
 
 function currentFileSize(path: string): number {
   if (!existsSync(path)) return 0;
@@ -123,8 +216,8 @@ function measuredFileSize(path: string): number | undefined {
 /** `existsSync` collapses EACCES/EIO/replace races into false. When the path
  * resolver found no transcript, only two confirmed ENOENT results prove that
  * a known conversation has no log yet; anything else is an unknown baseline. */
-function antigravityTranscriptExistenceUnknown(conversationId: string): boolean {
-  for (const path of [antigravityFullTranscriptPath(conversationId), antigravityTranscriptPath(conversationId)]) {
+function antigravityTranscriptExistenceUnknown(conversationId: string, brainDir?: string): boolean {
+  for (const path of [antigravityFullTranscriptPath(conversationId, brainDir), antigravityTranscriptPath(conversationId, brainDir)]) {
     if (!path) continue;
     try {
       statSync(path);
@@ -173,17 +266,29 @@ function historyMarker(content: string): string {
 }
 
 function historyDeltaContains(path: string, fromByte: number, marker: string): boolean {
-  if (!existsSync(path)) return false;
   let size: number;
-  try { size = statSync(path).size; } catch { return false; }
+  try {
+    if (!existsSync(path)) return false;
+    size = statSync(path).size;
+  } catch { return false; }
   if (size <= fromByte) return false;
   const len = size - fromByte;
   const buf = Buffer.alloc(len);
-  const fd = openSync(path, 'r');
+  let fd: number | undefined;
   try {
+    // open/read are not fenced by the stat above: a rotation/replacement can
+    // turn the path into a directory (EISDIR), drop permissions (EACCES) or
+    // unlink it (ENOENT) between the two calls. A throw here used to escape
+    // isSessionBusy() straight into the idle-probe timer and kill the worker;
+    // an unreadable history is "no confirmation evidence", never a fatal error.
+    fd = openSync(path, 'r');
     readSync(fd, buf, 0, len, fromByte);
+  } catch {
+    return false;
   } finally {
-    closeSync(fd);
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* fd already closed */ }
+    }
   }
   const delta = buf.toString('utf8');
   // Each line is a self-contained JSON object; match the full encoded display
@@ -431,6 +536,8 @@ export function parseAntigravityFooterSubagents(screen: string): number | undefi
   return parseAntigravityFooterCounts(screen)?.subagents;
 }
 
+const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
+
 /** Extract `composer:<Error ID>` iff the live viewport ends in Antigravity's
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
@@ -440,7 +547,7 @@ export function extractAntigravityErrorComposerKey(screen: string): `composer:${
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
-    if (/^⚠(?:️)?[ \t]*Individual quota reached\./.test(row)) {
+    if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
       return `composer:${match[1]!}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
@@ -539,13 +646,35 @@ export function isAntigravityIdleComposerScreen(screen: string): boolean {
   return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
 }
 
+/** Whether the visible composer input row is EMPTY in either the idle
+ *  (`? for shortcuts` footer) or busy (`esc to cancel` footer) layout. The
+ *  fragment fence uses this so a fresh authoritative capture proving an empty
+ *  composer can release the fence even while a turn is running (type-ahead).
+ *  A non-empty draft row, a picker/permission surface or an unrecognised
+ *  layout returns false (fail-closed). */
+export function isAntigravityEmptyComposerScreen(screen: string): boolean {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
+  // A selection/picker surface owns the keyboard rather than the plain composer.
+  if (/[┃|].*Enter\/Esc to cancel/i.test(plain)) return false;
+  // Native error layout has no shortcuts footer; ERROR_COMPOSER_PATTERN anchors
+  // an EMPTY composer via the Error ID + separators + bare '>' row (the same
+  // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
+  // composer does not match the empty-row anchor.
+  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
+  // Normalise the busy footer to the ready footer so the existing composer-row
+  // walker can validate the empty prompt row above it (same trick as
+  // hasAntigravitySideQuestionComposer).
+  const normalized = plain.replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
+  return readyComposerRowAbove(normalized) !== undefined;
+}
+
 /** Lifecycle readers need the freshest record, not the richest content. Agy
  * writes compact first and full 0–3ms later, so compact is authoritative for
  * turn progress; full is only a fallback for builds/files without compact. */
-function resolveAntigravityBusyTranscriptPath(conversationId: string): string | null {
-  const compact = antigravityTranscriptPath(conversationId);
+function resolveAntigravityBusyTranscriptPath(conversationId: string, brainDir?: string): string | null {
+  const compact = antigravityTranscriptPath(conversationId, brainDir);
   if (compact && existsSync(compact)) return compact;
-  const full = antigravityFullTranscriptPath(conversationId);
+  const full = antigravityFullTranscriptPath(conversationId, brainDir);
   return full && existsSync(full) ? full : null;
 }
 
@@ -689,8 +818,8 @@ function antigravityReadBusyStep(transcriptPath: string): AntigravityBusyObserva
  * Empty/no-lifecycle files never outrank evidence from their sibling. Equal-
  * freshness disagreement with any busy side stays busy and cannot be released
  * by a composer until the two views agree again. */
-function antigravityConversationBusyStep(conversationId: string): { step?: string; ambiguous: boolean } {
-  const observations = [antigravityTranscriptPath(conversationId), antigravityFullTranscriptPath(conversationId)]
+function antigravityConversationBusyStep(conversationId: string, brainDir?: string): { step?: string; ambiguous: boolean } {
+  const observations = [antigravityTranscriptPath(conversationId, brainDir), antigravityFullTranscriptPath(conversationId, brainDir)]
     .map(path => path ? antigravityReadBusyStep(path) : undefined)
     .filter((observation): observation is AntigravityBusyObservation => observation !== undefined);
   let latest: AntigravityBusyObservation | undefined;
@@ -751,6 +880,43 @@ function antigravityTranscriptHasUserInput(transcriptPath: string): boolean {
   }
 }
 
+/** Whether the bytes appended after `fromByte` contain a USER_INPUT record —
+ *  the start of a post-baseline turn. Background CHECKPOINT/TASK_NOTIFICATION
+ *  growth and the previous turn's terminal records do not count, so the
+ *  confirmed-grace growth valve only drops the time bound when a new turn is
+ *  actually visible in the delta. Read failures fail closed to
+ *  "no new-turn evidence" so the bounded grace keeps holding. */
+function transcriptDeltaStartsNewTurn(path: string, fromByte: number): boolean {
+  let size: number;
+  try {
+    size = statSync(path).size;
+  } catch { return false; }
+  if (size <= fromByte) return false;
+  const len = size - fromByte;
+  const buf = Buffer.alloc(len);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    readSync(fd, buf, 0, len, fromByte);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* fd already closed */ }
+    }
+  }
+  return buf.toString('utf8').split('\n').some((line) => {
+    if (!line.includes('USER_INPUT')) return false;
+    try {
+      return JSON.parse(line)?.type === 'USER_INPUT';
+    } catch {
+      // A compact-first write may leave a partial line; the raw type tag is
+      // still evidence of the record being appended.
+      return line.includes('"type":"USER_INPUT"');
+    }
+  });
+}
+
 /** Antigravity brain transcript for zero-prompt and adopted sessions. The transcript is
  *  created lazily after the first submit, so a file born after spawn is the live turn
  *  (`birth-aware`). Its provisional trailing final lives in driver state that the worker
@@ -766,14 +932,19 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       flushTrailingFinal: ctx.flushTrailingFinal,
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
+      ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
   stateCommit: 'ingest',
   locate: {
-    bySessionId: sessionId => resolveAntigravityTranscriptPath(sessionId) ?? undefined,
-    byPid: pid => {
-      const conversationId = findAntigravityConversationIdByPid(pid);
-      return conversationId ? resolveAntigravityTranscriptPath(conversationId) ?? undefined : undefined;
+    bySessionId: (sessionId, _cwd, nativeSessionDir) =>
+      resolveAntigravityTranscriptPath(sessionId, nativeSessionDir ? { brainDir: join(nativeSessionDir, 'brain') } : {}) ?? undefined,
+    byPid: (pid, nativeSessionDir) => {
+      const conversationsDir = nativeSessionDir ? join(nativeSessionDir, 'conversations') : undefined;
+      const conversationId = findAntigravityConversationIdByPid(pid, conversationsDir);
+      return conversationId
+        ? resolveAntigravityTranscriptPath(conversationId, nativeSessionDir ? { brainDir: join(nativeSessionDir, 'brain') } : {}) ?? undefined
+        : undefined;
     },
   },
   spawn: { sessionId: 'cli', baseline: 'birth-aware' },
@@ -845,6 +1016,14 @@ export function resolveShadowedAntigravityStatusLine(
   return { command: o.command };
 }
 
+/** Bounded post-write busy grace when Antigravity's in-band history.jsonl poll
+ *  times out (e.g. large prompts over legacy M-Enter paste or slow startup).
+ *  Covers the worker's 20s deferred recheck window so post-submit idle probes
+ *  cannot prematurely mark prompt_ready and revoke turn authority while agy is
+ *  still consuming the input buffer, while still expiring cleanly if Enter was
+ *  genuinely dropped. */
+export const ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS = 30_000;
+
 export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // resolvedBin is lazy: setup constructs adapters only to read static
   // modelChoices and must not shell out (see resolveCommand); the binary path
@@ -852,19 +1031,63 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'agy';
   let cachedBin: string | undefined;
   let sessionLog: AntigravitySessionLog | undefined;
+  let stateDir: string | undefined;
   let awaitNativeStreamLog = false;
+  let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
+  // A true reattach whose pane predates the persisted launch-version record:
+  // the on-disk version applies only once the live executable is proven to be
+  // the on-disk binary (see antigravityLiveBinaryIsOnDisk). Undefined = no
+  // proof pending.
+  let reattachPasteProofVersion: string | undefined;
+  // A soft-newline write stopped part-way: the composer may hold the pieces
+  // that landed. The fence is owned by the write that set it (its writeInput
+  // sequence id); a late proof from an OLDER write must not clear a NEWER
+  // write's fence. Undefined = no fence.
+  let fragmentFenceWriteId: number | undefined;
+  let writeInputSeq = 0;
   let knownCliSessionId: string | undefined;
+  let submitSeq = 0;
+  let confirmedSubmitSeq = 0;
   let lastConfirmedSubmitAtMs = 0;
   let preSubmitTranscriptSize: number | null = null;
+  // The exact transcript file the baseline size was measured from. The busy
+  // resolver prefers compact once it appears, so without pinning the path a
+  // full-only baseline could be compared against a smaller late compact and
+  // growth would never be detected.
+  let preSubmitTranscriptPath: string | null = null;
+  // Viewport signature captured immediately before the latest write. A
+  // cancel/error screen left over from the previous turn must not cancel the
+  // new submit's grace when the viewport is unchanged.
+  let preWriteScreenKey: string | null = null;
+  let preWriteCancelScreen = false;
   // The submitted conversation had no transcript yet, so everything agy later
   // writes there is post-submit (see transcriptCreatedAfterSubmit in writeInput).
   let submitTranscriptCreatedAfter = false;
+  let lateLogGrace: { log: AntigravitySessionLog; existing: ReadonlySet<string> } | undefined;
+  let pendingUnconfirmedSubmit: {
+    seq: number;
+    writtenAtMs: number;
+    baseByte: number;
+    marker: string;
+    preSize: number | null;
+    prePath: string | null;
+    transcriptCreatedAfter: boolean;
+    pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>;
+    /** This submit's ledger entry, used to attribute post-baseline USER_INPUT. */
+    ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
+    /** writeInput sequence id that owns the fragment fence for this submit. */
+    fragmentWriteId: number;
+    /** Cold-launch sole-stream evidence captured for this write (PR #4107). */
+    lateLogBaseline?: typeof lateLogGrace;
+  } | undefined;
   // Only a newly launched --conversation process can inherit unfinished work
   // from a dead predecessor. A reattached process can still be doing that work.
   let coldResumeTail: { conversationId: string; step: string } | undefined;
   // Claims each USER_INPUT for at most one submit (see antigravity-submit-ledger).
-  const submitLedger = new AntigravitySubmitLedger();
+  let submitLedger = new AntigravitySubmitLedger();
+  const stateBrainDir = (): string | undefined => (stateDir ? join(stateDir, 'brain') : undefined);
+  const stateHistoryPath = (): string => (stateDir ? join(stateDir, 'history.jsonl') : HISTORY_PATH);
   const activeSessionIdObservation = (pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): {
     sessionId: string;
     source: 'native-log' | 'process-discovery';
@@ -883,7 +1106,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     // historical conversation sharing the same working directory.
     const cwd = sessionLog ? undefined : pty.cliCwd;
     if (!pty.cliPid && !cwd) return undefined;
-    const discovered = findAntigravityConversationId({ pid: pty.cliPid, cwd }) ?? undefined;
+    const discovered = findAntigravityConversationId({
+      pid: pty.cliPid,
+      cwd,
+      ...(stateDir ? {
+        conversationsDir: join(stateDir, 'conversations'),
+        summariesDbPath: join(stateDir, 'conversation_summaries.db'),
+      } : {}),
+    }) ?? undefined;
     return discovered ? { sessionId: discovered.toLowerCase(), source: 'process-discovery' } : undefined;
   };
   const activeSessionId = (pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined =>
@@ -893,11 +1123,15 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     preSize: number | null,
     transcriptCreatedAfter: boolean,
     provenCliSessionId?: string,
+    prePath?: string | null,
+    lateLogBaseline?: typeof lateLogGrace,
   ): string | undefined => {
     const cliSessionId = provenCliSessionId ?? activeSessionId(pty);
     lastConfirmedSubmitAtMs = Date.now();
     preSubmitTranscriptSize = preSize;
+    preSubmitTranscriptPath = prePath ?? null;
     submitTranscriptCreatedAfter = transcriptCreatedAfter;
+    lateLogGrace = lateLogBaseline;
     if (cliSessionId) knownCliSessionId = cliSessionId;
     return cliSessionId;
   };
@@ -922,10 +1156,28 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach }) {
-      bracketedPasteSupported = reattach === false && supportsAntigravityBracketedPaste(cliVersion);
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir }) {
+      submitSeq += 1;
+      pendingUnconfirmedSubmit = undefined;
+      lastConfirmedSubmitAtMs = 0;
+      preSubmitTranscriptSize = null;
+      preSubmitTranscriptPath = null;
+      preWriteScreenKey = null;
+      preWriteCancelScreen = false;
+      const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
+      bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+      // A fresh process starts with an empty composer; a reattached one keeps it.
+      if (!reattach) fragmentFenceWriteId = undefined;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
+      writesSinceLaunch = 0;
+      lateLogGrace = undefined;
+      stateDir = antigravityStateDir;
+      submitLedger = new AntigravitySubmitLedger(stateBrainDir());
       const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
+      if (antigravityStateName && !reattach) {
+        args.push('--app_data_dir', antigravityStateName);
+      }
       sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });
       args.push('--log-file', sessionLog.path);
       // Resume: only when we have agy's own conversation UUID. We never
@@ -936,7 +1188,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // racy when multiple botmux sessions run in parallel.
       coldResumeTail = undefined;
       if (resume && resumeSessionId) {
-        const observation = !reattach ? antigravityConversationBusyStep(resumeSessionId) : undefined;
+        const observation = !reattach ? antigravityConversationBusyStep(resumeSessionId, stateBrainDir()) : undefined;
         if (observation?.step !== undefined && !observation.ambiguous) {
           coldResumeTail = { conversationId: resumeSessionId, step: observation.step };
         }
@@ -978,6 +1230,20 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
 
+    /** Re-derive launch-dependent capabilities from the backend's ACTUAL spawn
+     *  outcome. buildArgs() decides bracketed paste from the predicted reattach
+     *  flag and the persisted launch version, but a backend can downgrade a
+     *  predicted reattach to a fresh spawn (e.g. Zellij's session probe finds
+     *  the session gone and starts a new one): the new process then runs the
+     *  on-disk cliVersion, which may predate the persisted pane version. The
+     *  worker calls this immediately after it knows `isReattach`, before any
+     *  input is written, so the paste contract matches the live process. */
+    applySpawnOutcome({ reattach, cliVersion, reattachCliVersion }) {
+      const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
+      bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+    },
+
     resolveActiveSessionId: activeSessionId,
     resolveActiveSessionIdObservation: activeSessionIdObservation,
 
@@ -992,7 +1258,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildResumeCommand({ cliSessionId }) {
+    buildResumeCommand({ sessionId, cliSessionId }) {
       // Antigravity's conversation id is opaque and not derivable from
       // botmux's sessionId. Without a captured cliSessionId we can't print
       // a precise one-liner, so let the closed-session card fall back to
@@ -1000,6 +1266,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // later iteration once we wire conversation-id discovery against
       // ~/.gemini/antigravity-cli/conversations/.
       if (!cliSessionId) return null;
+      if (sessionId) {
+        try {
+          if (existsSync(join(antigravityTerminalStateDir(sessionId), '.store-ready'))) {
+            return `agy --app_data_dir ${antigravityTerminalStateName(sessionId)} --conversation ${cliSessionId}`;
+          }
+        } catch { /* Unsafe sessionId falls back to the shared store form. */ }
+      }
       return `agy --conversation ${cliSessionId}`;
     },
 
@@ -1011,6 +1284,46 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
 
     async writeInput(pty: PtyHandle, content: string) {
+      const writeId = ++writeInputSeq;
+      if (fragmentFenceWriteId !== undefined) {
+        // Lifting this mutation fence requires fresh, authoritative viewport
+        // evidence. The sync captureCurrentScreen on snapshot transports (ZMX)
+        // is a display-only cached history snapshot that can predate the landed
+        // fragment (see backendScreenEvidenceIsAuthoritativeForMutation); without
+        // an async fresh capture we stay fail-closed until a new process
+        // generation resets the fence in buildArgs. The empty-composer check
+        // accepts both the idle (? for shortcuts) and busy (esc to cancel)
+        // layouts so busy type-ahead is not hard-refused when the composer is
+        // provably empty.
+        let screen: string | undefined;
+        try {
+          if (typeof pty.captureViewportAsync === 'function') {
+            screen = await pty.captureViewportAsync();
+          }
+        } catch { screen = undefined; }
+        if (!screen || !isAntigravityEmptyComposerScreen(screen)) {
+          return { submitted: false, failureReason: 'antigravity_composer_holds_partial_input' };
+        }
+        // The fresh screen proves the CURRENT composer is empty; release the
+        // fence regardless of which write originally owned it.
+        fragmentFenceWriteId = undefined;
+      }
+      if (!bracketedPasteSupported && reattachPasteProofVersion !== undefined && pty.cliPid) {
+        // One answer per launch: the surviving process tree does not change.
+        const diskVersion = reattachPasteProofVersion;
+        reattachPasteProofVersion = undefined;
+        if (supportsAntigravityBracketedPaste(diskVersion)) {
+          // Bounded retry absorbs a transient procfs snapshot miss (a loaded
+          // host can make /proc/<pid>/exe momentarily unreadable while the
+          // process is in execve or being scheduled). A definitive identity
+          // mismatch still answers false immediately: the security boundary
+          // is unchanged and the caller keeps the conservative line path.
+          const cliPid = pty.cliPid;
+          bracketedPasteSupported = await antigravityLiveBinaryIsOnDiskReady(
+            cliPid, (cachedBin ??= resolveCommand(rawBin)),
+          );
+        }
+      }
       if (bracketedPasteSupported) {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
@@ -1032,13 +1345,28 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // versions retain the original M-Enter soft-newline contract. A write
       // acknowledgement is not submission evidence: both paths still use the
       // post-write history delta and never replay an unconfirmed input.
-      const baseByte = currentFileSize(HISTORY_PATH);
-      const historyDisplayTruncated = Buffer.byteLength(content, 'utf8') > HISTORY_DISPLAY_BYTES;
+      const historyPath = stateHistoryPath();
+      const brainDir = stateBrainDir();
+      const baseByte = currentFileSize(historyPath);
       const marker = historyMarker(content);
+      // Snapshot the pre-write viewport so a stale cancel/error screen from
+      // the previous generation cannot cancel this submit's grace.
+      try {
+        const preWriteScreen = pty.captureCurrentScreen?.();
+        if (preWriteScreen) {
+          const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n/g, '\n');
+          preWriteScreenKey = preWritePlain;
+          preWriteCancelScreen = isAntigravityInterruptedScreen(preWriteScreen)
+            || ERROR_COMPOSER_PATTERN.test(preWritePlain);
+        }
+      } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
-      const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid) : null;
+      const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid, brainDir ? { brainDir } : {}) : null;
       const baselineSize = initialTranscriptPath ? measuredFileSize(initialTranscriptPath) : undefined;
-      const preSize = initialTranscriptPath ? baselineSize ?? 0 : null;
+      // Measure the same transcript file that isSessionBusy() inspects so
+      // compact-vs-full size differences never mask post-submit transcript growth.
+      const initialBusyTranscriptPath = initialCid ? resolveAntigravityBusyTranscriptPath(initialCid, brainDir) : null;
+      const preSize = initialBusyTranscriptPath ? measuredFileSize(initialBusyTranscriptPath) ?? 0 : null;
       // No transcript exists yet for the conversation this input lands in: a
       // known id whose brain file agy creates lazily (e.g. right after /new),
       // or a fresh launch whose native log is already being written with no
@@ -1050,17 +1378,25 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // time-window guards cannot close it and also reject legitimate late own
       // streams.
       const transcriptCreatedAfterSubmit = !initialTranscriptPath
-        && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid))
+        && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid, brainDir))
         && (!!initialCid || (awaitNativeStreamLog && !!sessionLog?.hasLogFile()));
-      const preexistingConversations = transcriptCreatedAfterSubmit && !initialCid
-        ? snapshotAntigravityConversations(join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
+      const firstWrite = ++writesSinceLaunch === 1;
+      const coldFirstWrite = firstWrite && awaitNativeStreamLog && !!sessionLog;
+      const preexistingConversations = (transcriptCreatedAfterSubmit || coldFirstWrite) && !initialCid
+        ? snapshotAntigravityConversations(brainDir ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
+        : undefined;
+      // On a cold launch the process log can first appear *after* this write.
+      // Keep this observation for busy grace only; input ownership retains
+      // its existing, stricter write-time baseline.
+      const lateLogBaseline = coldFirstWrite && !transcriptCreatedAfterSubmit && sessionLog && preexistingConversations
+        ? { log: sessionLog, existing: new Set(Array.from(preexistingConversations, id => id.toLowerCase())) }
         : undefined;
       const submitBaseline: AntigravitySubmitBaseline = {
         ...(initialCid ? { conversationId: initialCid } : {}),
         transcriptPath: initialTranscriptPath,
         transcriptSize: initialTranscriptPath ? baselineSize : 0,
         transcriptCreatedAfter: transcriptCreatedAfterSubmit,
-        ...(preexistingConversations ? { preexistingConversations } : {}),
+        ...(transcriptCreatedAfterSubmit && preexistingConversations ? { preexistingConversations } : {}),
       };
       const submittedSha = hashAntigravitySubmittedText(content);
       let ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
@@ -1075,6 +1411,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const proofCid = activeSessionId(pty) ?? knownCliSessionId;
         if (!proveOwned(proofCid)) return undefined;
         knownCliSessionId = proofCid;
+        // An owned consumption record proves THIS write's ambiguous Enter
+        // submitted the whole input; clear the fence only if it still belongs
+        // to this write (a late proof from an older write must not clear a
+        // newer write's fragment fence).
+        if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
         return { cliSessionId: proofCid };
       };
       // The probe does not depend on the id being known yet: a fresh launch can
@@ -1088,15 +1429,25 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         return cliSessionId ? { submitted: true as const, cliSessionId } : undefined;
       };
 
-      const trySendEnter = (): boolean => {
+      // Outcome of the single submit Enter. A thrown call is a hard transport
+      // failure (the long-standing bail contract pinned by
+      // antigravity-submit tests). A `false` return from the backend only means
+      // "unconfirmed": the tmux client call can fail after the server queued
+      // the key, so Enter may already have reached agy. That case must fall
+      // through to the read-only history receipt poll / deferred recheck
+      // instead of skipping them (and never sends a second Enter).
+      let enterUnconfirmed = false;
+      const trySendEnter = (): 'entered' | 'rejected' | 'failed' => {
         try {
-          if (pty.sendSpecialKeys) pty.sendSpecialKeys('Enter');
-          else pty.write('\r');
-          return true;
+          if (pty.sendSpecialKeys) {
+            return pty.sendSpecialKeys('Enter') !== false ? 'entered' : 'rejected';
+          }
+          pty.write('\r');
+          return 'entered';
         } catch {
           // tmux session gone (CLI exited mid-write) — bail cleanly rather
           // than crashing the worker on an unhandled execFileSync error.
-          return false;
+          return 'failed';
         }
       };
 
@@ -1106,6 +1457,16 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           else pty.write(wrapBracketedPaste(content) + '\r');
         } catch { /* The input may have landed; confirm it without replaying. */ }
       } else {
+        // A backend reports a rejected write as `false`. Once any piece is
+        // lost, stop: sending the rest and Enter would submit a truncated
+        // fragment to the model (it can neither match history nor the
+        // consumption proof, so the next turn resends everything again).
+        const rejected = (result: unknown): boolean => result === false;
+        // Even a rejected batch may have landed in part: always re-check.
+        const partialWriteRejected = () => {
+          fragmentFenceWriteId = writeId;
+          return { submitted: false as const, failureReason: 'antigravity_input_write_rejected' };
+        };
         try {
           if (pty.sendText && pty.sendSpecialKeys) {
             const lines = content.split('\n');
@@ -1113,17 +1474,19 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
               const BATCH_SIZE = 40;
               for (let i = 0; i < lines.length; i += BATCH_SIZE) {
                 const chunk = lines.slice(i, i + BATCH_SIZE);
-                pty.sendLines(chunk, 'M-Enter');
+                if (rejected(pty.sendLines(chunk, 'M-Enter'))) return partialWriteRejected();
                 if (i + BATCH_SIZE < lines.length) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
             } else {
               for (let i = 0; i < lines.length; i++) {
-                if (lines[i].length > 0) pty.sendText(lines[i]);
+                if (lines[i].length > 0 && rejected(pty.sendText(lines[i]))) {
+                  return partialWriteRejected();
+                }
                 if (i < lines.length - 1) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
@@ -1139,16 +1502,27 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             }
           }
         } catch {
+          fragmentFenceWriteId = writeId;
           return { submitted: false };
         }
 
         await delay(300);
-        if (!trySendEnter()) return { submitted: false };
+        // Only a thrown Enter write is a definitive bail. A backend `false` is
+        // ambiguous and continues into the receipt/recheck path below.
+        const enterOutcome = trySendEnter();
+        if (enterOutcome === 'failed') {
+          // The whole input may sit typed in the composer, never submitted.
+          fragmentFenceWriteId = writeId;
+          return { submitted: false };
+        }
+        enterUnconfirmed = enterOutcome === 'rejected';
       }
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
       // later identical submit must not take that record.
       if (sessionLog) ledgerEntry = submitLedger.register(submittedSha, submitBaseline);
+      const mySeq = ++submitSeq;
+      pendingUnconfirmedSubmit = undefined;
 
       // Single Enter only — do NOT retry it. agy's history.jsonl append can
       // lag well past a short per-attempt window (cold start, large initial
@@ -1157,8 +1531,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // multiple times. Poll history once for the full in-band budget; a
       // genuinely dropped Enter is recovered by the worker's deferred
       // recheck, not by a second Enter (same pattern as the grok adapter).
-      if (await waitForHistoryAppend(HISTORY_PATH, baseByte, marker, 3_200)) {
-        const cliSessionId = recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit);
+      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200)) {
+        const cliSessionId = mySeq === submitSeq
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath, lateLogBaseline))
+          : activeSessionId(pty);
+        if (cliSessionId) knownCliSessionId = cliSessionId;
         // The Enter landed; ownership is a separate, stricter question, checked
         // once here and otherwise left to the worker's background probe.
         const proof = proveConsumed();
@@ -1166,34 +1543,83 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         return confirmedResult(cliSessionId, false);
       }
 
-      // In-band budget exhausted. Hand the worker a recheck closure so a
-      // slow agy (cold start, large initial prompt, network-bound auth)
-      // can still resolve the warning before user-facing Lark notify.
+      // In-band budget exhausted. Hold a bounded post-write busy grace so
+      // post-submit idle probes do not declare prompt_ready and revoke active
+      // turn authority while agy is still consuming the pasted input buffer.
+      if (mySeq === submitSeq) {
+        pendingUnconfirmedSubmit = {
+          seq: mySeq,
+          writtenAtMs: Date.now(),
+          baseByte,
+          marker,
+          preSize,
+          prePath: initialBusyTranscriptPath,
+          transcriptCreatedAfter: transcriptCreatedAfterSubmit,
+          pty,
+          ledgerEntry,
+          fragmentWriteId: writeId,
+          lateLogBaseline,
+        };
+      }
+
+      // Hand the worker a recheck closure so a slow agy (cold start, large
+      // initial prompt, network-bound auth) can still resolve the warning
+      // before user-facing Lark notify.
       const recheck = (): SubmitRecheckResult => {
-        // agy truncates display at 8 KiB, so a full-marker miss can never
-        // resolve a longer input. Try the existing strict transcript proof
-        // before touching the shared history file; never degrade to a prefix.
-        if (historyDisplayTruncated) {
-          const proof = proveConsumed();
-          if (proof?.cliSessionId) {
-            recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, proof.cliSessionId);
-            return confirmedResult(proof.cliSessionId, true)!;
+        // The pending busy probe may have adopted a later baseline size/path
+        // while holding the grace; promote with that live baseline so a
+        // finished turn is not compared against the stale write-time baseline
+        // and held busy for another 10s.
+        const livePending = pendingUnconfirmedSubmit?.seq === mySeq ? pendingUnconfirmedSubmit : undefined;
+        const livePreSize = livePending?.preSize ?? preSize;
+        const livePrePath = livePending?.prePath ?? initialBusyTranscriptPath;
+        // Strongest evidence first for EVERY input length: this submit's own
+        // USER_INPUT claimed in the pane transcript (idempotent). The history
+        // marker can lag or be truncated at 8 KiB even when the ledger proof
+        // already exists via a busy probe.
+        const proof = proveConsumed();
+        if (proof?.cliSessionId) {
+          if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
+          if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
+            confirmedSubmitSeq = mySeq;
+            recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, proof.cliSessionId, livePrePath, lateLogBaseline);
           }
+          return confirmedResult(proof.cliSessionId, true)!;
         }
         let historyMatched = false;
         try {
-          historyMatched = historyDeltaContains(HISTORY_PATH, baseByte, marker);
-        } catch (error) {
-          // A long input may still gain its owned transcript proof on the next
-          // poll. An unreadable shared history file is not positive evidence.
-          if (!historyDisplayTruncated) throw error;
+          historyMatched = historyDeltaContains(historyPath, baseByte, marker);
+        } catch {
+          // An unreadable/replaced history file is not positive confirmation
+          // evidence; the bounded busy grace keeps turn authority until a
+          // later probe or recheck resolves it.
+          historyMatched = false;
         }
         if (!historyMatched) return false;
-        const cliSessionId = recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit);
+        // Unattributed same-text history is NOT enough to lift the fragment
+        // fence: the shared history can hold a foreign window's record while
+        // THIS pane's composer still holds the fragment. The fence is lifted
+        // only by owned proof below (or by the fresh authoritative empty-
+        // composer screen at the top of the next writeInput).
+        if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
+        // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
+        // promoted this exact submit (the turn may have already finished) or if
+        // a newer submit/respawn superseded it.
+        const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
+          : activeSessionId(pty);
+        if (cliSessionId) knownCliSessionId = cliSessionId;
         const proofCid = cliSessionId ?? knownCliSessionId;
-        if (proveOwned(proofCid)) return confirmedResult(proofCid, true)!;
+        if (proveOwned(proofCid)) {
+          // Owned consumption proof for this write: clear its fence only when
+          // the current fence still belongs to this write.
+          if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
+          return confirmedResult(proofCid, true)!;
+        }
         return confirmedResult(cliSessionId, false) ?? true;
       };
+      // An unconfirmed Enter may have left the whole input in the composer.
+      if (enterUnconfirmed) fragmentFenceWriteId = writeId;
       return { submitted: false, recheck, proveConsumed, settleConsumed };
     },
 
@@ -1216,44 +1642,139 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     isSessionBusy({ cliSessionId, getCurrentScreen, isCliProcessAlive }) {
       if (isCliProcessAlive?.() === false) return false;
       if (cliSessionId) knownCliSessionId = cliSessionId;
-      const effectiveCid = cliSessionId ?? knownCliSessionId;
+      let effectiveCid = cliSessionId ?? knownCliSessionId;
+      const brainDir = stateBrainDir();
+      const graceScreenCancelled = (): boolean => {
+        try {
+          const screen = getCurrentScreen?.();
+          if (!screen) return false;
+          const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
+          if (!(isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) {
+            return false;
+          }
+          // The same cancel/error viewport that was already on screen before
+          // this write and is unchanged belongs to the previous generation;
+          // it must not cancel the new submit's grace. When no
+          // pre-write baseline exists (e.g. a test fake without capture), the
+          // probe's explicit cancel evidence is accepted.
+          if (preWriteScreenKey !== null && preWriteCancelScreen && plain === preWriteScreenKey) {
+            return false;
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (pendingUnconfirmedSubmit) {
+        const pending = pendingUnconfirmedSubmit;
+        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker)) {
+          pendingUnconfirmedSubmit = undefined;
+          if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
+            confirmedSubmitSeq = pending.seq;
+            recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
+            effectiveCid = cliSessionId ?? knownCliSessionId;
+          }
+        } else {
+          const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid, brainDir) : null;
+          // Byte growth alone is not evidence for THIS submit: lifecycle reads
+          // skip CHECKPOINT/TASK_NOTIFICATION records, and a type-ahead submit
+          // can be preceded by the previous turn's terminal record. Attribute
+          // post-baseline USER_INPUT to this exact text through the submit
+          // ledger (compact/full offset alignment included) before promoting.
+          let attributedToThisSubmit = false;
+          if (pending.ledgerEntry && effectiveCid) {
+            try {
+              attributedToThisSubmit = submitLedger.tryClaim(pending.ledgerEntry, effectiveCid);
+            } catch {
+              // Ledger scans are best-effort read-only; a scan failure must not
+              // release the grace early.
+              attributedToThisSubmit = false;
+            }
+          }
+          if (attributedToThisSubmit) {
+            // This submit's own USER_INPUT is on disk. Promote to the normal
+            // post-confirm grace and fall through to the authoritative
+            // lifecycle reader: an open step keeps the session busy, a terminal
+            // record releases on this same probe (fast-turn timely release).
+            pendingUnconfirmedSubmit = undefined;
+            // Owned ledger claim is strong proof this pane accepted THAT submit;
+            // clear the fence only when it still belongs to the same write (a
+            // newer interleaved failure may own the current fence). Unattributed
+            // history-marker resolution above must NOT clear it.
+            if (fragmentFenceWriteId === pending.fragmentWriteId) fragmentFenceWriteId = undefined;
+            if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
+              confirmedSubmitSeq = pending.seq;
+              recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
+              effectiveCid = cliSessionId ?? knownCliSessionId;
+            }
+          } else if (Date.now() - pending.writtenAtMs >= scaleMs(ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS)) {
+            // Bounded cap reached (genuinely dropped Enter or an unreadable
+            // transcript): stop holding and let the authoritative transcript
+            // path decide; the worker's deferred recheck owns the warning.
+            pendingUnconfirmedSubmit = undefined;
+          } else if (graceScreenCancelled()) {
+            pendingUnconfirmedSubmit = undefined;
+            return false;
+          } else {
+            // Adopt a first-seen baseline only when the submit had no measurable
+            // transcript path (mirrors the confirmed-grace baseline adoption).
+            if (graceTranscriptPath && pending.preSize === null && !pending.transcriptCreatedAfter) {
+              pending.preSize = currentFileSize(graceTranscriptPath);
+              pending.prePath = graceTranscriptPath;
+            }
+            return true;
+          }
+        }
+      }
       if (lastConfirmedSubmitAtMs > 0) {
         const elapsed = Date.now() - lastConfirmedSubmitAtMs;
-        const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid) : null;
+        const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid, brainDir) : null;
+        const cid = effectiveCid?.toLowerCase();
+        const newlyStreamed = writesSinceLaunch === 1 && cid && lateLogGrace && lateLogGrace.log === sessionLog
+          && !lateLogGrace.existing.has(cid) && lateLogGrace.log.readSoleStreamId() === cid;
+        if (newlyStreamed) preSubmitTranscriptSize = null;
+        // Compare growth against the exact file the baseline was measured on;
+        // the compact-preferred resolver can switch files once compact appears.
+        const baselinePath = preSubmitTranscriptPath ?? graceTranscriptPath;
         if (graceTranscriptPath && preSubmitTranscriptSize === null) {
           // A transcript created after the submit holds only this input's
           // records. Its USER_INPUT — even of a turn that already finished
           // before this first probe — proves agy took the input, so it must
           // not become the "pre-submit" baseline and hold a finished turn busy.
           if (isAntigravityTranscriptBusy(graceTranscriptPath)
-            || (submitTranscriptCreatedAfter && antigravityTranscriptHasUserInput(graceTranscriptPath))) {
+            || ((submitTranscriptCreatedAfter || newlyStreamed) && antigravityTranscriptHasUserInput(graceTranscriptPath))) {
             lastConfirmedSubmitAtMs = 0;
-          } else if (!submitTranscriptCreatedAfter) {
+          } else if (!submitTranscriptCreatedAfter && !newlyStreamed) {
             preSubmitTranscriptSize = currentFileSize(graceTranscriptPath);
+            preSubmitTranscriptPath = graceTranscriptPath;
           }
         }
         if (lastConfirmedSubmitAtMs > 0) {
-          if (graceTranscriptPath && preSubmitTranscriptSize !== null && currentFileSize(graceTranscriptPath) > preSubmitTranscriptSize) {
+          const grew = !!baselinePath && preSubmitTranscriptSize !== null
+            && currentFileSize(baselinePath) > preSubmitTranscriptSize;
+          const newTurnInDelta = grew && baselinePath !== null && preSubmitTranscriptSize !== null
+            && transcriptDeltaStartsNewTurn(baselinePath, preSubmitTranscriptSize);
+          // The time cap applies independently of growth: a single burst of
+          // unattributed growth must not pin the grace open forever because
+          // the baseline never advances while the same growth stays visible.
+          if (newTurnInDelta || elapsed >= scaleMs(10_000)) {
+            // New-turn evidence defers to the authoritative lifecycle reader;
+            // the cap bounds how long unrelated growth can hold the grace.
             lastConfirmedSubmitAtMs = 0;
-          } else if (elapsed >= scaleMs(10_000)) {
-            lastConfirmedSubmitAtMs = 0;
-          } else {
-            try {
-              const screen = getCurrentScreen?.();
-              if (screen) {
-                const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-                if (isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain)) {
-                  lastConfirmedSubmitAtMs = 0;
-                  return false;
-                }
-              }
-            } catch { /* Missing viewport is not evidence of cancellation. */ }
+          }
+          if (lastConfirmedSubmitAtMs > 0) {
+            if (graceScreenCancelled()) {
+              lastConfirmedSubmitAtMs = 0;
+              lateLogGrace = undefined;
+              return false;
+            }
             return true;
           }
         }
+        lateLogGrace = undefined;
       }
       if (!effectiveCid) return false;
-      const observation = antigravityConversationBusyStep(effectiveCid);
+      const observation = antigravityConversationBusyStep(effectiveCid, brainDir);
       if (observation.ambiguous) return true;
       const step = observation.step;
       if (step === undefined) return false;
@@ -1289,18 +1810,21 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     programStatusFollowsInputCycle: true,
     programStatusYieldsToTranscriptTerminal: true,
     programStatusBlockedHoldsInput: true,
+    normalizeProgramStatusEvent: normalizeAntigravityProgramStatusEvent,
     spawnEnv: {
       AGY_CLI_OSC7501: 'on',
       AGY_CLI_OSC7501_MESSAGES: 'brief',
     },
     systemHints: BOTMUX_SHELL_HINTS,
     skillsDir: '~/.gemini/config/skills',
-    hookInstall: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
+    hookInstall: ANTIGRAVITY_HOOK_INSTALL,
     // The hook takes ask_question over, but falls back to agy's own picker
     // when it cannot (agy without hooks, an unparseable hooks.json, botmux
     // moved): keep the botmux-ask skill as the fallback, like TRAE does next
     // to its native question bridge.
     asksViaHook: false,
     altScreen: true,
+    excludedPassthroughCommands: ANTIGRAVITY_EXCLUDED_PASSTHROUGH_COMMANDS,
+    passthroughCommandsRequiringArgs: ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS,
   };
 }

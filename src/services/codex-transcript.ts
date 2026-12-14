@@ -344,6 +344,7 @@ export function readCursorInputMarker(text: string): string | undefined {
 }
 
 export interface CodexBridgeEvent {
+  verifiedCursorHcInput?: true;
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
    *  cross-generation bridge rewrites this to a content id (see
@@ -383,8 +384,24 @@ export interface CodexBridgeEvent {
    *     and holds it until its current work ends; the head keeps its place
    *     instead of expiring, but is NOT started (the running work is not it)
    *   - 'cli_settled' (Pi) says the CLI finished all queued work; a head
-   *     still held by it was not taken up and resumes its normal lease */
-  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question';
+   *     still held by it was not taken up and resumes its normal lease
+   *   - 'scheduled_task_created' binds a CLI-native recurring/scheduled daemon
+   *     task id to the creating turn's Lark topic anchor
+   *   - 'scheduled_turn_start' opens an autonomous turn triggered by a
+   *     CLI-native scheduled daemon wakeup (no explicit user input)
+   *   - 'scheduled_task_retired' removes a killed or terminally exited
+   *     scheduled task's topic anchor */
+  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question' | 'scheduled_task_created' | 'scheduled_turn_start' | 'scheduled_task_retired';
+  /** CLI-native scheduled task id for scheduled_task_created / scheduled_turn_start /
+   *  scheduled_task_retired events (e.g. Antigravity's `<cid>/task-N`). */
+  scheduledTaskId?: string;
+  /** Unique per-fire identifier for a scheduled_turn_start event so repeated
+   *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
+  scheduledFireId?: string;
+  /** Logical transcript step_index of the originating record, used to restore
+   *  correct event ownership when Antigravity writes records out of physical
+   *  order (e.g. a schedule planner lands before its USER_INPUT). */
+  logicalStep?: number;
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;
@@ -412,6 +429,10 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
+  antigravityBackgroundProgress?: true;
+  /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
+  antigravityProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
    *  thinking-timeline entry is deferred (a wrapped shell call surfaces when
    *  its command completes, or at the turn's end). Marks the moment only. */
@@ -643,29 +664,28 @@ function parseEmbeddedJson(value: unknown): unknown {
   try { return JSON.parse(trimmed); } catch { return undefined; }
 }
 
-/** Peel provider wrappers such as `{ message: "{\"error\":{...}}" }`. */
-function codexFailureLeaf(error: unknown): unknown {
+/** Visit only provider error wrappers, never arbitrary request payload or metadata. */
+function codexFailureEnvelopes(error: unknown): unknown[] {
+  const envelopes = [error];
   let current = error;
   for (let depth = 0; depth < 6; depth++) {
     const parsed = parseEmbeddedJson(current);
     if (parsed !== undefined) {
       current = parsed;
-      continue;
+    } else {
+      if (!current || typeof current !== 'object') break;
+      const value = current as Record<string, unknown>;
+      const next = value.error !== undefined ? value.error : parseEmbeddedJson(value.message);
+      if (next === undefined) break;
+      current = next;
     }
-    if (!current || typeof current !== 'object') break;
-    const value = current as Record<string, unknown>;
-    if (value.error !== undefined) {
-      current = value.error;
-      continue;
-    }
-    const parsedMessage = parseEmbeddedJson(value.message);
-    if (parsedMessage !== undefined) {
-      current = parsedMessage;
-      continue;
-    }
-    break;
+    envelopes.push(current);
   }
-  return current;
+  return envelopes;
+}
+
+function codexFailureLeaf(error: unknown): unknown {
+  return codexFailureEnvelopes(error).at(-1);
 }
 
 /** Opt-in capacity discriminator for Codex recovery, separate from the shared
@@ -774,12 +794,78 @@ export function safeFailureSummary(error: unknown): string | undefined {
  *  Shared with the TRAE drainer (traex-transcript.ts), whose task_complete
  *  error payloads use the same Codex-family shape — keep one classifier so
  *  both bridges map e.g. connection failures to the same code. */
+const CODEX_HTTP_FAILURES: Readonly<Record<string, string>> = {
+  '400': CODEX_INVALID_REQUEST_ERROR_CODE,
+  '401': CODEX_AUTH_ERROR_CODE,
+  '403': CODEX_AUTH_ERROR_CODE,
+  '413': CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE,
+  '429': CODEX_RATE_LIMIT_ERROR_CODE,
+  '500': CODEX_UPSTREAM_ERROR_CODE,
+  '502': CODEX_UPSTREAM_ERROR_CODE,
+  '503': CODEX_UPSTREAM_ERROR_CODE,
+  '504': CODEX_UPSTREAM_ERROR_CODE,
+};
+
+type CodexHttpStatusFields = {
+  status?: unknown;
+  status_code?: unknown;
+  statusCode?: unknown;
+};
+
+function codexMappedHttpFailure(raw: unknown): string | undefined {
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || !/^\d{3}$/.test(String(raw))) return undefined;
+  return CODEX_HTTP_FAILURES[String(raw)];
+}
+
+type CodexHttpEnvelope = CodexHttpStatusFields & {
+  codex_error_info?: { http_connection_failed?: { http_status_code?: unknown } };
+  codexErrorInfo?: { httpConnectionFailed?: { httpStatusCode?: unknown } };
+  response?: unknown;
+};
+
+function codexStructuredHttpFailure(record: CodexHttpEnvelope): string | undefined {
+  const raw = record.codex_error_info?.http_connection_failed?.http_status_code
+    ?? record.codexErrorInfo?.httpConnectionFailed?.httpStatusCode
+    ?? record.status_code ?? record.statusCode ?? record.status;
+  const failure = codexMappedHttpFailure(raw);
+  if (failure) return failure;
+
+  // SDK errors commonly keep the HTTP status on a response wrapper. Read only
+  // its explicit status fields; never descend into request or metadata.
+  const response = record.response;
+  if (!response || typeof response !== 'object') return undefined;
+  const fields = response as CodexHttpStatusFields;
+  return codexMappedHttpFailure(fields.status_code ?? fields.statusCode ?? fields.status);
+}
+
+function codexHttpFailure(error: unknown): string | undefined {
+  const envelopes = codexFailureEnvelopes(error);
+  for (const item of envelopes) {
+    if (!item || typeof item !== 'object') continue;
+    const failure = codexStructuredHttpFailure(item as CodexHttpEnvelope);
+    if (failure) return failure;
+  }
+  for (const item of envelopes) {
+    const message = typeof item === 'string' ? item : (item as { message?: unknown } | null)?.message;
+    if (typeof message !== 'string') continue;
+    // Match HTTP diagnostics and SDK status-line/body prefixes, never an array
+    // index, duration, or arbitrary numeric fragment elsewhere in a message.
+    const match = /\b(?:http(?:\/\d+(?:\.\d+)?)?(?: status(?: code)?)?|unexpected status(?: code)?|(?:response )?status(?: code)?)(?:\s*[:=]\s*|\s+)([45]\d\d)\b/i.exec(message)
+      ?? /^\s*([45]\d\d)(?=:|\s*$|\s+[{<]|\s+(?:bad request|unauthorized|forbidden|access denied|request entity too large|payload too large|too many requests|internal server error|server error|bad gateway|service unavailable|gateway timeout)\b)/i.exec(message);
+    if (match && CODEX_HTTP_FAILURES[match[1]!]) return CODEX_HTTP_FAILURES[match[1]!];
+  }
+  return envelopes.some(item => (item as { type?: unknown } | null)?.type === 'request_too_large')
+    ? CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE : undefined;
+}
+
 export function codexTaskFailureCode(error: unknown): string {
+  const httpFailure = codexHttpFailure(error);
+  if (httpFailure) return httpFailure;
   let serialized = '';
-  try { serialized = JSON.stringify(error); } catch { serialized = String(error ?? ''); }
+  try { serialized = JSON.stringify(error) ?? ''; } catch { serialized = String(error ?? ''); }
   const normalized = serialized.toLowerCase();
-  if (/\b429\b|too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
+  if (/too many requests|rate[_ -]?limit/.test(normalized)) return CODEX_RATE_LIMIT_ERROR_CODE;
+  if (/unauthorized|forbidden|authentication|invalid[_ -]?(?:api[_ -]?)?key/.test(normalized)) {
     return CODEX_AUTH_ERROR_CODE;
   }
   // Request body over the gateway's byte cap. Checked before the generic
@@ -788,10 +874,10 @@ export function codexTaskFailureCode(error: unknown): string {
   // is actively misleading here — the service answered, it just refused the
   // size). Matches both the status code and the openresty/nginx body text,
   // because some gateways only put it in the HTML title.
-  if (/\b413\b|payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
+  if (/payload too large|request entity too large|body too large|entity too large/.test(normalized)) {
     return CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE;
   }
-  if (/invalid_request|invalid request|validation|empty_string|\b400\b|\b-4003\b/.test(normalized)) {
+  if (/invalid_request|invalid request|validation|empty_string|\b-4003\b/.test(normalized)) {
     return CODEX_INVALID_REQUEST_ERROR_CODE;
   }
   // Model gateway / upstream failures: the service answered but failed
@@ -800,7 +886,7 @@ export function codexTaskFailureCode(error: unknown): string {
   // upstream rather than a local connectivity problem. Observed live:
   // "upstream stream error: rpc error: code = 1 desc = Cancelled by backend
   // [biz error]" (model gateway cancelling the stream mid-turn).
-  if (/upstream|rpc error|cancell?ed by backend|gateway|\b50[0234]\b|service unavailable|internal server error|overloaded/.test(normalized)) {
+  if (/upstream|rpc error|cancell?ed by backend|gateway|service unavailable|internal server error|overloaded/.test(normalized)) {
     return CODEX_UPSTREAM_ERROR_CODE;
   }
   if (/econn|connection|network|socket|timed?\s*out|timeout|dns|enotfound/.test(normalized)) {
@@ -878,16 +964,34 @@ export interface CodexSpawnedSubagent {
   startedAtMs: number;
 }
 
-/** `event_msg/item_completed` → `SubAgentActivity` `started` carries the
- *  spawned collaboration sub-agent's own thread id. */
-function spawnedSubagentThreadId(obj: any): string | undefined {
+/** Native collaboration events correlate launches by tool call id and
+ *  terminal/resume activities by the spawned thread id. */
+export function parseCodexSubagentActivity(obj: any): {
+  kind: 'started' | 'completed' | 'interrupted' | 'interacted';
+  threadId: string;
+  itemId?: string;
+  agentPath?: string;
+} | undefined {
   if (obj?.type !== 'event_msg') return undefined;
   const p = obj.payload;
   if (p?.type !== 'item_completed') return undefined;
   const item = p.item;
-  if (item?.type !== 'SubAgentActivity' || item.kind !== 'started') return undefined;
-  const id = item.agent_thread_id;
-  return typeof id === 'string' && CODEX_THREAD_ID_RE.test(id) ? id : undefined;
+  if (item?.type !== 'SubAgentActivity'
+    || (item.kind !== 'started' && item.kind !== 'completed'
+      && item.kind !== 'interrupted' && item.kind !== 'interacted')) return undefined;
+  const threadId = item.agent_thread_id;
+  if (typeof threadId !== 'string' || !CODEX_THREAD_ID_RE.test(threadId)) return undefined;
+  return {
+    kind: item.kind,
+    threadId,
+    itemId: typeof item.id === 'string' ? item.id : undefined,
+    agentPath: typeof item.agent_path === 'string' ? item.agent_path : undefined,
+  };
+}
+
+function spawnedSubagentThreadId(obj: any): string | undefined {
+  const activity = parseCodexSubagentActivity(obj);
+  return activity?.kind === 'started' ? activity.threadId : undefined;
 }
 
 function localDateDir(sessionsRoot: string, ms: number): string {
@@ -1089,6 +1193,10 @@ export interface CodexDrainResult {
   /** Native settings selection ACK, observed without waiting for turn_context. */
   latestReasoningSelection?: import('./native-reasoning-observation.js').AppliedReasoningSelection;
   events: CodexBridgeEvent[];
+  /** How the cursor preamble resolved the rollout read. `skip` means the file
+   *  was missing/unreadable/shrunk and NO real revalidation happened, even
+   *  though the drain still returns successfully with empty events. */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Byte offset of the last fully-parsed line + its trailing \n. The next
    *  drain should pass this back as fromOffset. */
   newOffset: number;

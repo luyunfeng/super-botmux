@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -207,6 +207,30 @@ describe('connector-api write routes', () => {
     expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
   });
 
+  it('stores, preserves and clears the entry agent for one connector', async () => {
+    const agent = { kind: 'cli', selectionKey: 'traex' };
+    const save = (url: string, method: string, body: unknown) => fetch(url, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', {
+      name: 'Deploy', target: { kind: 'turn', mode: 'dynamic', botId: 'app1', agent: { kind: 'cli', selectionKey: ' traecli ' } },
+    }));
+    expect(created.connector.target.agent).toEqual(agent);
+    const url = `${baseUrl}/api/connectors/${created.connector.id}`;
+    expect((await json(await save(url, 'PUT', { name: 'Deployments' }))).connector.target.agent).toEqual(agent);
+    const invalid = await save(url, 'PUT', { target: { agent: { kind: 'cli', selectionKey: 'unknown-cli' } } });
+    expect(invalid.status).toBe(400);
+    expect((await json(await fetch(url))).connector.target.agent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [{ agent, weight: 2 }], groups: [
+      { chatId: 'oc_ops', candidates: [{ agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }] },
+    ] };
+    expect((await json(await save(url, 'PUT', { target: { agent: weighted } }))).connector.target.agent).toEqual(weighted);
+    const badGroup = { chatId: 'oc_ops', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] };
+    expect((await save(url, 'PUT', { target: { agent: { ...weighted, groups: [badGroup] } } })).status).toBe(400);
+    expect((await json(await save(url, 'PUT', { enabled: false }))).connector.target.agent).toEqual(weighted);
+    expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
+  });
+
   it('does not allow an existing turn connector to become a workflow connector', async () => {
     const created = await json(await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
@@ -287,6 +311,37 @@ describe('connector-api write routes', () => {
     expect(persisted.hideThinking).toBeUndefined();
   });
 
+  it('preserves server-side logging fields omitted by a connector editor', async () => {
+    const loggingPolicy = { storePayload: false, storeHeaders: false, retentionDays: 3 };
+    const send = (method: string, route: string, body: unknown) => fetch(`${baseUrl}${route}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const creation = await send('POST', '/api/connectors', {
+      name: 'Release reports',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy,
+    });
+    expect(creation.status).toBe(201);
+    const { connector } = await json(creation);
+    const path = `/api/connectors/${encodeURIComponent(connector.id)}`;
+    const renamed = await send('PUT', path, { name: 'Release alerts' });
+    expect(await json(renamed)).toMatchObject({ ok: true, connector: { name: 'Release alerts', loggingPolicy } });
+    const updated = await send('PUT', path, { loggingPolicy: { storePayload: true } });
+    expect(await json(updated)).toMatchObject({ ok: true, connector: { loggingPolicy: { ...loggingPolicy, storePayload: true } } });
+    const defaultCreation = await send('POST', '/api/connectors', {
+      name: 'Body logging disabled',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy: { storePayload: false },
+    });
+    expect(defaultCreation.status).toBe(201);
+    const defaults = await json(defaultCreation);
+    const inventory = await json(await fetch(`${baseUrl}/api/connectors`));
+    expect(inventory.connectors.find((row: { id: string }) => row.id === defaults.connector.id)?.loggingPolicy)
+      .toEqual({ storePayload: false, storeHeaders: true, retentionDays: 14 });
+  });
+
   it('creates a connector with a generated one-time secret, then lists it without plaintext', async () => {
     const res = await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
@@ -346,6 +401,68 @@ describe('connector-api write routes', () => {
       body: JSON.stringify({ promptEnvelope: { sourceName: 'alerts', instruction: '' } }),
     }));
     expect(cleared.connector.promptEnvelope.instruction).toBeUndefined();
+  });
+
+  describe('processing instruction length', () => {
+    const atLimit = `${'a'.repeat(7997)}end`;
+    const create = (instruction: string, secret?: string) => fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Alert handler',
+        target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+        promptEnvelope: { instruction },
+        secret,
+      }),
+    });
+    const update = (id: string, instruction: string, rotateSecret = false) => fetch(`${baseUrl}/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ promptEnvelope: { instruction }, rotateSecret }),
+    });
+
+    it('rejects an overlong instruction on POST without creating a connector or secret', async () => {
+      const before = readdirSync(dataDir);
+      const res = await create(` ${atLimit}! `);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      expect(readdirSync(dataDir)).toEqual(before);
+      expect((await json(await fetch(`${baseUrl}/api/connectors`))).connectors).toEqual([]);
+      expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
+    });
+
+    it('rejects an overlong instruction on PUT without changing the stored instruction or rotating the secret', async () => {
+      const { getWebhookSecret } = await import('../src/services/webhook-key.js');
+      const original = 'Summarize the alert';
+      const created = await create(original, 'test-original-secret');
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const ref = connector.verify.secretRef;
+      expect(connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+
+      const res = await update(connector.id, `${atLimit}!`, true);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      const stored = await json(await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`));
+      expect(stored.connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+    });
+
+    it('stores exactly 8000 characters after trimming on POST and PUT', async () => {
+      const created = await create(` ${atLimit} `);
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const url = `${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`;
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(atLimit);
+
+      const newInstruction = `${atLimit.slice(0, -3)}new`;
+      const updated = await update(connector.id, ` ${newInstruction} `);
+      expect(updated.status).toBe(200);
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(newInstruction);
+    });
   });
 
   it('supports default, custom, and disabled topic messages as a product setting', async () => {

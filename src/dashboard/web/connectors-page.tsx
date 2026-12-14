@@ -1,10 +1,12 @@
+import type { AgentAlias } from '../../core/agent-template-selector.js';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { CONNECTOR_INSTRUCTION_MAX_LENGTH } from '../connector-limits.js';
 import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLabel } from './dashboard-components.js';
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { WebhookLogsContent } from './webhook-logs-page.js';
 import { copyText } from './clipboard.js';
 import { confirm } from './confirm-modal.js';
@@ -13,6 +15,9 @@ import {
   isValidConnectorLifecycleGroupNameTemplate,
 } from '../../services/connector-lifecycle-group-name.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
+import type { EntryAgent } from '../../core/entry-agent.js';
+import { EntryAgentField, entryAgentKey } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
 import { BotPickerChips } from './bot-picker-chips.js';
 
 interface Connector {
@@ -28,6 +33,9 @@ interface Connector {
     chatId?: string;
     allowChats?: string[];
     workflowId?: string;
+    agent?: EntryAgent | null;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string | null;
   };
   promptEnvelope: { sourceName: string; instruction?: string; trustPayload?: boolean };
   topicMessage?: {
@@ -64,6 +72,9 @@ interface GroupOpt {
 }
 
 interface CreateForm {
+  agent?: EntryAgent | null;
+  agentAliases?: AgentAlias[];
+  agentAliasPath?: string | null;
   name: string;
   botId: string;
   additionalBotIds: string[];
@@ -203,9 +214,12 @@ export function additionalConnectorBotIds(triggerBotId: string, botIds: string[]
 }
 
 export function buildConnectorTargetBody(form: Pick<CreateForm,
-  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId'
+  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId' | 'agent' | 'agentAliases' | 'agentAliasPath'
 >): Connector['target'] {
   const target: Connector['target'] = { kind: form.kind, mode: form.mode, botId: form.botId };
+  if (form.kind === 'turn' && form.agentAliases !== undefined) target.agentAliases = form.agentAliases;
+  if (form.kind === 'turn' && form.agentAliasPath !== undefined) target.agentAliasPath = form.agentAliasPath || null;
+  if (form.kind === 'turn' && form.agent !== undefined) target.agent = form.agent;
   if (form.mode === 'fixed' && form.chatId) target.chatId = form.chatId;
   if (form.mode === 'dynamic') target.allowChats = form.allowChats;
   if (form.kind === 'workflow' && form.workflowId) target.workflowId = form.workflowId;
@@ -249,6 +263,9 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
   const chatId = connector.target.chatId || '';
   const knownChat = chatId && botGroups(groups, connector.target.botId).some(group => group.chatId === chatId);
   return {
+    agent: connector.target.agent,
+    agentAliases: connector.target.agentAliases,
+    agentAliasPath: connector.target.agentAliasPath,
     name: connector.name,
     botId: connector.target.botId,
     additionalBotIds: additionalConnectorBotIds(connector.target.botId, connector.target.botIds),
@@ -290,6 +307,10 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
 
 export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
+  // useT returns the stable module-level t; subscribe to the locale so the
+  // translated synthetic group names built inside allowlistGroups recompute
+  // after a dashboard language switch instead of keeping the old language.
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bots, setBots] = useState<BotOpt[]>([]);
@@ -305,7 +326,19 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [editMsg, setEditMsg] = useState<{ id: string; text: string; error?: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const instruction = form.instruction.trim();
+  const instructionTooLong = instruction.length > CONNECTOR_INSTRUCTION_MAX_LENGTH;
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
+  const allowlistGroups = useMemo(() => {
+    const savedTarget = editingConnector?.target;
+    if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== form.botId) return groupsForBot;
+    const listed = new Set(groupsForBot.map(group => group.chatId));
+    const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
+    return [...groupsForBot, ...storedOnly.map(chatId => ({
+      chatId,
+      name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
+    }))];
+  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),
@@ -358,14 +391,12 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       const chatId = cur.chatId && availableGroups.some(g => g.chatId === cur.chatId)
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
-      const allowSet = new Set(availableGroups.map(g => g.chatId));
       const botSet = new Set(nextBots.map(b => b.larkAppId));
       return {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
-        allowChats: cur.allowChats.filter(id => allowSet.has(id)),
       };
     });
   }, []);
@@ -404,13 +435,14 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
   useEffect(() => {
     const valid = new Set(groupsForBot.map(g => g.chatId));
+    const allowlistIds = new Set(allowlistGroups.map(group => group.chatId));
     setForm(cur => ({
       ...cur,
       additionalBotIds: cur.additionalBotIds.filter(id => id !== cur.botId),
       chatId: cur.chatId && valid.has(cur.chatId) ? cur.chatId : (groupsForBot[0]?.chatId ?? ''),
-      allowChats: cur.allowChats.filter(id => valid.has(id)),
+      allowChats: cur.allowChats.filter(id => allowlistIds.has(id)),
     }));
-  }, [groupsForBot]);
+  }, [allowlistGroups, groupsForBot]);
 
   function modeLabel(m: string): string {
     return m === 'fixed'
@@ -471,6 +503,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       setCreateMsg({ text: tr('connectors.errLegacyWorkflowRetired'), error: true });
       return;
     }
+    if (instructionTooLong) return;
     const topicMessageText = form.topicMessageText.trim();
     if ((form.topicMessageMode === 'custom' || form.topicMessageMode === 'template') && !topicMessageText) {
       setCreateMsg({ text: tr('connectors.errTopicMessage'), error: true });
@@ -494,13 +527,20 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const body: any = {
       name,
       enabled: editingConnector?.enabled ?? true,
-      target: buildConnectorTargetBody({ ...form, chatId }),
-      promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
+      target: buildConnectorTargetBody({ ...form, chatId,
+        agentAliases: JSON.stringify(form.agentAliases) === JSON.stringify(editingConnector?.target.agentAliases) ? undefined : form.agentAliases,
+        agentAliasPath: form.agentAliasPath === editingConnector?.target.agentAliasPath ? undefined : form.agentAliasPath,
+        agent: editingConnector && entryAgentKey(form.agent) === entryAgentKey(editingConnector.target.agent) ? undefined : form.agent,
+      }),
+      promptEnvelope: { sourceName: name, instruction, trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
       ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
       verify: { type: form.verify },
-      loggingPolicy: { storePayload: form.storePayload, storeHeaders: true, retentionDays: 14 },
+      // The form owns only body recording. Let the server preserve other
+      // policy fields, and an unchanged checkbox, on an existing connector.
+      ...(!editingConnector || form.storePayload !== (editingConnector.loggingPolicy?.storePayload !== false)
+        ? { loggingPolicy: { storePayload: form.storePayload } } : {}),
     };
     if (form.mode === 'new-group') {
       const dedup = form.dedup.trim();
@@ -606,12 +646,15 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         }));
         await load();
       } else {
-        const e = r.body?.error === 'trust_payload_requires_verification'
-          ? tr('connectors.errTrustPayloadVerify')
-          : r.body?.error === 'trust_payload_requires_turn_target'
-            ? tr('connectors.errTrustPayloadTurn')
-            : r.body?.error || r.status;
-        setCreateMsg({ text: tr('connectors.createFailed', { error: String(e) }), error: true });
+        const code = r.body?.error;
+        const e = code === 'instruction_too_long'
+          ? tr('connectors.errInstructionTooLong', { max: CONNECTOR_INSTRUCTION_MAX_LENGTH })
+          : code === 'trust_payload_requires_verification'
+            ? tr('connectors.errTrustPayloadVerify')
+            : code === 'trust_payload_requires_turn_target'
+              ? tr('connectors.errTrustPayloadTurn')
+              : code ?? r.status;
+        setCreateMsg({ text: tr(editingConnector ? 'connectors.saveFailed' : 'connectors.createFailed', { error: String(e) }), error: true });
       }
     } finally {
       if (mountedRef.current) setCreating(false);
@@ -635,11 +678,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const current = connector.loggingPolicy?.storePayload !== false;
     setEditMsg({ id: connector.id, text: tr('connectors.saving') });
     const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
-      loggingPolicy: {
-        storePayload: !current,
-        storeHeaders: connector.loggingPolicy?.storeHeaders !== false,
-        retentionDays: connector.loggingPolicy?.retentionDays ?? 14,
-      },
+      loggingPolicy: { storePayload: !current },
     });
     if (!mountedRef.current) return;
     if (r.status === 200 && r.body?.ok) {
@@ -738,13 +777,30 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               label={tr('connectors.fBot')}
               value={form.botId}
               options={botOptions}
-              onChange={botId => setForm(cur => ({
-                ...cur,
-                botId,
-                additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
-              }))}
+              onChange={botId => setForm(cur => {
+                if (botId === cur.botId) return cur;
+                // Stored-only selections belong to the original bot. When a
+                // user changes bots, keep only groups seen in both rosters.
+                const visible = new Set(botGroups(groups, cur.botId).map(group => group.chatId));
+                return {
+                  ...cur,
+                  botId,
+                  allowChats: cur.allowChats.filter(id => visible.has(id)),
+                  additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
+                };
+              })}
             />
           </div>
+
+          {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
+            <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
+              aliases={form.agentAliases} onAliasesChange={agentAliases => patchForm({ agentAliases })}
+              aliasPath={form.agentAliasPath ?? ''} onAliasPathChange={agentAliasPath => patchForm({ agentAliasPath })}
+              value={form.agent} onChange={agent => patchForm({ agent })} />
+          </div>}
+
+          {editingConnector?.target.kind === 'turn' && editingConnector.target.botId === form.botId && form.kind === 'turn' &&
+            <div className="cn-field-wide"><EntryAgentStats appId={form.botId} connectorId={editingConnector.id} /></div>}
 
           <div className="cn-field">
             <FieldTitle>{tr('connectors.fKind')}</FieldTitle>
@@ -816,7 +872,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <SearchableGroupPicker
                 id="cn-allow-chats"
                 label={tr('connectors.fAllow')}
-                groups={groupsForBot}
+                groups={allowlistGroups}
                 value={form.allowChats}
                 multiple
                 allLabel={tr('connectors.allowAll')}
@@ -948,11 +1004,21 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
             </FieldTitle>
             <textarea
               id="cn-instruction"
+              aria-describedby={instructionTooLong ? 'cn-instruction-length cn-instruction-error' : 'cn-instruction-length'}
+              aria-invalid={instructionTooLong}
               rows={3}
               value={form.instruction}
               onChange={e => patchForm({ instruction: e.currentTarget.value })}
               placeholder={tr('connectors.fInstructionPh')}
             />
+            <small id="cn-instruction-length" className={instructionTooLong ? 'form-error' : undefined}>
+              {instruction.length}/{CONNECTOR_INSTRUCTION_MAX_LENGTH}
+            </small>
+            {instructionTooLong ? (
+              <small id="cn-instruction-error" className="form-error">
+                {tr('connectors.errInstructionTooLong', { max: CONNECTOR_INSTRUCTION_MAX_LENGTH })}
+              </small>
+            ) : null}
           </label>
 
           <div className="cn-field cn-field-wide connector-topic-message-config">

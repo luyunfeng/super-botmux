@@ -8,6 +8,7 @@ import type { ReactNode } from 'react';
 import { bootstrap, store } from './store.js';
 import { afterNextPaint } from './deferred-task.js';
 import { runDashboardStartup } from './app-startup.js';
+import { dashboardVersionStatus } from './version-status.js';
 import {
   attentionReason,
   attentionWaitSince,
@@ -107,6 +108,8 @@ type TopbarStatusSummary = {
   attentionNotice: TopbarAttentionNotice | null;
 };
 type BotmuxUpdateStatus = {
+  /** A later status read was unusable. The retained version is display-only. */
+  readFailed?: boolean;
   current: string;
   latest: string | null;
   versionLookupOk: boolean;
@@ -117,6 +120,7 @@ type BotmuxUpdateStatus = {
   /** Whether /api/update/rollback can actually drive this install. Absent on
    *  older backends; see the fallback where it is consumed. */
   rollbackSupported?: boolean;
+  sourceReleasePending?: boolean;
   updateCommand: string | null;
   node: { version: string; required: number; ok: boolean };
   installs: { entries: Array<{ binPath: string }>; multiple: boolean };
@@ -725,7 +729,8 @@ function TopbarVersionControl(props: {
   const [binaryStatus, setBinaryStatus] = useState<BinaryUpdateStatus | null>(null);
   const [observeKind, setObserveKind] = useState<OtherUpdateState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [lastRefreshFailed, setRefreshFailed] = useState(false);
+  const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
@@ -764,6 +769,12 @@ function TopbarVersionControl(props: {
   };
 
   useEffect(() => {
+    // 共享版本状态被设置页或后台读取刷新时 current/latest 可能变化；若此刻本
+    // 弹层的更新/回滚仍在进行（POST 未结算或正在 observe/reconnect），这不是
+    // 动作结束信号，不能清空 in-flight、停轮询、回到 idle——否则进度环消失、
+    // 主按钮提前恢复而更新 POST 仍在跑。动作自身的收尾与 reconnect 负责状态
+    // 切换；只有没有进行中动作时才响应版本变化做整体重置。
+    if (actionInFlightRef.current) return;
     actionInFlightRef.current = false;
     observingRef.current = false;
     stopPollingRef.current?.();
@@ -884,9 +895,10 @@ function TopbarVersionControl(props: {
   const behind = status.behind && !!status.latest;
   const unknown = !status.latest;
   const mirrorFallback = status.latestSource === 'configured-fallback';
-  const automatic = behind && status.updateSupported && !status.localDevInstall && status.node.ok;
+  const restartPending = status.sourceReleasePending === true;
+  const automatic = behind && !restartPending && status.updateSupported && !status.localDevInstall && status.node.ok;
   // Older backends omit rollbackSupported; retain their update capability fallback.
-  const rollbackSupported = (status.rollbackSupported ?? status.updateSupported)
+  const rollbackSupported = !restartPending && (status.rollbackSupported ?? status.updateSupported)
     && !status.localDevInstall && status.node.ok;
   const busy = phase === 'updating' || phase === 'restarting';
   // Progress-ring geometry. R=20 → circumference C; the arc fills clockwise
@@ -995,7 +1007,7 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
-    if (!behind) return;
+    if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
       location.hash = '#/settings';
@@ -1032,7 +1044,9 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        setRefreshFailed(!await props.onRefresh());
+        // 失败提示以共享快照为准（readFailed / versionLookupOk）；不能用本次
+        // promise 的成败直接置位——它可能已是被更新请求取代的旧代结果。
+        await props.onRefresh();
         return;
       }
       if (!result.restarted) {
@@ -1130,9 +1144,11 @@ function TopbarVersionControl(props: {
     setRefreshing(true);
     setRefreshFailed(false);
     try {
-      const statusOk = await props.onRefresh();
+      // 只等本次读取结束以停止转圈；失败提示由共享快照（readFailed /
+      // versionLookupOk）派生。不能用本次 promise 的成败直接置位——本次可能
+      // 已是被更新请求取代的旧代，旧失败会短暂盖掉更新代的成功（P2-1 同源）。
+      await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
-      setRefreshFailed(!statusOk);
     } finally {
       setRefreshing(false);
     }
@@ -1156,7 +1172,9 @@ function TopbarVersionControl(props: {
         ? activeRollback
           ? t('update.rollbackFailed', { detail: errorDetail })
           : t('update.updateFailed', { detail: errorDetail })
-        : refreshFailed
+        : restartPending
+          ? t('update.source_release_restart_required')
+          : refreshFailed
           ? t('update.topbarRefreshFailed')
           : behind
           ? automatic
@@ -1169,15 +1187,20 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = !automatic
+  const action = restartPending
+    ? t('update.topbarRestartSettings')
+    : !automatic
     ? t('update.topbarReview')
     : phase === 'error'
       ? t('update.topbarRetry')
       : phase === 'idle'
         ? t('update.topbarAction')
         : t('update.topbarWorking');
-  const versionSignal = phase === 'error' || (refreshFailed && unknown)
+  const messageIsError = phase === 'error' || (refreshFailed && !restartPending);
+  const versionSignal = phase === 'error' || (refreshFailed && unknown && !restartPending)
     ? { className: 'is-error', symbol: '!' }
+    : restartPending
+      ? { className: 'has-update', symbol: '↻' }
     : behind
       ? { className: 'has-update', symbol: '↑' }
       : unknown
@@ -1189,7 +1212,7 @@ function TopbarVersionControl(props: {
       <button
         ref={triggerRef}
         type="button"
-        className={`dashboard-version-chip${behind ? ' has-update' : ''}${unknown ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
+        className={`dashboard-version-chip${behind || restartPending ? ' has-update' : ''}${unknown && !restartPending ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`${currentVersion}. ${message}`}
@@ -1269,10 +1292,13 @@ function TopbarVersionControl(props: {
               )}
             </div>
             <p
-              className={`dashboard-version-message${phase === 'error' || refreshFailed ? ' is-error' : ''}`}
-              role={phase === 'error' || refreshFailed ? 'alert' : 'status'}
+              className={`dashboard-version-message${messageIsError ? ' is-error' : ''}`}
+              role={messageIsError ? 'alert' : 'status'}
               aria-live="polite"
             >{message}</p>
+            {restartPending && refreshFailed && phase === 'idle' ? (
+              <p className="dashboard-version-message is-error" role="alert">{t('update.topbarRefreshFailed')}</p>
+            ) : null}
             {status.runningDaemonRestartHint ? (
               <p className="dashboard-version-message" role="status">{status.runningDaemonRestartHint}</p>
             ) : null}
@@ -1392,7 +1418,7 @@ function TopbarVersionControl(props: {
               </details>
             ) : null}
           </div>
-          {behind && !rollbackOpen && !activeRollback ? (
+          {restartPending || (behind && !rollbackOpen && !activeRollback) ? (
             <footer className="dashboard-version-popover-actions">
               <button type="button" className="dashboard-version-secondary" onClick={() => setOpen(false)}>
                 {busy ? t('update.topbarClose') : t('update.topbarLater')}
@@ -1965,34 +1991,31 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean> {
-  if (!isAuthed) return false;
-  try {
-    const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return false;
-    const j = await r.json();
-    botmuxUpdateStatus = j as BotmuxUpdateStatus;
-    const runtime = Array.isArray(j.cliUpdates)
-      ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-      : null;
-    if (j.behind === true && j.latest) {
-      updateBehind = true;
-      updateBadgeKind = 'botmux';
-      latestVersion = String(j.latest);
-    } else if (runtime) {
-      updateBehind = true;
-      updateBadgeKind = 'runtime';
-      latestVersion = String(runtime.latest);
-    } else {
-      updateBehind = false;
-      updateBadgeKind = null;
-      latestVersion = null;
-    }
-    renderShell();
-    return j.versionLookupOk !== false;
-  } catch {
-    return false;
+function checkUpdateBadge(force = false): Promise<boolean> {
+  if (!isAuthed) return Promise.resolve(false);
+  return dashboardVersionStatus.refresh(force);
+}
+
+function renderVersionStatus(): void {
+  const { status } = dashboardVersionStatus.getSnapshot();
+  botmuxUpdateStatus = status as BotmuxUpdateStatus | null;
+  const runtime = Array.isArray(status?.cliUpdates)
+    ? status.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+    : null;
+  if (!status?.readFailed && status?.behind === true && status.latest) {
+    updateBehind = true;
+    updateBadgeKind = 'botmux';
+    latestVersion = status.latest;
+  } else if (!status?.readFailed && runtime) {
+    updateBehind = true;
+    updateBadgeKind = 'runtime';
+    latestVersion = String(runtime.latest);
+  } else {
+    updateBehind = false;
+    updateBadgeKind = null;
+    latestVersion = null;
   }
+  renderShell();
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
@@ -2124,6 +2147,7 @@ void (async () => {
   store.on(() => {
     renderShell();
   });
+  dashboardVersionStatus.subscribe(renderVersionStatus);
 
   await loadAuthState();
   renderShell();

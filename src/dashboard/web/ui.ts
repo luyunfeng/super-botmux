@@ -224,6 +224,12 @@ export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]!));
 }
 
+/** Look up a closed label map only for its own keys. A JSON-parsed string
+ *  such as "constructor" or "__proto__" must not reach Object.prototype. */
+export function ownLabel<K extends string>(map: Record<K, string>, key: string): string | undefined {
+  return Object.hasOwn(map, key) ? map[key as K] : undefined;
+}
+
 export function relTime(ms: number): string {
   if (!ms) return '-';
   const diff = Date.now() - ms;
@@ -276,7 +282,7 @@ export function botAvatarUrlFor(name?: string, larkAppId?: string): string | und
  *  headless 的 local_ 身份）返回 null，避免拼出无效地址。 */
 export function larkConsoleUrl(larkAppId?: string, brand?: string): string | null {
   return larkAppId && larkAppId.startsWith('cli_')
-    ? `${larkHosts(normalizeBrand(brand)).openApi}/app/${encodeURIComponent(larkAppId)}`
+    ? `${larkHosts(normalizeBrand(brand)).console}/app/${encodeURIComponent(larkAppId)}`
     : null;
 }
 

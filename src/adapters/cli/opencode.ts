@@ -5,7 +5,7 @@ import { resolveCommand } from './registry.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
+import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliLaunchNotice, type CliLaunchResolution, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
 import { opencodeDbPath } from '../../services/opencode-paths.js';
 
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -324,6 +324,26 @@ export function isOpenCodeSessionBusy(
       // 即可自愈，故保留严格大于（不用 >=）以免把刚闭合回合的收尾行重新判忙。
       const turnCutoff = lastIdle?.t ?? 0;
 
+      // V1 导入记录没有 idle。仅在全部消息可追溯到已完成的旧回合时放行；原生 V2 回合继续等待 idle。
+      if (!turnCutoff && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message'").get()) {
+        const nativeV2 = db.prepare(
+          "SELECT 1 FROM session_message m WHERE m.session_id=? AND m.type IN ('user','assistant') " +
+          "AND NOT EXISTS (SELECT 1 FROM message v1 WHERE v1.id=m.id AND v1.session_id=m.session_id) LIMIT 1"
+        ).get(cliSessionId);
+        const invalidLegacy = db.prepare('SELECT 1 FROM message WHERE session_id=? AND NOT json_valid(data) LIMIT 1').get(cliSessionId);
+        if (!nativeV2 && !invalidLegacy) {
+          const user = db.prepare("SELECT id FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='user' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { id: string } | undefined;
+          const last = db.prepare("SELECT data FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='assistant' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { data: string } | undefined;
+          const newest = db.prepare('SELECT MAX(time_updated) AS t FROM message WHERE session_id=?').get(cliSessionId) as { t?: number } | undefined;
+          if (user && last && (newest?.t ?? Date.now()) < freshBaseline) {
+            const terminal = JSON.parse(last.data);
+            if (terminal && typeof terminal === 'object' && terminal.parentID === user.id
+              && typeof terminal.time?.completed === 'number'
+              && (terminal.finish === 'stop' || terminal.error)) return false;
+          }
+        }
+      }
+
       // 第一步：纯结构性地判断回合是否尚未闭合，**不做任何时效筛选**。
       // 「回合是否结束」与「进程是否还活着」必须分开：前台长工具期间 DB 可以
       // 数分钟零写入（实测 opencode 2.0.32 前台 sleep 150：工具 running 期间
@@ -523,11 +543,11 @@ export interface OpenCodeLikeAdapterOptions {
 }
 
 /**
- * 版本门控：`>= min` 返回 true。版本未知 / 解析失败 / 主次版本缺失一律 false
+ * 版本门控：`>= min` 返回 true。版本未知 / 解析失败 / 主次版本缺失返回 undefined
  * （= 当作不支持），调用方据此保持旧 argv。只比较 major.minor.patch，
  * 允许 `v` 前缀和 `-beta.1` 这类预发布后缀。
  */
-function versionAtLeast(version: string | undefined, min: string): boolean {
+function versionAtLeast(version: string | undefined, min: string): boolean | undefined {
   const parse = (value: string): number[] | null => {
     const core = value.trim().replace(/^[^0-9]*/, '').split(/[-+]/, 1)[0];
     const parts = core.split('.');
@@ -537,7 +557,7 @@ function versionAtLeast(version: string | undefined, min: string): boolean {
   };
   const have = parse(version ?? '');
   const want = parse(min);
-  if (!have || !want) return false;
+  if (!have || !want) return undefined;
   for (let i = 0; i < Math.max(have.length, want.length); i++) {
     const a = have[i] ?? 0;
     const b = want[i] ?? 0;
@@ -552,6 +572,8 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
   // is a spawn-time concern.
   const rawBin = pathOverride ?? runtime.defaultBin;
   let cachedBin: string | undefined;
+  let launchNotice: CliLaunchNotice | undefined;
+  let launchResolution: CliLaunchResolution | undefined;
   // 已等过输入框的终端句柄。每次 spawn 都是新的 backend 句柄，所以只有启动
   // 后的第一次写入会等；之后输入框被弹窗遮住也照常打字。
   const composerChecked = new WeakSet<PtyHandle>();
@@ -570,16 +592,30 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     authPaths: [...(runtime.authPaths ?? [runtime.dataRoot])],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
+    launchNotice: () => launchNotice,
+    launchResolution: () => launchResolution,
     buildArgs({ sessionId, resume, resumeSessionId, initialPrompt, model, disableCliBypass, cliVersion }) {
+      launchNotice = undefined;
+      launchResolution = undefined;
       const args: string[] = [...(runtime.startupArgs ?? [])];
       // 权限确认放行：不传 `--auto` 时，OpenCode 的默认 `ask`（V1 是
       // external_directory / .env 等）会停在 TUI 里等确认，而飞书侧完全看不到，
       // 整个 turn 静默卡死。`disableCliBypass` 显式打开时保持现状让人工把关；
       // 声明了最低版本的 flag 还要版本够新（探测不到就不加，见
       // autoApproveMinVersion）。
-      if (runtime.autoApproveArg && !disableCliBypass
-        && (!runtime.autoApproveMinVersion || versionAtLeast(cliVersion, runtime.autoApproveMinVersion))) {
-        args.push(runtime.autoApproveArg);
+      if (runtime.autoApproveArg && !disableCliBypass) {
+        const minVersion = runtime.autoApproveMinVersion;
+        const supported = minVersion ? versionAtLeast(cliVersion, minVersion) : true;
+        if (supported) {
+          args.push(runtime.autoApproveArg);
+          if (cliVersion) {
+            launchResolution = {
+              kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion,
+            };
+          }
+        } else if (supported === false && cliVersion && minVersion) {
+          launchNotice = { kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion, minVersion };
+        }
       }
       if (model && model.trim()) {
         args.push('--model', model.trim());
@@ -676,11 +712,9 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
       try {
         if (pty.sendText && pty.sendSpecialKeys) {
-          if (needsPaste && pty.pasteText) {
-            pty.pasteText(content);
-          } else {
-            pty.sendText(content);
-          }
+          const written = needsPaste && pty.pasteText ? pty.pasteText(content) : pty.sendText(content);
+          // A rejected (possibly partial) write must not be submitted.
+          if (written === false) throw new Error('opencode input write rejected');
           await delay(200);
           pty.sendSpecialKeys('Enter');
         } else {

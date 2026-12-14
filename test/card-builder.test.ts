@@ -811,6 +811,27 @@ describe('buildSlashListCard', () => {
     expect(table.header_style.lines).toBeGreaterThanOrEqual(2);
     expect(table.rows).toEqual([{ cmd: '`review`', desc: 'review the current diff' }]);
   });
+
+  it('renders excluded and disabled passthrough sections only when non-empty', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'Antigravity',
+      builtin: ['/clear'],
+      custom: ['/export'],
+      excluded: ['/usage', '/mcp'],
+      disabled: ['/compact'],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+    const md = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(md).toContain('`/usage`  `/mcp`');
+    expect(md).toContain('`/compact`');
+    expect(md).toContain('disabledPassthroughCommands');
+  });
 });
 
 describe('buildConfigCard', () => {
@@ -857,6 +878,29 @@ describe('buildConfigCard', () => {
     // Sentinel first = "clear and follow the CLI/model default".
     expect(select.options.map((o: any) => o.value)).toEqual(['__unset__', 'low', 'high', 'max']);
     expect(select.initial_option).toBe('max');
+  });
+
+  it('renders the auto-worktree notice toggle in its workspace section (#4961)', () => {
+    const data = {
+      ...configData(null),
+      booleans: [...configData(null).booleans, { key: 'defaultWorkingDirAutoWorktreeNotify', on: true }],
+    };
+    const zh = parse(buildConfigCard(data, 'zh'));
+    const actions = allActions(zh);
+    const btn = actions.find((a: any) => a.value?.action === 'config_toggle'
+      && a.value?.field === 'defaultWorkingDirAutoWorktreeNotify');
+    expect(btn).toBeTruthy();
+    expect(JSON.stringify(btn)).toContain('自动 worktree');
+    // Default-on renders active state.
+    expect(btn.text?.content ?? JSON.stringify(btn)).toMatch(/🟢/);
+
+    const en = parse(buildConfigCard({
+      ...data,
+      booleans: [{ key: 'defaultWorkingDirAutoWorktreeNotify', on: false }],
+    }, 'en'));
+    const enBtn = allActions(en).find((a: any) => a.value?.field === 'defaultWorkingDirAutoWorktreeNotify');
+    expect(JSON.stringify(enBtn)).toContain('Auto-worktree');
+    expect(JSON.stringify(enBtn)).toMatch(/⚪/);
   });
 
   it('shows the shared-bot sandbox advice only when the data carries it, as short lines plus a folded CLI list', () => {
@@ -2041,7 +2085,7 @@ describe('buildStreamingCard', () => {
       expect(allButtons(card).some((a: any) => a.value?.action === 'stop_turn')).toBe(true);
     });
 
-    it('treats output as one control group and omits empty action containers', () => {
+    it('treats output as one control group and leaves only restart when configurable controls are hidden', () => {
       const screenshot = parse(buildStreamingCard(
         SID, ROOT, URL, TITLE, '', 'working', 'claude-code', 'screenshot',
         undefined, undefined, false, false, 'zh', undefined, undefined, false,
@@ -2060,17 +2104,17 @@ describe('buildStreamingCard', () => {
         undefined, undefined, undefined, false, undefined,
         ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close'],
       ));
-      // No primary action rows and no more-actions panel when every control is hidden.
-      expect(allHidden.elements.some((e: any) => e.tag === 'action')).toBe(false);
+      // Per spec, restart is not controlled by hiddenStreamingCardButtons.
+      expect(allActions(allHidden).map((a: any) => a.value?.action ?? 'url')).toEqual(['restart']);
       expect(morePanel(allHidden)).toBeUndefined();
     });
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: terminal URL, compact, close (idle has no turn to stop).
+      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['url', 'compact_session', 'close']);
+        .toEqual(['url', 'compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
       expect(panelButtons(card).map((b: any) => b.value.action))
         .toEqual(['toggle_display', 'get_write_link']);

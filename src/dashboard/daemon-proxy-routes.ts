@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
+import { localPeerRequestAllowed } from './local-peer.js';
 import type { DashboardRequestIdentity } from './request-identity.js';
 import { jsonRes } from './http.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -93,6 +94,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('startup-commands'),
   // custom-passthrough：`{ customPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，名字内空格归一为连字符，'' = 清除）。
   putBotConfig('custom-passthrough'),
+  // disabled-passthrough：`{ disabledPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，'' = 清除）。
+  putBotConfig('disabled-passthrough'),
   // cantalk-daemon-commands：`{ canTalkDaemonCommands: string }`（逗号/空格分隔，'' = 清除）。
   putBotConfig('cantalk-daemon-commands'),
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。
@@ -103,11 +106,13 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'GET', path: botPath('oncall-target'), upstream: '/api/bot-oncall-target', body: NO_BODY },
   putBotConfig('oncall-target', { kind: 'json', maxBytes: 16 * 1024 }),
   { method: 'POST', path: botPath('oncall-target/choices'), upstream: '/api/bot-oncall-target/choices', body: { kind: 'json', maxBytes: 1024 } },
-  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: NO_BODY },
+  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: { kind: 'json', maxBytes: 1024 } },
   // steward：`{ steward: {...} | null }`（管家开关、管家群、提示词追加/替换）。
   putBotConfig('steward', { kind: 'json', maxBytes: 64 * 1024 }),
   // task-routing：`{ taskRouting: {...} | null }`（参与开关及画像配置）。
   putBotConfig('task-routing', { kind: 'json', maxBytes: 64 * 1024 }),
+  // super-agent：`{ superAgent: {...} | null }`（全局单入口路由与子线程订阅配置）。
+  putBotConfig('super-agent', { kind: 'json', maxBytes: 64 * 1024 }),
   // Both rule lists can contain 50 patterns of 200 characters plus per-rule JSON and excluded IDs.
   putBotConfig('owner-group-follow', { kind: 'json', maxBytes: 256 * 1024 }),
   // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 策略。
@@ -141,6 +146,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('lark-tool-binding'),
   // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
   putBotConfig('lark-user-owner-fallback'),
+  putBotConfig('lark-bot-document-delivery', { kind: 'json', maxBytes: 1024 }),
   putBotConfig('auto-avoid-approval'),
   {
     method: 'GET',
@@ -207,6 +213,18 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     decodeAppId: 'on-path-match',
   },
   {
+    method: 'GET', path: botPath('entry-agent-stats'),
+    upstream: '/api/entry-agent-stats', body: { kind: 'none' },
+  },
+  {
+    method: 'GET', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: { kind: 'none' },
+  },
+  {
+    method: 'PUT', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: RAW,
+  },
+  {
     method: 'GET', path: botPath('session-group-naming-config'),
     upstream: '/api/session-group-naming-config', body: { kind: 'none' },
   },
@@ -248,10 +266,14 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('max-live-workers'),
   // no-progress-notify：`{ noProgressNotify: { enabled?, cliEnabled?, timeoutMs? } | null }`（null = App 开启/90s、CLI 关闭）。
   putBotConfig('no-progress-notify'),
+  // execution-concurrency：执行准入的全局继承/本 Bot 覆盖；由 owning daemon 校验并热更新。
+  putBotConfig('execution-concurrency'),
   // prompt-cache：`{ promptCache: { ttl?, keepalive? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('prompt-cache'),
   // provider-recovery：`{ providerRecovery: { enabled?, maxWaitMinutes? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('provider-recovery'),
+  // bot-loop-breaker：`{ botLoopBreaker: { enabled?, limit? } | null }`（null = 删除本 bot 覆盖、回落全局）。
+  putBotConfig('bot-loop-breaker'),
   // idle-suspend-minutes：`{ idleSuspendMinutes: number | null }`（null = 关闭空闲 TTL）。
   putBotConfig('idle-suspend-minutes'),
   // session-owner-reminder：per-bot 周期性 owner 提醒策略；owning daemon 校验、落盘并热更新。
@@ -384,16 +406,17 @@ export async function handleDaemonProxyRoute(
   return false;
 }
 
-/** Owner-only surface. Construct trusted identity headers from authenticated Dashboard state. */
+/** Construct trusted identity headers from authenticated Dashboard state. */
 export async function handleOncallImprovementProxy(
   req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
   identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
+  personalAppId?: string,
 ): Promise<boolean> {
-  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|run|approve|reject|rollback|pair))?$/.exec(url.pathname);
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(traces|check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill|retry-result-delivery))?$/.exec(url.pathname);
   if (!match) return false;
   const action = match[2];
   const method = req.method ?? 'GET';
-  if ((action && method !== 'POST') || (!action && method !== 'GET' && method !== 'PUT')) {
+  if (action && action !== 'traces' ? method !== 'POST' : method !== 'GET' && method !== 'PUT') {
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
     return true;
   }
@@ -401,18 +424,13 @@ export async function handleOncallImprovementProxy(
     jsonRes(res, 403, { ok: false, error: 'owner_required' });
     return true;
   }
-  if (method !== 'GET') {
-    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
-    if (!guard.ok) {
-      jsonRes(res, guard.status, { ok: false, error: guard.error });
-      return true;
-    }
-  }
-  const browserId = req.headers['x-botmux-oncall-browser'];
+  // Only self-improvement requires a paired browser or a Feishu principal.
+  const traces = action === 'traces';
+  const browserId = traces ? undefined : req.headers['x-botmux-oncall-browser'];
   const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
     ? createHash('sha256').update(JSON.stringify([identity.authSessionId, browserId])).digest('hex') : undefined;
-  const principal = identity.principalUnionId;
-  if (!principal && !proof) {
+  const principal = traces ? undefined : identity.principalUnionId;
+  if (!traces && !principal && !proof) {
     jsonRes(res, 403, { ok: false, error: 'owner_required' });
     return true;
   }
@@ -422,8 +440,23 @@ export async function handleOncallImprovementProxy(
     jsonRes(res, 400, { ok: false, error: 'invalid_app_id' });
     return true;
   }
+  // Personal deployments explicitly trust the management cookie for one bot.
+  // Exclude interface addresses, platform tunnels and forwarded connections.
+  const personal = proof && personalAppId === appId && !principal
+    && localPeerRequestAllowed(true, req.socket.remoteAddress, req.headers.host, () => new Set())
+    && !Object.keys(req.headers).some(name => /^(forwarded$|x-forwarded-|x-real-ip$|x-botmux-role$)/.test(name));
   let body: string | undefined;
   if (method !== 'GET') {
+    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
+    if (!guard.ok) {
+      // An open local dashboard can outlive the in-memory token table. Only a
+      // same-origin, authorized manager may renew. Never forward this request.
+      const renew = (personal || traces) && guard.error === 'control_csrf_invalid' && req.headers['x-botmux-csrf'];
+      res.setHeader('cache-control', 'no-store');
+      jsonRes(res, guard.status, { ok: false, error: guard.error,
+        ...(renew ? { renewedCsrf: csrfTokens.mint(identity.authSessionId) } : {}) });
+      return true;
+    }
     try { body = JSON.stringify(await deps.readJsonBody(req, 24 * 1024)); }
     catch (error) {
       jsonRes(res, deps.isBodyTooLarge(error) ? 413 : 400, { ok: false, error: deps.isBodyTooLarge(error) ? 'body_too_large' : 'bad_json' });
@@ -431,10 +464,25 @@ export async function handleOncallImprovementProxy(
     }
   }
   const before = method === 'GET' ? url.searchParams.get('before') : null;
-  const query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  let query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  if (action === 'traces') {
+    query = '';
+    if (method === 'GET' && url.searchParams.get('prompts') === '1' && !url.searchParams.has('session')) {
+      query = '?prompts=1';
+    } else if (method === 'GET' && url.searchParams.has('session')) {
+      const session = url.searchParams.get('session')!;
+      if (!/^[a-z0-9_-]{1,128}$/i.test(session)) {
+        jsonRes(res, 400, { ok: false, error: 'invalid_trace' });
+        return true;
+      }
+      query = '?' + new URLSearchParams({ session });
+    }
+  }
   const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
     method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
-      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}) },
+      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}),
+      ...(personal ? { 'x-botmux-oncall-personal-app': appId } : {}),
+      ...(traces ? { 'x-botmux-oncall-trace-app': appId } : {}) },
   });
   res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(await response.text());

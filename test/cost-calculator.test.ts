@@ -90,8 +90,10 @@ vi.mock('../src/services/traex-transcript.js', () => ({
   findTraexSessionIdByBotmuxSessionId: vi.fn(() => undefined),
 }));
 
-vi.mock('../src/services/pi-transcript.js', () => ({
+vi.mock('../src/services/pi-transcript.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/pi-transcript.js')>()),
   findPiTranscriptBySessionId: vi.fn(() => undefined),
+  piPreviousTranscriptDir: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/services/aiden-checkpoints.js', () => ({
@@ -926,7 +928,7 @@ describe('getSessionTokenUsage', () => {
       out: 6,
     });
     expect(findTraexSessionIdByBotmuxSessionId).toHaveBeenCalledWith('botmux-sid');
-    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('mapped-traex-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('mapped-traex-sid', undefined);
   });
 
   it('reports TraeX rollouts via the codex fold, capturing the turn_context model', () => {
@@ -968,7 +970,7 @@ describe('getSessionTokenUsage', () => {
       turns: 0,
       model: 'openrouter-1',
     });
-    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid', undefined);
   });
 
   it('clamps Codex cache buckets to raw input before deriving uncached input', () => {
@@ -1032,7 +1034,7 @@ describe('getSessionTokenUsage', () => {
       turns: 1,
       model: 'claude-sonnet-4-20250514',
     });
-    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp');
+    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined);
   });
 
   it('reports Pi context usage without window when models.json is unavailable', () => {
@@ -1632,7 +1634,7 @@ describe('usage recovery checkpoints', () => {
     expect(getSessionUsageRecovery(query, snapshot(100), snapshot(200))).toBeNull();
   });
 
-  it('fails closed before recovery exceeds the shared transcript scan budget', () => {
+  it('returns only a proven prefix when recovery reaches the shared transcript scan budget', () => {
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
     const query = { cliId: 'codex' as const, sessionId: 'bot', cliSessionId: 'native' };
     const checkpoint = (input: number, timestamp: string) => JSON.stringify({ timestamp,
@@ -1655,9 +1657,11 @@ describe('usage recovery checkpoints', () => {
           ? { ...stat, size: MAX_USAGE_TRANSCRIPT_BYTES + 1 } as any
           : stat;
       });
-      // The small in-memory fixture would recover 50 if the scanner were allowed
-      // to run; the enlarged stat proves the byte guard fails before that work.
-      expect(getSessionUsageRecovery(query, snapshot(100), snapshot(150))).toBeNull();
+      // The enlarged stat forces a capped read. Only the complete checkpoint
+      // inside that window may be returned, and byte provenance stays internal.
+      const recovered = getSessionUsageRecovery(query, snapshot(100), snapshot(150));
+      expect(recovered?.map(point => point.usage.inputTokens)).toEqual([150]);
+      expect(JSON.stringify(recovered)).not.toContain('nativeOffset');
     } finally {
       vi.mocked(statSync).mockImplementation(defaultStat);
     }

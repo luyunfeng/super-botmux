@@ -84,6 +84,13 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 const mockGetSession = vi.fn(() => undefined as any);
+const evaluateVcMeetingManagedSendMock = vi.fn(() => ({ ok: true as const, kind: 'ordinary' as const }));
+vi.mock('../src/services/vc-meeting-send-policy.js', () => ({
+  evaluateVcMeetingManagedSend: (...args: any[]) => evaluateVcMeetingManagedSendMock(...args),
+}));
+vi.mock('../src/services/vc-meeting-delivery-store.js', () => ({
+  findVcMeetingDeliveryByKey: vi.fn(() => undefined),
+}));
 vi.mock('../src/services/session-store.js', () => ({
   getSession: (...args: any[]) => mockGetSession(...args),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -210,6 +217,52 @@ describe('buildNewTopicPrompt', () => {
     expect(routing).not.toContain('&amp;lt;');
   });
 
+  it('keeps cloud replies inline only for the frozen TMates launch', () => {
+    const options = { cliId: 'remote-runner' as const, larkAppId: 'app_test', chatId: 'oc_1' };
+    const opening = () => buildNewTopicPrompt(
+      'opening', SESSION_ID, options.cliId, undefined, undefined, undefined,
+      [{ name: 'other', displayName: 'Other Bot', openId: 'ou_other' }], undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined, options,
+    );
+    try {
+      mockGetSession.mockReturnValue({ cliLaunchSnapshot: { cliId: options.cliId, wrapperCli: 'botmux tmates-runner' } });
+      const first = opening();
+      const next = buildFollowUpContent('follow-up', SESSION_ID, options);
+      expect(first).toContain('opening');
+      expect(next).toContain('follow-up');
+      expect(first + next).not.toMatch(/botmux send|BOTMUX_NOTHING_TO_SEND|<botmux_reminder>|<botmux_lark_tool>/);
+      mockGetSession.mockReturnValue({
+        wrapperCli: 'botmux tmates-runner', cliLaunchSnapshot: { cliId: options.cliId, wrapperCli: null },
+      });
+      expect(opening()).toContain('botmux send');
+      expect(buildFollowUpContent('ordinary', SESSION_ID, options)).toContain('<botmux_reminder>');
+    } finally { mockGetSession.mockReset(); }
+  });
+
+  it.each([true, false])('does not direct a cloud agent to local files or whiteboard commands (solo=%s)', solo => {
+    const attachments = [{ type: 'file' as const, path: '/local-only/file.pdf', name: 'file.pdf' }];
+    const options = { cliId: 'remote-runner' as const, larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_test', solo };
+    try {
+      mockBotConfig.summaryMemory = true;
+      mockBotConfig.summaryMemoryPath = '/local-only/memory.md';
+      mockGetSession.mockReturnValue({ cliId: options.cliId, agentFrozen: true, wrapperCli: 'botmux tmates-runner' });
+      const first = buildNewTopicPrompt('opening', SESSION_ID, options.cliId, undefined, attachments,
+        undefined, undefined, undefined, undefined, 'zh', undefined, options);
+      const next = buildFollowUpContent('follow-up', SESSION_ID, { ...options, attachments });
+      expect(first + next).not.toMatch(/botmux whiteboard|\/local-only\//);
+      expect(first).toContain('opening');
+      expect(next).toContain('follow-up');
+      mockGetSession.mockReturnValue({ cliId: options.cliId, agentFrozen: true });
+      const ordinary = buildFollowUpContent('ordinary', SESSION_ID, { ...options, attachments });
+      expect(ordinary).toContain('/local-only/file.pdf');
+      expect(ordinary).toContain('botmux whiteboard');
+    } finally {
+      mockGetSession.mockReset();
+      delete mockBotConfig.summaryMemory;
+      delete mockBotConfig.summaryMemoryPath;
+    }
+  });
+
   it('adds the durable scheduling skill hint to a Remote Runner opening', () => {
     const output = buildNewTopicPrompt(
       '帮我继续修这个问题', SESSION_ID, 'remote-runner', undefined, undefined, undefined, undefined, undefined,
@@ -219,6 +272,7 @@ describe('buildNewTopicPrompt', () => {
     expect(output).toContain('<botmux_builtin_skills>');
     expect(output).toContain('botmux-schedule');
     expect(output).toContain('Remote Runner 临时环境');
+    expect(output).not.toContain('botmux send --attention');
     expect(output).toContain('必须使用持久化的 `botmux schedule`');
     expect(output).toContain('cron_create');
     expect(output).not.toContain('<botmux_schedule_policy>');
@@ -259,6 +313,110 @@ describe('buildNewTopicPrompt', () => {
     );
     expect(output).toBe('帮我定个提醒');
     expect(output).not.toContain('Remote Runner 临时环境');
+  });
+
+  describe('attention-send opening gates', () => {
+    const previousCoordinationMode = process.env.BOTMUX_COORDINATION_MODE;
+    afterEach(() => {
+      mockGetSession.mockReset();
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
+      if (previousCoordinationMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = previousCoordinationMode;
+    });
+
+    const opening = (opts: {
+      chatId?: string;
+      turnId?: string;
+      sessionBackendType?: 'remote-runner';
+    } = {}) => buildNewTopicPrompt(
+      '需要授权才能继续', SESSION_ID, 'codex', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', ...opts },
+    );
+
+    it('keeps the guidance in an ordinary session', () => {
+      expect(opening()).toContain('botmux send --attention');
+    });
+
+    it('drops it in durable primary while preserving ordinary send guidance', () => {
+      process.env.BOTMUX_COORDINATION_MODE = 'primary';
+      const output = opening();
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain("botmux send '消息内容'");
+    });
+
+    it('drops it for a Remote Runner backend even when the CLI id is different', () => {
+      expect(opening({ sessionBackendType: 'remote-runner' })).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for a document-comment sink', () => {
+      const output = opening({ chatId: 'doc:file-token' });
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain("botmux send '消息内容'");
+    });
+
+    it('drops it for a stamped VC receiver session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      expect(opening()).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for an exact VC origin turn without gating unrelated sessions', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingImTurnOrigins: { om_vc: {} } });
+      expect(opening({ turnId: 'om_vc' })).not.toContain('botmux send --attention');
+    });
+
+    it('drops launch-lived guidance when any document target is outstanding on a shared group session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      expect(opening({ turnId: 'om_other' })).not.toContain('botmux send --attention');
+    });
+
+    it.each(['zh', 'en'] as const)('adds an authoritative negative reminder only to unsupported follow-ups in %s', locale => {
+      const unsupported = buildFollowUpContent('需要人工授权', SESSION_ID, {
+        cliId: 'claude-code', locale, attentionSendSupported: false,
+      });
+      expect(unsupported).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, locale)}</botmux_reminder>`);
+      const ordinary = buildFollowUpContent('继续', SESSION_ID, { cliId: 'claude-code', locale });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, locale));
+    });
+
+    it('suppresses stale positive guidance on a live-stamped VC receiver follow-up only for a managed turn', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'listener_thread' } as any);
+      const output = buildFollowUpContent('会议追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_vc_live',
+      });
+      expect(output).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+      expect(output).toContain('会议追问');
+    });
+
+    it('does not forbid attention on an inactive receiver whose real policy is ordinary', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
+      const output = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_plain',
+      });
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
+
+    it('applies document suppression only to the exact document turn', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      const ordinary = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_other',
+      });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+      const document = buildFollowUpContent('文档追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_doc',
+      });
+      expect(document).toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
+
+    it('keeps the no-transport reminder instead of adding the attention-negative reminder', () => {
+      const output = buildFollowUpContent('program request', SESSION_ID, {
+        cliId: 'claude-code', chatId: 'http_wait_test',
+      });
+      expect(output).toContain(t('ai.followup.reminder_no_transport', undefined, 'zh'));
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
   });
 
   it('puts the Cursor background-task note inside <botmux_routing> for cursor only (#1504)', () => {

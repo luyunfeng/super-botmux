@@ -5,7 +5,7 @@ import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -16,7 +16,7 @@ let workerModules: ReturnType<typeof workerTestModules> | undefined;
 useWorkerTestModulesCleanup();
 beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 // Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
 // `bun test` (default --max-concurrency=20) finishes each batch before
@@ -47,8 +47,14 @@ const DRAFT_HOLD_MS = 4_000;
 type Step = { atMs: number; frame: string };
 
 interface Scenario {
+  customHome?: boolean;
   /** Frames by time since the fake CLI started. */
   steps: Step[];
+  /** Frame redrawn 300ms after each paste-submit's turn events, returning to
+   *  an empty composer. Defaults to the classic 0.166 READY frame; a test for
+   *  a newer layout passes that layout's ready frame so the follow-up write is
+   *  gated against the same layout instead of silently falling back. */
+  postSubmitFrame?: string;
   /** Frame drawn when a bare (non-paste) Enter arrives, then onCommandClear
    *  (default READY) after commandClearDelayMs (when set) or DRAFT_HOLD_MS. */
   onCommandEnter?: string;
@@ -93,7 +99,7 @@ async function withWorker(
   writeFileSync(fakeCli, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const codexDir = path.join(require('node:os').homedir(), '.codex');
+const codexDir = process.env.CODEX_HOME || path.join(require('node:os').homedir(), '.codex');
 fs.mkdirSync(path.join(codexDir, 'sessions'), {recursive:true});
 const sid = ${JSON.stringify(SID)};
 const rolloutFd = fs.openSync(path.join(codexDir, 'sessions', 'rollout-2026-09-14T00-00-00-' + sid + '.jsonl'), 'a');
@@ -115,7 +121,7 @@ process.stdin.on('data', b => {
     setTimeout(() => {
       fs.writeSync(rolloutFd, event('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: m[1] }] })
         + event('event_msg', { type: 'task_complete', turn_id: 'native-' + turn, last_agent_message: 'reply ' + turn }));
-      process.stdout.write(${JSON.stringify(READY)});
+      process.stdout.write(${JSON.stringify(scenario.postSubmitFrame ?? READY)});
     }, 300);
   }
   const onEnter = ${JSON.stringify(scenario.onCommandEnter ?? null)};
@@ -203,6 +209,7 @@ run(args);
       workingDir: dataDir, cliId: 'codex', cliPathOverride: fakeCli, backendType: 'tmux',
       prompt: 'first-prompt', turnId: 'om_first', larkAppId: 'app_test', larkAppSecret: 'secret',
       ...scenario.init,
+      ...(scenario.customHome ? { cliConfigDir: join(root, 'custom-codex') } : {}),
     } satisfies DaemonToWorker);
     await body({
       messages,
@@ -239,6 +246,20 @@ const activationAcked = (messages: WorkerToDaemon[], token: string) =>
 const tmuxVersions = [['modern tmux', false], ['legacy tmux', true]] as const;
 
 describe('Codex first-prompt input-box readiness', () => {
+  it.skipIf(!tmuxAvailable)('delivers the opening and follow-up once with the Codex 0.174 composer divider', async () => {
+    const divider = '─'.repeat(160);
+    const header = HEADER.replace('v0.166.0', 'v0.174.0');
+    const ready = `${header}  permissions: YOLO mode\r\n\r\n${divider}\r\n› Ask Codex to do anything\r\n${divider}\r\n  custom-model · /tmp/work\r\n  ← for agents · ? for shortcuts\x1b[7;3H`;
+    await withWorker({ steps: [0, 200, 500].map(atMs => ({ atMs, frame: ready })), postSubmitFrame: ready }, async h => {
+      await h.waitFor(() => committed(h.messages, 'om_first'), 15_000);
+      expect(pasted(h.input(), 'first-prompt')).toBe(1);
+      h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+      await h.waitFor(() => committed(h.messages, 'om_second'), 15_000);
+      expect(pasted(h.input(), 'follow-up')).toBe(1);
+      expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+    });
+  }, 45_000);
+
   concurrentBatch('batch 1: soft timeout delivers pre-pipe box', () => {
     for (const [label, legacyTmux] of tmuxVersions) {
       it.skipIf(!tmuxAvailable).concurrent(`${label}: delivers at the soft timeout when the input box was drawn before the output pipe attached`, async () => {
@@ -384,3 +405,15 @@ describe('Codex first-prompt input-box readiness', () => {
     });
   }, 60_000);
 });
+
+it.skipIf(!tmuxAvailable)('confirms first and follow-up inputs from an explicit Codex Home', async () => {
+  await withWorker({ customHome: true, steps: [0, 200, 500].map(atMs => ({ atMs, frame: READY })) }, async h => {
+    await h.waitFor(() => committed(h.messages, 'om_first'), 20_000);
+    expect(pasted(h.input(), 'first-prompt')).toBe(1);
+    h.send({ type: 'message', content: 'custom-home-follow-up', turnId: 'om_custom_followup' });
+    await h.waitFor(() => committed(h.messages, 'om_custom_followup'), 15_000);
+    expect(pasted(h.input(), 'custom-home-follow-up')).toBe(1);
+    expect(h.logs()).not.toContain('submit not confirmed');
+    expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+  });
+}, 45_000);

@@ -1,7 +1,8 @@
 import { mkdirSync, chmodSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { openDatabaseSyncOrThrow, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
+import { withChatSessionCreationFenceSync, withChatSessionCreationTransactionSync } from './chat-deletion-guard.js';
 import { isOutputJournalAppId } from './universal-output-handoff.js';
 import type { TurnResultBinding, TurnResult, TurnDeliveryReceipt } from './turn-result.js';
 import {
@@ -14,6 +15,18 @@ import {
 
 export class SessionContractConflict extends Error {
   constructor(readonly currentRevision: number) { super('session_contract_revision_conflict'); }
+}
+/** An empty legacy bookkeeping execution observed the same native user as an
+ * already admitted input. This is identity convergence, never task completion. */
+export interface ExecutionObservationAlias {
+  alias: ExecutionContract;
+  canonical: ExecutionRef;
+  runtime: RuntimeRef;
+  identity: RuntimeIdentity;
+  nativeUser: { uuid: string; timestampMs: number; transcriptOffset: number };
+  inputDigest: string;
+  transcriptPath: string;
+  transcriptFileIdentity: string;
 }
 interface PlannedExecutionContinuation extends RuntimeExecutionContinuation {
   target: RuntimeRef;
@@ -103,7 +116,7 @@ export class SessionContractStore {
   }
   private set db(value: DatabaseSyncLike) { this.connection = value; }
   private transactionDepth = 0;
-  constructor(dataDir: string, readonly appId: string) {
+  constructor(private readonly dataDir: string, readonly appId: string) {
     sessionKey({ appId, sessionId: 'check' });
     const dir = join(dataDir, 'session-stores', appId); mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.filename = join(dir, 'sessions.db');
@@ -187,11 +200,13 @@ export class SessionContractStore {
   }
   private transaction<T>(work: () => T): T {
     if (this.transactionDepth) return work();
-    this.db.exec('BEGIN IMMEDIATE');
-    this.transactionDepth++;
-    try { const result = work(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.transactionDepth--; }
+    return withChatSessionCreationTransactionSync(() => {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.transactionDepth++;
+      try { const result = work(); this.db.exec('COMMIT'); return result; }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.transactionDepth--; }
+    });
   }
   read(ref: ContractSessionRef): SessionContract | undefined {
     const row = this.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(sessionKey(ref)) as { value: string; revision: number } | undefined;
@@ -213,6 +228,13 @@ export class SessionContractStore {
     return row ? JSON.parse(row.value) as T : undefined;
   }
   runtime(ref: ContractSessionRef, runtimeId?: string): RuntimeContract | undefined { return this.entity(ref, 'runtime', runtimeId ?? this.read(ref)?.activeRuntime?.runtimeId); }
+  /** Immutable binding evidence survives same-process runtime reuse, which
+   * updates the current entity's worker to the successor generation. */
+  runtimeBindingHistory(ref: ContractSessionRef, generation: number): RuntimeContract[] {
+    return (this.db.prepare("SELECT value FROM events WHERE session_key=? AND type='runtime_bound'").all(sessionKey(ref)) as Array<{ value: string }>)
+      .map(row => (JSON.parse(row.value) as Extract<ContractEvent, { type: 'runtime_bound' }>).runtime)
+      .filter(runtime => runtime.worker.generation === generation);
+  }
   physicalRuntimes(ref: ContractSessionRef, origin: RuntimeRef): RuntimeContract[] {
     const source = this.runtime(ref, origin.runtimeId);
     if (!source?.identity) return [];
@@ -243,6 +265,42 @@ export class SessionContractStore {
     });
   }
   execution(ref: ContractSessionRef, executionId: string): ExecutionContract | undefined { return this.entity(ref, 'execution', executionId); }
+  executionObservationAliases(ref: ContractSessionRef): ExecutionObservationAlias[] {
+    return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution_observation_alias'").all(sessionKey(ref)) as Array<{ value: string }>)
+      .map(row => JSON.parse(row.value) as ExecutionObservationAlias);
+  }
+  /** Preserve the complete old record and explicit canonical proof atomically.
+   * An execution with any independent runtime/result/cancel fact is ineligible. */
+  convergeExecutionObservationAlias(ref: ContractSessionRef, proof: ExecutionObservationAlias): void {
+    this.transaction(() => {
+      const state = this.read(ref);
+      const archived = this.entity<ExecutionObservationAlias>(ref, 'execution_observation_alias', proof.alias.ref.executionId);
+      if (archived) {
+        if (JSON.stringify(archived) !== JSON.stringify(proof)) throw new Error('execution_observation_alias_conflict');
+        return;
+      }
+      if (this.executionObservationAliases(ref).some(value => sameExecution(value.canonical, proof.canonical)
+        || value.nativeUser.uuid === proof.nativeUser.uuid)) throw new Error('execution_observation_alias_ambiguous');
+      const alias = this.execution(ref, proof.alias.ref.executionId);
+      const canonical = this.execution(ref, proof.canonical.executionId);
+      const original = this.runtime(ref, proof.runtime.runtimeId);
+      if (!state || state.lifecycle !== 'active' || state.activeOperationId || !alias || !canonical
+        || JSON.stringify(alias) !== JSON.stringify(proof.alias) || alias.phase !== 'queued' || alias.revision !== 0
+        || alias.runtime || alias.terminal || alias.output || alias.deliveries.length || alias.cancelRequested
+        || alias.ref.turnId !== `local-${proof.nativeUser.uuid}` || alias.ref.dispatchAttempt !== canonical.ref.dispatchAttempt
+        || !sameExecution(canonical.ref, proof.canonical) || canonical.ref.turnId.startsWith('local-')
+        || !original || !sameRuntime(original.ref, proof.runtime) || !reusableRuntimeIdentity(original.identity, proof.identity)
+        || !canonical.runtime || (!sameRuntime(canonical.runtime, proof.runtime)
+          && !this.executionReattachedFrom(ref, canonical.ref, proof.runtime, canonical.runtime))
+        || !Number.isFinite(proof.nativeUser.timestampMs) || !Number.isSafeInteger(proof.nativeUser.transcriptOffset)
+        || proof.nativeUser.transcriptOffset < 0 || !/^[a-f0-9]{64}$/.test(proof.inputDigest)) {
+        throw new Error('execution_observation_alias_unproven');
+      }
+      this.saveVersionedEntity(ref, 'execution_observation_alias', alias.ref.executionId, 'canonical', proof);
+      this.db.prepare("DELETE FROM entities WHERE session_key=? AND kind='execution' AND id=?")
+        .run(sessionKey(ref), alias.ref.executionId);
+    });
+  }
   operation(ref: ContractSessionRef, operationId?: string): ControlOperation | undefined { return this.entity(ref, 'operation', operationId ?? this.read(ref)?.activeOperationId); }
   latestCancel(ref: ContractSessionRef, executionId: string): ControlOperation | undefined {
     return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='operation'").all(sessionKey(ref)) as Array<{ value: string }>)
@@ -274,11 +332,16 @@ export class SessionContractStore {
   resultDelivery(ref: ContractSessionRef, turnId: string, dispatchAttempt?: number): { output: TurnResult['output']; receipt: TurnDeliveryReceipt } | undefined {
     return this.entity(ref, 'result_delivery', JSON.stringify([turnId, dispatchAttempt ?? null]));
   }
+  executionsForTurn(ref: ContractSessionRef, turnId: string): ExecutionContract[] {
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution' AND json_extract(value,'$.ref.turnId')=?")
+      .all(sessionKey(ref), turnId) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as ExecutionContract);
+  }
   executions(ref: ContractSessionRef, turnId?: string, dispatchAttempt?: number): ExecutionContract[] {
-    const rows = (turnId === undefined
-      ? this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution'").all(sessionKey(ref))
-      : this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution' AND json_extract(value,'$.ref.turnId')=?").all(sessionKey(ref), turnId)) as Array<{ value: string }>;
-    return rows.map(row => JSON.parse(row.value) as ExecutionContract).filter(value => !turnId || (value.ref.turnId === turnId && value.ref.dispatchAttempt === dispatchAttempt));
+    if (turnId !== undefined) return this.executionsForTurn(ref, turnId).filter(value => value.ref.dispatchAttempt === dispatchAttempt);
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution'")
+      .all(sessionKey(ref)) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as ExecutionContract);
   }
   pendingOperations(ref: ContractSessionRef): ControlOperation[] {
     return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='operation' AND phase IN ('planned','applying','uncertain')").all(sessionKey(ref)) as Array<{ value: string }>).map(row => JSON.parse(row.value));
@@ -309,11 +372,19 @@ export class SessionContractStore {
     const hit = this.db.prepare('SELECT row FROM sessions WHERE session_id=?').get(ref.sessionId) as { row: string } | undefined;
     if (!hit) return;
     const row = JSON.parse(hit.row);
+    const wasActive = row.status === 'active';
     row.sessionContractRevision = state.revision;
     row.sessionLifecycle = state.lifecycle;
     row.status = state.lifecycle === 'closed' ? 'closed' : 'active';
     if (row.status === 'closed') row.closedAt ??= new Date().toISOString();
-    this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    const write = () => {
+      this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    };
+    if (row.status === 'active' && !wasActive) {
+      withChatSessionCreationFenceSync(this.dataDir, row.chatId, sqliteTransactionIsOpen(this.db), write);
+      return;
+    }
+    write();
   }
   apply(ref: ContractSessionRef, event: ContractEvent, eventId: string = randomUUID(), expectedRevision?: number): ContractTransition {
     return this.transaction(() => this.applyInside(ref, event, eventId, expectedRevision));
@@ -785,6 +856,8 @@ export class SessionContractStore {
     return this.transaction(() => {
       const session = this.read(ref); if (!session) throw new Error('contract_session_missing');
       const executionId = createHash('sha256').update(JSON.stringify([ref, admissionId ?? turnId, dispatchAttempt ?? null])).digest('hex');
+      if (this.executionObservationAliases(ref).some(value => value.alias.ref.turnId === turnId
+        && value.alias.ref.dispatchAttempt === dispatchAttempt)) throw new Error('execution_is_observation_alias');
       const existing = this.execution(ref, executionId); if (existing) return existing;
       const execution: ExecutionContract = { ref: { executionId, turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) }, phase: 'queued', deliveries: [], cancelRequested: false, revision: 0 };
       const result = this.applyInside(ref, { type: 'execution_admitted', execution }, `admission:${executionId}`);

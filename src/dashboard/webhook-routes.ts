@@ -1,3 +1,6 @@
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
+import { explicitTemplate, type ConnectorAgent } from '../core/agent-template-selector.js';
+import { getJsonPathValue } from '../services/webhook-lifecycle-extractors.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
@@ -5,7 +8,7 @@ import { getWebhookSecret } from '../services/webhook-key.js';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { hasTriggerIdentityClaim } from '../services/trigger-types.js';
 import { isPlatformTunnelPeer } from '../platform/tunnel-peers.js';
-import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, verifyWebhookUserProof } from '../platform/webhook-user.js';
+import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, webhookChatScopeHeader, type VerifiedWebhookUser, verifyWebhookUserProof } from '../platform/webhook-user.js';
 import {
   appendTriggerLog,
   pruneTriggerLogsByConnectorRetention,
@@ -19,6 +22,7 @@ import {
   settleWebhookIdempotency,
   type WebhookIdempotencyDecision,
 } from '../services/webhook-idempotency.js';
+import type { DurableWebhookIdempotencyCoordinator } from '../services/durable-webhook-idempotency.js';
 import {
   renderConnectorTopicTemplate,
   type ResolveConnectorMentionIdentities,
@@ -71,6 +75,7 @@ export type WebhookRouteDeps = TriggerApiDeps & {
     args: { dedupKey: string; groupName: string },
   ) => Promise<{ chatId: string; creatorLarkAppId?: string }>;
   resolveMentionIdentities?: ResolveConnectorMentionIdentities;
+  durableIdempotency?: DurableWebhookIdempotencyCoordinator;
 };
 
 function headerValue(req: IncomingMessage, name: string): string | undefined {
@@ -554,6 +559,7 @@ async function handleWebhookRouteImpl(
   // the audit log or a connector's prompt header allowlist.
   delete req.headers[webhookAssertionHeader];
   delete req.headers[webhookCredentialProofHeader];
+  delete req.headers[webhookChatScopeHeader];
   const optIn = req.method === 'POST' && req.headers['x-botmux-webhook-user-auth'] === 'v1';
   if (((userRoute || optIn) && req.headers['rpc-persist-jwt-token'] !== undefined)
     || (!userRoute && assertion !== undefined)) {
@@ -734,7 +740,7 @@ async function handleWebhookRouteImpl(
   }
 
   const responseOptions = parseTriggerResponseOptions(req, url);
-  let webhookUser: { email: string; credentialProof?: string } | undefined;
+  let webhookUser: VerifiedWebhookUser | undefined;
   if (userRoute && target) {
     const person = verifyWebhookUserProof(assertion, target, req.headers, rawBody);
     if (!person) {
@@ -749,7 +755,9 @@ async function handleWebhookRouteImpl(
       fail(400, 'bad_request', 'user webhooks require a turn in an existing chat');
       return true;
     }
-    webhookUser = { email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
+    webhookUser = {
+      chatScope: connector.target.mode === 'fixed' ? [connector.target.chatId!] : [...(connector.target.allowChats ?? [])],
+      email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
   }
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──
@@ -784,7 +792,8 @@ async function handleWebhookRouteImpl(
   const durableKey = durableAsync
     ? `whapi:${createHash('sha256').update(JSON.stringify([connector.id, idempotencyKey])).digest('hex')}`
     : undefined;
-  let idempotency: WebhookIdempotencyDecision = { kind: 'disabled' };
+  let idempotency: WebhookIdempotencyDecision | { kind: 'first'; key: string; reservationToken: string } = { kind: 'disabled' };
+  let settleIdempotency: ((triggerId: string | undefined) => Promise<void>) | undefined;
   const suppressDuplicate = (key: string, firstTriggerId?: string): true => {
     // 200 + action:'ignored', never 4xx: an at-least-once sender treats a non-2xx
     // as "not delivered" and keeps retrying, so answering an already-handled
@@ -804,31 +813,66 @@ async function handleWebhookRouteImpl(
     // the event), so we join it and re-inspect. The loop is bounded because each
     // pass either returns, becomes `first`, or the owner reservation's deadline
     // has passed and the slot is reclaimed.
-    for (;;) {
-      idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
-      if (idempotency.kind !== 'in_flight') break;
-      // Tie the wait to THIS request's lifetime: if our client hangs up we stop
-      // holding a resolver on the owner's entry. This cancels only our own waiter —
-      // the owner reservation is untouched.
-      const waitAbort = new AbortController();
-      const onClose = () => waitAbort.abort();
-      res.once('close', onClose);
-      let outcome;
-      try {
-        outcome = await idempotency.join(waitAbort.signal);
-      } finally {
-        res.removeListener('close', onClose);
+    const waitAbort = new AbortController();
+    const onClose = () => waitAbort.abort();
+    res.once('close', onClose);
+    try {
+      for (;;) {
+        if (waitAbort.signal.aborted) return true;
+        let usedDurable = false;
+        if (deps.durableIdempotency) {
+          try {
+            idempotency = await deps.durableIdempotency.inspect(connector.id, idempotencyKey, rawBody, webhookUser?.email);
+            usedDurable = true;
+          } catch (err) {
+            if (waitAbort.signal.aborted) return true;
+            logger.warn(
+              `[webhook] durable idempotency inspect failed for ${connector.id}; falling back to local memory: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
+          }
+        } else {
+          idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
+        }
+        // A close can arrive while an uncancellable store inspect is in flight.
+        // Keep the same signal across the whole loop, not just each join call.
+        if (waitAbort.signal.aborted) return true;
+        if (idempotency.kind !== 'in_flight') {
+          if (idempotency.kind === 'first') {
+            if (usedDurable && 'reservationToken' in idempotency) {
+              const durableCoord = deps.durableIdempotency!;
+              const reservedKey = idempotency.key;
+              const reservedToken = idempotency.reservationToken;
+              settleIdempotency = (tid) => durableCoord.settle(connector.id, reservedKey, reservedToken, tid);
+            } else if ('token' in idempotency) {
+              const reservedKey = idempotency.key;
+              const reservedToken = idempotency.token;
+              settleIdempotency = async (tid) => {
+                settleWebhookIdempotency(connector.id, reservedKey, reservedToken, tid);
+              };
+            }
+          }
+          break;
+        }
+        // This cancels only our own waiter — the owner reservation is untouched.
+        const outcome = await idempotency.join(waitAbort.signal);
+        if (outcome.kind === 'ran') return suppressDuplicate(idempotency.key, outcome.triggerId);
+        if (outcome.kind === 'overloaded') {
+          fail(503, 'trigger_failed', 'too many concurrent duplicate deliveries for this idempotency key; retry shortly');
+          return true;
+        }
+        if (outcome.kind === 'aborted') {
+          // Our client is gone. Stop here: re-inspecting could make a disconnected
+          // request become the new owner and dispatch, which is the opposite of
+          // cancelling. Nothing was reserved by us, so there is nothing to release.
+          return true;
+        }
+        // 'released' — the first delivery failed or its slot was reclaimed, so the
+        // event did NOT run. Re-inspect rather than dispatching straight away:
+        // several waiters can wake together and only one may take over as `first`.
       }
-      if (outcome.kind === 'ran') return suppressDuplicate(idempotency.key, outcome.triggerId);
-      if (outcome.kind === 'aborted') {
-        // Our client is gone. Stop here: re-inspecting could make a disconnected
-        // request become the new owner and dispatch, which is the opposite of
-        // cancelling. Nothing was reserved by us, so there is nothing to release.
-        return true;
-      }
-      // 'released' — the first delivery failed or its slot was reclaimed, so the
-      // event did NOT run. Re-inspect rather than dispatching straight away:
-      // several waiters can wake together and only one may take over as `first`.
+    } finally {
+      res.removeListener('close', onClose);
     }
     if (idempotency.kind === 'overloaded') {
       // Too many duplicates of this same event are already parked. Answer a
@@ -847,13 +891,32 @@ async function handleWebhookRouteImpl(
         `[webhook] connector ${connector.id} reused idempotency key ${idempotency.key} with a different body; dispatching anyway (key is not a reliable unique id)`,
       );
     }
-    if (idempotency.kind === 'first') {
+    if (idempotency.kind === 'first' && settleIdempotency) {
       // `inspect` RESERVED the key for this request. Hand the release duty to the
       // wrapper's `finally` (see ReservationGuard): it must outlive every early
       // return, throw, AND a client hang-up, because the handler can be parked on
       // a pre-effect await and later resume into real side effects.
-      const reserved = idempotency;
-      guard.release = () => settleWebhookIdempotency(connector.id, reserved.key, reserved.token, undefined);
+      const releaseFn = settleIdempotency;
+      guard.release = () => {
+        void releaseFn(undefined).catch(err => {
+          logger.warn(`[webhook] idempotency release failed for ${connector.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      };
+    }
+  }
+
+  let connectorAgent: ConnectorAgent | undefined = connector.target.agent;
+  if (connector.target.agentAliases?.length) {
+    const alias = getJsonPathValue(parsed.payload, connector.target.agentAliasPath ?? 'botmux.agent');
+    if (alias !== undefined) {
+      try { connectorAgent = explicitTemplate(connector.target.agentAliases, alias); }
+      catch {
+        if (!durableKey) {
+          fail(400, 'bad_request', 'Unknown Agent alias for this connector');
+          return true;
+        }
+        connectorAgent = { kind: 'template-replay-only' };
+      }
     }
   }
 
@@ -878,24 +941,25 @@ async function handleWebhookRouteImpl(
     try {
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
-      const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser);
-      if (idempotency.kind === 'first') {
+      const result = deps.peerRouter && !durableKey
+        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, logContext: auditMeta() })
+        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent);
+      if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
-        settleWebhookIdempotency(
-          connector.id,
-          idempotency.key,
-          idempotency.token,
+        await settleIdempotency(
           dispatchDidRun(result.body) ? (result.body.triggerId ?? newTriggerId()) : undefined,
-        );
+        ).catch(err => {
+          logger.warn(`[webhook] idempotency settle failed for ${connector.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
       }
       return result;
     } catch (err) {
       // An unexpected throw is commit-unknown; stay fail-open (release) so the
       // event is not permanently swallowed. The guard's finally would do this
       // anyway — doing it here keeps the intent explicit.
-      if (idempotency.kind === 'first') {
+      if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
-        settleWebhookIdempotency(connector.id, idempotency.key, idempotency.token, undefined);
+        await settleIdempotency(undefined).catch(() => undefined);
       }
       throw err;
     }
@@ -1013,6 +1077,16 @@ async function handleWebhookRouteImpl(
       dedupKey = value;
     }
 
+    const validNewGroupTemplate = () => {
+      if (connectorAgent?.kind !== 'explicit-template') return true;
+      try {
+        validateEntryAgent({ kind: 'template', agentId: connectorAgent.agentId });
+        return true;
+      } catch (error) {
+        fail(400, 'bad_request', String(error));
+        return false;
+      }
+    };
     if (dedupPath) {
       // Extraction above either returned or assigned this value. Keep the
       // narrowed alias local to the lifecycle branch so every side-effecting
@@ -1030,6 +1104,10 @@ async function handleWebhookRouteImpl(
         action = 'reuse';
         chatId = begun.record.chatId;
       } else {
+        if (!validNewGroupTemplate()) {
+          await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
+          return true;
+        }
         if (!deps.createLifecycleGroup) {
           await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
           fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
@@ -1065,6 +1143,7 @@ async function handleWebhookRouteImpl(
     } else {
       // No dedup: a brand-new group per event (the group name uses the requestId
       // for uniqueness). No lifecycle store record is kept — nothing to reuse.
+      if (!validNewGroupTemplate()) return true;
       if (!deps.createLifecycleGroup) {
         fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
         return true;

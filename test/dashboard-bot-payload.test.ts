@@ -7,6 +7,27 @@ import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallF
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('keeps saved document delivery choices in online and offline rows, defaulting missing or malformed values off', () => {
+    for (const [saved, expected] of [[true, true], [false, false], [undefined, false], ['true', false], [null, false]]) {
+      const raw = { larkBotDocumentDelivery: saved };
+      expect(botDefaultsPayload({ larkAppId: 'app' }, raw).larkBotDocumentDelivery).toBe(expected);
+      expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).larkBotDocumentDelivery).toBe(expected);
+    }
+  });
+  it('preserves silent worktree notices in online and offline settings, with notices enabled by default', () => {
+    for (const raw of [{}, { defaultWorkingDirAutoWorktreeNotify: true }, { defaultWorkingDirAutoWorktreeNotify: false }]) {
+      const expected = raw.defaultWorkingDirAutoWorktreeNotify !== false;
+      expect(botDefaultsPayload({ larkAppId: 'app' }, raw).defaultWorkingDirAutoWorktreeNotify).toBe(expected);
+      expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).defaultWorkingDirAutoWorktreeNotify).toBe(expected);
+    }
+  });
+  it('preserves whether visibility writes are pending, with unknown status for older daemons', () => {
+    const bot = { larkAppId: 'visibility-payload' };
+    for (const pending of [true, false]) {
+      expect(botDefaultsPayload(bot, { cardVisibilityWritePending: pending }).cardVisibilityWritePending).toBe(pending);
+    }
+    expect(botDefaultsPayload(bot, {}).cardVisibilityWritePending).toBeUndefined();
+  });
   it('exposes whether command triggers and blocked users are customized without their contents', () => {
     const bot = { larkAppId: 'demo-bot' };
     const row = botDefaultsPayload(bot, { commandTriggersConfigured: true, blockedUsersConfigured: true,
@@ -21,6 +42,18 @@ describe('dashboard bot payload helpers', () => {
     }).toEqual({ commandTriggersConfigured: undefined, blockedUsersConfigured: undefined });
     expect(botDefaultsPayload(bot, { commandTriggersConfigured: false, blockedUsersConfigured: false }))
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
+  });
+
+  it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
+    const bot = { larkAppId: 'app' };
+    const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));
+    const legacy = wire(botDefaultsPayload(bot, { disableStreamingCard: true }));
+    expect(legacy).not.toHaveProperty('receivedReactionEmoji');
+    expect(legacy).not.toHaveProperty('doneReactionEmoji');
+    expect(wire(botDefaultsPayload(bot, { receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' })))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+    expect(wire(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig({ doneReactionEmoji: 'THANKS' }))))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
   });
 
   it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
@@ -134,7 +167,7 @@ describe('dashboard bot payload helpers', () => {
       'maxLiveWorkers', 'idleSuspendMinutes', 'logicalSessionCount', 'residentSessionCount', 'dormantSessionCount',
       'nativeSubagentRuntime',
       'sessionOwnerReminder',
-      'startupCommands', 'customPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
+      'startupCommands', 'customPassthroughCommands', 'disabledPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
       'riff', 'skills', 'herdr', 'taskRouting',
     ];
     expect(Object.keys(row)).toEqual(expect.arrayContaining(editableFields));
@@ -192,6 +225,35 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {})).toMatchObject({ herdr: null });
     expect(botDefaultsPayload({ larkAppId: 'app' }, { herdr: null })).toMatchObject({ herdr: null });
     expect(botDefaultsPayload({ larkAppId: 'app' }, { herdr: ['split'] })).toMatchObject({ herdr: null });
+  });
+
+  it('carries the saved herdr block through offline sparse recovery, normalized like the daemon projection', () => {
+    // #4994：daemon 离线时 /api/bots 的恢复行只从 bots.json 取 sparse overrides；
+    // 漏 herdr 会让离线行把已保存放置显示成空草稿。
+    const rawHerdr = {
+      sessionName: '  default  ',
+      placement: 'split',
+      workspace: 'ws-1',
+      tab: '3',
+      splitDirection: 'right',
+      chatTypes: ['group', 'group', 'bogus'],
+      unknownField: 'dropped',
+    };
+    const overrides = sparseOverridesFromRawBotConfig({ herdr: rawHerdr });
+    expect(overrides.herdr).toEqual({
+      sessionName: 'default',
+      placement: 'split',
+      workspace: 'ws-1',
+      tab: '3',
+      splitDirection: 'right',
+      chatTypes: ['group'],
+    });
+    expect(botDefaultsPayload({ larkAppId: 'app' }, overrides).herdr).toEqual(overrides.herdr);
+    // 缺省 / 空对象 / null / 非对象手改值都回 null，与在线缺省形状一致。
+    expect(sparseOverridesFromRawBotConfig({}).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: {} }).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: null }).herdr).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ herdr: 'split' }).herdr).toBeNull();
   });
 
   it('round-trips the task-routing profile for the participation switch and drops malformed edits', () => {
@@ -413,22 +475,27 @@ describe('dashboard bot payload helpers', () => {
     // 上游 IPC 给的是 space-joined 字符串 → 原样带出供 Dashboard 输入框回填。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     })).toMatchObject({
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     });
     // 缺省（未配置）→ 空串，输入框显示 placeholder，不会渲染成 undefined。
     expect(botDefaultsPayload(daemon, {})).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
     // 非字符串（异常上游）→ 兜底空串，绝不把对象/数组塞进输入框。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: ['/goal'] as any,
+      disabledPassthroughCommands: ['/usage'] as any,
       canTalkDaemonCommands: 42 as any,
     })).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
   });
@@ -522,6 +589,11 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
+      .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))
+      .toMatchObject({ usageSupported: false, usageQuotaSupported: true });
+    expect(botDefaultsPayload(daemon, { usageSupported: true }).usageQuotaSupported).toBeUndefined();
   });
 
   it('projects sandboxPaths three tiers, defaulting to null when absent or malformed', () => {

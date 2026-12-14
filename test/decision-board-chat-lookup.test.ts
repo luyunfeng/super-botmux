@@ -184,11 +184,29 @@ describe('board-chat-probes', () => {
   it('管家之后只试同品牌、有凭据、同 owner 的其他 bot，按 bots.json 顺序去重', () => {
     const picked = siblingChatProbeConfigs({ larkAppId: 'cli_steward' }, [
       cfg('cli_steward'), cfg('cli_a'), cfg('cli_lark', { brand: 'lark' }), cfg('cli_core', { apiOnly: true }),
-      cfg('cli_nosecret', { larkAppSecret: '' }), cfg('cli_b', { brand: 'feishu' }), cfg('cli_a'), cfg('cli_others'),
+      cfg('cli_nosecret', { larkAppSecret: '' }),
+      cfg('cli_keyless', { larkAppSecret: '', clientAssertion: { command: 'printf', args: ['assertion-token'] } }),
+      cfg('cli_b', { brand: 'feishu' }), cfg('cli_a'), cfg('cli_others'),
     ], c => c.larkAppId !== 'cli_others');
-    expect(picked.map(c => c.larkAppId)).toEqual(['cli_a', 'cli_b']);
+    expect(picked.map(c => c.larkAppId)).toEqual(['cli_a', 'cli_keyless', 'cli_b']);
     expect(siblingChatProbeConfigs({ larkAppId: 'cli_steward', brand: 'lark' }, [cfg('cli_a'), cfg('cli_lark', { brand: 'lark' })], anyOwner)
       .map(c => c.larkAppId)).toEqual(['cli_lark']);
+  });
+
+  it('允许有独立 credentialRef 的 hosted Bot 参与同 owner 看板探测', () => {
+    const picked = siblingChatProbeConfigs({ larkAppId: 'cli_steward' }, [
+      cfg('cli_hosted', {
+        larkAppSecret: '',
+        larkTransport: {
+          mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: '/private/hosted.json',
+        },
+      }),
+      cfg('cli_hosted_missing', {
+        larkAppSecret: '',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+      }),
+    ], anyOwner);
+    expect(picked.map(c => c.larkAppId)).toEqual(['cli_hosted']);
   });
 
   it('同 owner：对方发布的管理员是精确快照、非空，且都在管家的管理员里；任何一边判不出来都不算', () => {
@@ -241,6 +259,11 @@ describe('board-chat-probes', () => {
     configs = [cfg('cli_steward'), cfg('cli_a', { larkAppSecret: 'rotated' })];
     await probes()[1]!.fetchChat('oc_3', new AbortController().signal);
     expect(created).toEqual(['cli_a:secret-cli_a', 'cli_a:rotated']);
+    configs = [cfg('cli_steward'), cfg('cli_a', { larkAppSecret: 'rotated', clientAssertion: { command: 'printf', args: ['one'] } })];
+    await probes()[1]!.fetchChat('oc_4', new AbortController().signal);
+    configs = [cfg('cli_steward'), cfg('cli_a', { larkAppSecret: 'rotated', clientAssertion: { command: 'printf', args: ['two'] } })];
+    await probes()[1]!.fetchChat('oc_5', new AbortController().signal);
+    expect(created).toEqual(['cli_a:secret-cli_a', 'cli_a:rotated', 'cli_a:rotated', 'cli_a:rotated']);
     broken = true;
     list = probes();
     expect(list.map(p => p.appId)).toEqual(['cli_steward']);

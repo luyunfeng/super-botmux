@@ -52,7 +52,7 @@ describe('AtomCode CLI adapter', () => {
       env: { ATOMCODE_HOME: dataDir },
     });
 
-    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe(realpathSync('/bin/true'));
+    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe('/bin/true');
     expect(args[args.indexOf('--data-dir') + 1]).toBe(realpathSync(dataDir));
     expect(args[args.indexOf('--cwd') + 1]).toBe(dir);
     expect(args[args.indexOf('--native-session-id') + 1]).toBe('acp-uuid-1');
@@ -128,6 +128,47 @@ describe('AtomCode CLI adapter', () => {
     const canonical = realpathSync(join(realHome, '.atomcode'));
     expect(args[args.indexOf('--data-dir') + 1]).toBe(canonical);
     expect(adapter.authPaths).toEqual([canonical]);
+  });
+
+  it('omits unresolved bare binary names from sandboxExtraExecPaths to avoid leaking process.cwd()', () => {
+    const adapter = createAtomcodeAdapter('nonexistent-atomcode-bin-never-found-xyz');
+    expect(adapter.sandboxExtraExecPaths?.()).toEqual([]);
+
+    const absAdapter = createAtomcodeAdapter('/bin/true');
+    expect(absAdapter.sandboxExtraExecPaths?.()).toEqual(['/bin/true']);
+  });
+
+  it('refuses a symlinked or non-directory ATOMCODE_HOME leaf in buildArgs', () => {
+    const dir = makeTempDir();
+    const victimDir = join(dir, 'victim-dir');
+    mkdirSync(victimDir, { recursive: true });
+    const liveLink = join(dir, 'live-link-atomcode');
+    symlinkSync(victimDir, liveLink);
+
+    const adapter = createAtomcodeAdapter('/bin/true');
+    for (const candidate of [liveLink, `${liveLink}/`]) {
+      expect(() => adapter.buildArgs({
+        sessionId: 'sess-symlink-leaf',
+        resume: false,
+        env: { ATOMCODE_HOME: candidate },
+      })).toThrow('atomcode_data_dir_symlink_refused');
+    }
+
+    const danglingLink = join(dir, 'dangling-link-atomcode');
+    symlinkSync(join(dir, 'missing-target'), danglingLink);
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-dangling-leaf',
+      resume: false,
+      env: { ATOMCODE_HOME: danglingLink },
+    })).toThrow('atomcode_data_dir_symlink_refused');
+
+    const regularFile = join(dir, 'not-a-dir');
+    writeFileSync(regularFile, 'plain file\n');
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-file-leaf',
+      resume: false,
+      env: { ATOMCODE_HOME: regularFile },
+    })).toThrow('invalid_atomcode_data_dir');
   });
 
   it('rejects session fork on resume', () => {
@@ -222,8 +263,66 @@ context_window = 512000
     const adapter = createAtomcodeAdapter(linkBin);
     expect(adapter.resolvedBin).toBe(process.execPath);
     const cmd = adapter.versionCommand?.();
-    expect(cmd).toEqual({ bin: realpathSync(fakeBin), args: ['--version'] });
+    expect(cmd).toEqual({ bin: linkBin, args: ['--version'] });
     const raw = execFileSync(cmd!.bin, cmd!.args, { encoding: 'utf8', timeout: 5_000 }).trim();
     expect(raw.replace(/^[^0-9]*/, '')).toBe('5.2.9 (test-build)');
+  });
+
+  it('resolves effective skillsDir per spawn env and guards zero-prompt against global botmux skills', () => {
+    const dir = makeTempDir();
+    const ambientDirty = join(dir, 'ambient-dirty');
+    const cleanHome = join(dir, 'clean-home');
+    const explicitDirty = join(dir, 'explicit-dirty');
+    mkdirSync(join(ambientDirty, 'skills', 'botmux-send'), { recursive: true });
+    writeFileSync(join(ambientDirty, 'skills', 'botmux-send', 'SKILL.md'), '# botmux-send\n');
+    mkdirSync(join(explicitDirty, 'skills', 'botmux-send'), { recursive: true });
+    writeFileSync(join(explicitDirty, 'skills', 'botmux-send', 'SKILL.md'), '# botmux-send\n');
+    vi.stubEnv('ATOMCODE_HOME', ambientDirty);
+
+    const adapter = createAtomcodeAdapter('/bin/true');
+    // Isolated ATOMCODE_HOME bypasses a dirty ambient home.
+    expect(adapter.resolveSkillsDir?.({ env: { ATOMCODE_HOME: cleanHome } })).toBe(join(cleanHome, 'skills'));
+    const cleanArgs = adapter.buildArgs({
+      sessionId: 'sess-zero-clean',
+      resume: false,
+      promptInjection: 'none',
+      env: { ATOMCODE_HOME: cleanHome },
+    });
+    expect(cleanArgs[cleanArgs.indexOf('--data-dir') + 1]).toBe(realpathSync(cleanHome));
+
+    // Contaminated explicit ATOMCODE_HOME is refused even if ambient is clean.
+    vi.stubEnv('ATOMCODE_HOME', cleanHome);
+    expect(adapter.resolveSkillsDir?.({ env: { ATOMCODE_HOME: explicitDirty } })).toBe(join(explicitDirty, 'skills'));
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-zero-dirty',
+      resume: false,
+      promptInjection: 'none',
+      env: { ATOMCODE_HOME: explicitDirty },
+    })).toThrow(/零注入无法使用全局 botmux 技能目录/);
+
+    // envUnset removes a dirty ambient ATOMCODE_HOME and falls back to clean HOME/.atomcode.
+    const cleanUserHome = join(dir, 'user-home');
+    vi.stubEnv('HOME', cleanUserHome);
+    vi.stubEnv('ATOMCODE_HOME', ambientDirty);
+    expect(adapter.resolveSkillsDir?.({ envUnset: ['ATOMCODE_HOME'] }))
+      .toBe(join(cleanUserHome, '.atomcode', 'skills'));
+    expect(() => adapter.buildArgs({
+      sessionId: 'sess-zero-unset',
+      resume: false,
+      promptInjection: 'none',
+      envUnset: ['ATOMCODE_HOME'],
+    })).not.toThrow();
+
+    // baseEnv (e.g. strict envPolicy) drops ambient ATOMCODE_HOME before resolution.
+    expect(adapter.resolveSkillsDir?.({ baseEnv: { HOME: cleanUserHome } }))
+      .toBe(join(cleanUserHome, '.atomcode', 'skills'));
+    const strictArgs = adapter.buildArgs({
+      sessionId: 'sess-zero-strict',
+      resume: false,
+      promptInjection: 'none',
+      baseEnv: { HOME: cleanUserHome },
+    });
+    expect(strictArgs[strictArgs.indexOf('--data-dir') + 1])
+      .toBe(realpathSync(join(cleanUserHome, '.atomcode')));
   });
 });

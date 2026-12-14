@@ -17,6 +17,7 @@ import {
   mergeQueuedCodexAppTurn,
 } from '../src/core/session-create.js';
 import { registerBot } from '../src/bot-registry.js';
+import { buildCodexAppTurnStartParams, parseCodexVersion } from '../src/adapters/cli/codex-app-turn.js';
 import { t } from '../src/i18n/index.js';
 
 describe('Codex App clean prompt sidecar', () => {
@@ -212,6 +213,22 @@ describe('Codex App clean prompt sidecar', () => {
     const formattingJson = JSON.stringify(built.codexAppInput?.additionalContext ?? {});
     expect(formattingJson).not.toContain('无法访问开发机文件或本机服务');
     expect(formattingJson).not.toContain('回复里不要放开发机路径');
+  });
+
+  it('carries the attention prohibition into actual turn/start application context', () => {
+    const built = buildFollowUpCliInput('需要人工授权', 'sid-attention-policy', {
+      cliId: 'codex-app', locale: 'zh', attentionSendSupported: false,
+    });
+    const structured = buildCodexAppTurnStartParams({
+      threadId: 'thr-attention', cwd: '/tmp/work', legacyContent: built.content,
+      codexAppInput: built.codexAppInput!, codexVersion: parseCodexVersion('codex-cli 0.135.0'),
+    });
+    expect(structured.structured).toBe(true);
+    expect(structured.params.additionalContext?.botmux_attention_policy).toEqual({
+      kind: 'application',
+      value: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`,
+    });
+    expect(structured.params.input).toEqual([{ type: 'text', text: '需要人工授权', text_elements: [] }]);
   });
 
   it('omits the reply reminder for silent turns (group secretary) but keeps the rest', () => {
@@ -597,6 +614,29 @@ describe('Codex App clean prompt sidecar', () => {
     expect(ds.lastCliInputTurnId).toBeUndefined();
     expect(ds.session.lastCliInputTurnId).toBeUndefined();
     expect(ds.session.lastCliInput).toBe('wrapped untracked');
+  });
+
+  it('persists localImages-only Qoder input for retry and clears stale image carriers', () => {
+    registerBot({ larkAppId: 'qoder-local-images-persist', larkAppSecret: 's', cliId: 'qodercli' });
+    const ds: any = {
+      larkAppId: 'qoder-local-images-persist',
+      session: { sessionId: 'sid-qoder-img', cliId: 'qodercli' },
+    };
+    rememberLastCliInput(ds, 'img turn', {
+      content: 'c1',
+      attachments: [{ type: 'image', path: '/tmp/a.png' }],
+    } as any, 'om_1');
+    expect(ds.session.lastAttachments).toEqual([{ type: 'image', path: '/tmp/a.png' }]);
+
+    // Production localImages-only bundled follow-up has no attachments; it must
+    // persist localImages rather than wipe the previous image carrier.
+    rememberLastCliInput(ds, 'follow', { content: 'c2', localImages: ['/tmp/b.png'] }, 'om_2');
+    expect(ds.session.lastAttachments).toBeUndefined();
+    expect(ds.session.lastLocalImages).toEqual(['/tmp/b.png']);
+
+    rememberLastCliInput(ds, 'text', { content: 'c3' }, 'om_3');
+    expect(ds.session.lastLocalImages).toBeUndefined();
+    expect(ds.session.lastAttachments).toBeUndefined();
   });
 
   it('strips the one-shot async steer target when persisting the sidecar for replay', () => {

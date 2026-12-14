@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -13,6 +13,11 @@ import {
   OverviewListTail,
   SectionHeader,
 } from './dashboard-components.js';
+import {
+  ReplicaPoolPanel,
+  type ClusterOverviewApiSnapshot,
+  type ReplicaPoolApiSnapshot,
+} from './replica-pool-panel.js';
 
 type ResourceCurrent = {
   supported?: boolean;
@@ -123,6 +128,8 @@ type SortKey = 'cpu' | 'rss' | 'growth' | 'bot' | 'status';
 type MonitoringPageProps = {
   initialCurrent?: ResourceCurrent | null;
   initialHistory?: ResourceHistory | null;
+  initialReplicas?: ReplicaPoolApiSnapshot | null;
+  initialClusterOverview?: ClusterOverviewApiSnapshot | null;
   poll?: boolean;
 };
 
@@ -571,26 +578,83 @@ function RuntimeSessionPressure({ runtime }: { runtime?: RuntimeSummary }) {
   );
 }
 
-export function MonitoringPage({ initialCurrent = null, initialHistory = null, poll = true }: MonitoringPageProps = {}) {
+export function MonitoringPage({
+  initialCurrent = null,
+  initialHistory = null,
+  initialReplicas = null,
+  initialClusterOverview = null,
+  poll = true,
+}: MonitoringPageProps = {}) {
   const tr = useT();
   const [current, setCurrent] = useState<ResourceCurrent | null>(initialCurrent);
   const [history, setHistory] = useState<ResourceHistory | null>(initialHistory);
+  const [replicas, setReplicas] = useState<ReplicaPoolApiSnapshot | null>(initialReplicas);
+  const [clusterOverview, setClusterOverview] = useState<ClusterOverviewApiSnapshot | null>(initialClusterOverview);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
+  // Monotonic token for replica snapshots: only the latest initiated load may
+  // apply, so a slow 10s poll response cannot overwrite the fresher snapshot
+  // from a post-action refresh (or a later poll).
+  const replicaLoadSeq = useRef(0);
+
+  const loadReplicas = async (): Promise<ReplicaPoolApiSnapshot | null> => {
+    try {
+      const res = await fetch('/api/replicas', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const body = await res.json() as ReplicaPoolApiSnapshot;
+      return body && Array.isArray(body.replicas) ? body : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const loadClusterOverview = async (): Promise<ClusterOverviewApiSnapshot | null> => {
+    try {
+      const res = await fetch('/api/cluster/overview', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const body = await res.json() as ClusterOverviewApiSnapshot;
+      return body && body.coordinationMode === 'primary' ? body : null;
+    } catch {
+      return null;
+    }
+  };
 
   useEffect(() => {
     if (!poll) return;
     let disposed = false;
+    // Re-entrancy guard for interval ticks. The cluster overview scan can take
+    // up to its 10s timeout (CLUSTER_OBSERVABILITY_TIMEOUT_DEFAULT_MS), equal to
+    // the 10s poll interval; without this guard a slow round overlaps the next
+    // tick, which bumps replicaLoadSeq and makes the slow round's bundled
+    // replica+overview commit fail the seq check and get discarded. Under
+    // sustained slow responses every round would be invalidated and the panel
+    // would freeze. The post-action refresh (ReplicaPoolPanel onMutated) runs
+    // outside this guard and still wins via the monotonic seq token.
+    let pollInFlight = false;
     async function load() {
+      const replicaSeq = ++replicaLoadSeq.current;
       try {
-        const [currentRes, historyRes] = await Promise.all([
+        const [currentRes, historyRes, nextReplicas] = await Promise.all([
           fetch('/api/resources/current', { cache: 'no-store' }),
           fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
+          loadReplicas(),
         ]);
-        const [nextCurrent, nextHistory] = await Promise.all([currentRes.json(), historyRes.json()]);
+        const [nextCurrent, nextHistory, nextOverview] = await Promise.all([
+          currentRes.json(),
+          historyRes.json(),
+          nextReplicas?.coordinationMode === 'primary' ? loadClusterOverview() : Promise.resolve(null),
+        ]);
         if (!disposed) {
           setCurrent(nextCurrent);
           setHistory(nextHistory);
+          if (replicaSeq === replicaLoadSeq.current && nextReplicas) {
+            setReplicas(nextReplicas);
+            if (nextReplicas.coordinationMode !== 'primary') {
+              setClusterOverview(null);
+            } else if (nextOverview) {
+              setClusterOverview(nextOverview);
+            }
+          }
         }
       } catch {
         if (!disposed) {
@@ -599,8 +663,15 @@ export function MonitoringPage({ initialCurrent = null, initialHistory = null, p
         }
       }
     }
-    void load();
-    const timer = window.setInterval(() => void load(), 10_000);
+    const tick = () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      void load().finally(() => {
+        pollInFlight = false;
+      });
+    };
+    tick();
+    const timer = window.setInterval(tick, 10_000);
     return () => {
       disposed = true;
       window.clearInterval(timer);
@@ -633,6 +704,23 @@ export function MonitoringPage({ initialCurrent = null, initialHistory = null, p
         <>
       {current ? <RuntimeHealth current={current} /> : null}
       {current?.larkConnections?.length ? <LarkConnectionList rows={current.larkConnections} /> : null}
+      <ReplicaPoolPanel
+        snapshot={replicas}
+        overview={clusterOverview}
+        onMutated={async () => {
+          const seq = ++replicaLoadSeq.current;
+          const next = await loadReplicas();
+          const nextOverview = next?.coordinationMode === 'primary' ? await loadClusterOverview() : null;
+          if (next && seq === replicaLoadSeq.current) {
+            setReplicas(next);
+            if (next.coordinationMode !== 'primary') {
+              setClusterOverview(null);
+            } else if (nextOverview) {
+              setClusterOverview(nextOverview);
+            }
+          }
+        }}
+      />
 
       {!supported ? (
         <section className="panel resource-unavailable">

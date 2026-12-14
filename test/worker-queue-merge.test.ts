@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import {
   handoffQueuedDurableInputsOnBackendExit,
@@ -283,6 +284,48 @@ describe('daemon-message serial admission', () => {
           appId: 'app', openId: 'ou_source_human', sourceSessionId: 'source', sourceTurnId: 'om_source',
         },
       },
+    });
+
+    expect(sent.filter(msg => msg.type === 'turn_input_rejected')).toEqual([]);
+    expect(sendToPty).toHaveBeenCalledOnce();
+    expect(sendToPty.mock.calls[0]?.[2]).toMatchObject({ queueAfterActiveTurn: true });
+  });
+
+  it.each([false, true])('queues a public successor during a private Claude turn (promoted activation: %s)', async (promoted) => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    const activeCaller = {
+      requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    expect(activeTurnAuthority.reserve({ turnId: 'trg_duty_history_test', caller: activeCaller })).toBe(true);
+    expect(activeTurnAuthority.markStarted({ turnId: 'trg_duty_history_test', caller: activeCaller })).toBe(true);
+    const sendToPty = vi.fn(() => true);
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      activeTurnAuthority,
+      inputForcesSerialTurn,
+      crossPrincipalIsolationOn: () => true,
+      lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
+      restoredDeploymentTurnId: undefined,
+      backend: {}, crashDiagnosticStopped: false,
+      discardDeploymentContinuation: vi.fn(), applyWorkerLaunchModel: vi.fn(),
+      applyRespawnConfigPatch: vi.fn(), respawnConfigPatchFromMessage: vi.fn(() => ({})),
+      finalHandoffAdmissionEnabled: false,
+      isOrdinaryImTurnId: () => false,
+      tmuxScrolledHalfPages: 0,
+      sendToPty,
+      deferTurnInputCommitUntilSubmission: () => false,
+      acknowledgeTurnInputCommitted: vi.fn(),
+      send: (msg: any) => sent.push(msg),
+      log: vi.fn(),
+    };
+    scope.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', scope);
+    scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', scope);
+    const receive = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', scope);
+
+    await receive({
+      type: 'message', content: 'public successor', turnId: 'om_successor',
+      ...(promoted ? { queuedActivationToken: 'promoted' } : {}),
+      trustedCaller: activeCaller,
     });
 
     expect(sent.filter(msg => msg.type === 'turn_input_rejected')).toEqual([]);
@@ -605,6 +648,34 @@ describe('automatic schedule enqueue coalescing', () => {
     expect(pendingMessages[0]).toMatchObject(latest);
     expect(pendingMessages[0].content).toBe(latest.content);
     expect(rejected).toEqual([expect.objectContaining({ type: 'turn_input_rejected', turnId: old.turnId })]);
+  });
+
+  it('logs a flush request, not a PTY write, while the new input is still queued behind a schedule', () => {
+    const pendingMessages: any[] = [item(1)];
+    const logs: string[] = [];
+    const flushPending = vi.fn();
+    const sendToPty = sender({
+      pendingMessages, initPromptMaterialized: true, backend: {}, cliAdapter: {},
+      freshnessInputQueue: { enqueueNormal: (next: any) => pendingMessages.push(next) },
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }), pendingInputAllowsTypeAhead,
+      activeTurnBlocks: () => false, directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      shouldWriteNow, isPromptReady: false, isFlushing: false, awaitingFirstPrompt: false,
+      commandLineWritesPending: 0, piSubmitReadyGate: { shouldHold: () => false },
+      shouldHoldCodexRunnerInput: () => false, sessionRenameInFlight: () => false,
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      preemptActiveTurnForNewMessage: () => false, flushPending,
+      log: (line: string) => logs.push(line), cliName: () => 'Claude',
+      send: vi.fn(),
+    });
+
+    expect(sendToPty('live human follow-up', 'om_human', {
+      trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' },
+    })).toBe(true);
+    expect(flushPending).toHaveBeenCalledOnce();
+    expect(pendingMessages).toHaveLength(2);
+    expect(logs).toEqual([expect.stringContaining('Flush requested for queued message (2 pending)')]);
+    expect(logs.some(line => line.startsWith('Writing to PTY:'))).toBe(false);
   });
 
   it('preserves ordinary messages, dashboard/manual turns, other tasks and recovery continuations', () => {

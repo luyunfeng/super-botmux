@@ -1,16 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('../src/im/lark/client.js', async original => ({
-  ...(await original<typeof import('../src/im/lark/client.js')>()),
-  updateMessage: vi.fn(async () => {}),
-  deleteMessage: vi.fn(async () => {}),
-  addReaction: vi.fn(async () => 'reaction'),
-  removeReaction: vi.fn(async () => {}),
-  sendUserMessage: vi.fn(async () => {}),
-}));
-
-import { updateMessage } from '../src/im/lark/client.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as lark from '../src/im/lark/client.js';
 import { DOUBAO_LOGIN_REQUIRED_EXIT_CODE, isDoubaoLoginRequiredExit } from '../src/adapters/cli/doubao.js';
 import { exitMarksAuthRequired, restartSpendsFreshBudget } from '../src/core/restart-fresh-budget.js';
 import { decideAutoRestart } from '../src/core/restart-policy.js';
@@ -120,6 +110,14 @@ describe('Doubao login-required exit classification', () => {
 });
 
 describe('worker-pool handling of doubao login-required exits', () => {
+  beforeEach(() => {
+    vi.spyOn(lark, 'updateMessage').mockResolvedValue(undefined);
+    vi.spyOn(lark, 'deleteMessage').mockResolvedValue(true);
+    vi.spyOn(lark, 'addReaction').mockResolvedValue('reaction');
+    vi.spyOn(lark, 'removeReaction').mockResolvedValue(undefined);
+    vi.spyOn(lark, 'sendUserMessage').mockResolvedValue('om_notice');
+  });
+
   it('parks without a second restart, preserves cliSessionId, and posts doubao login guidance on code 1 -> code 4', async () => {
     vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
     vi.spyOn(bots, 'getBot').mockReturnValue({
@@ -179,7 +177,7 @@ describe('worker-pool handling of doubao login-required exits', () => {
     expect(ds.crashDiagnosticParked).toBe(true);
     expect(ds.cliStartupFailureReason).toBe(expectedNotice);
     expect(ds.lastScreenStatus).toBe('interrupted');
-    expect(vi.mocked(updateMessage)).toHaveBeenCalled();
+    expect(lark.updateMessage).toHaveBeenCalled();
   });
 
   it('does not treat exit code 4 as doubao login_required for other CLIs', async () => {

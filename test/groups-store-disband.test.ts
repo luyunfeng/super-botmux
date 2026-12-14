@@ -2,20 +2,29 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const removeMock = vi.fn();
+const memberRemoveMock = vi.fn();
 const getMock = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({ im: { v1: { chat: { delete: (...args: any[]) => removeMock(...args) } } } }),
+  getBotClient: () => ({ im: { v1: { chat: { delete: (...args: any[]) => removeMock(...args) }, chatMembers: { delete: (...args: any[]) => memberRemoveMock(...args) } } } }),
 }));
 vi.mock('../src/im/lark/client.js', () => ({
   larkGet: (...args: any[]) => getMock(...args),
 }));
 
-import { botProvablyOwnsChat, disbandChat, probeChatGone } from '../src/services/groups-store.js';
+import { botProvablyOwnsChat, disbandChat, leaveChat, probeChatGone, probeChatRetained } from '../src/services/groups-store.js';
 
 beforeEach(() => {
   removeMock.mockReset();
+  memberRemoveMock.mockReset();
   getMock.mockReset();
 });
+
+/** Axios/SDK HTTP non-2xx shape: the business code lives on response.data.code. */
+function axiosBusinessError(code: number): Error {
+  return Object.assign(new Error('Request failed with status code 400'), {
+    response: { status: 400, data: { code, msg: 'x' } },
+  });
+}
 
 describe('disbandChat', () => {
   it('deletes only the requested chat', async () => {
@@ -27,6 +36,20 @@ describe('disbandChat', () => {
   it.each([undefined, {}, { code: 230001, msg: 'denied' }])('does not claim success for %j', async result => {
     removeMock.mockResolvedValue(result);
     expect((await disbandChat('cli_test', 'oc_test')).ok).toBe(false);
+  });
+
+  it('preserves the business code from an HTTP-thrown already-dissolved error', async () => {
+    removeMock.mockRejectedValue(axiosBusinessError(232009));
+    const result = await disbandChat('cli_test', 'oc_test');
+    expect(result).toEqual({ ok: false, error: expect.stringContaining('(code: 232009)') });
+  });
+});
+
+describe('leaveChat', () => {
+  it('preserves the business code from an HTTP-thrown not-in-chat error', async () => {
+    memberRemoveMock.mockRejectedValue(axiosBusinessError(230002));
+    const result = await leaveChat('cli_test', 'oc_test');
+    expect(result).toEqual({ ok: false, error: expect.stringContaining('(code: 230002)') });
   });
 });
 
@@ -65,6 +88,31 @@ describe('probeChatGone', () => {
   ])('never reports gone for %s', async (_label, chat, member) => {
     answer(chat, member);
     expect(await probeChatGone('cli_test', 'oc_test')).toBeUndefined();
+  });
+});
+
+describe('probeChatRetained', () => {
+  function answer(chat: unknown, member?: unknown) {
+    getMock.mockImplementation(async (_client: unknown, path: string) => {
+      const value = path.endsWith('/members/is_in_chat') ? member : chat;
+      if (value instanceof Error) throw value;
+      return value;
+    });
+  }
+
+  it('proves retention only for a normal chat with the bot still present', async () => {
+    answer(info('normal'), inChat(true));
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBe(true);
+  });
+
+  it.each([
+    ['dissolved_save membership remains true', info('dissolved_save'), inChat(true)],
+    ['normal chat without the bot', info('normal'), inChat(false)],
+    ['chat info error', { code: 99992356, msg: 'invalid chat' }, inChat(true)],
+    ['thrown request', new Error('network'), inChat(true)],
+  ])('returns unknown rather than positive retention for %s', async (_label, chat, member) => {
+    answer(chat, member);
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBeUndefined();
   });
 });
 

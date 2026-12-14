@@ -14,7 +14,7 @@ on:
       feishu_concurrency:
         description: Feishu lanes run at the same time
         required: false
-        default: "4"
+        default: "2"
   # Midscene runs after merge, not on pull requests. Every Feishu run drives
   # the same bots, so pull requests queued for the one live slot for hours.
   # A failed master run comments on the pull requests it covers
@@ -42,12 +42,6 @@ concurrency:
 # concurrently against one daemon fleet. They cannot be split across runners:
 # Feishu delivers each app's events to only one of its WebSocket connections,
 # so per-runner daemons for the same bots would receive each other's messages.
-
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   # Probes the vision model once before anything else. When its quota is used
@@ -126,8 +120,7 @@ jobs:
 
       - name: Install Chromium
         run: |
-          bun x playwright install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
+          node scripts/install-midscene-chromium.mjs
 
       - name: Build Botmux
         run: bun run build
@@ -269,8 +262,7 @@ jobs:
       - name: Install Chromium
         if: steps.feishu_config.outputs.ready == 'true'
         run: |
-          bun x playwright install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
+          node scripts/install-midscene-chromium.mjs
 
       - name: Install CLI runtimes for E2E
         if: steps.feishu_config.outputs.ready == 'true'
@@ -372,7 +364,7 @@ jobs:
           BOTS_CONFIG: test-bots.json
           BOTMUX_E2E_RECORD_VIDEO: "1"
           FEISHU_E2E_CASES: ${{ steps.feishu_config.outputs.cases }}
-          FEISHU_E2E_CONCURRENCY: ${{ inputs.feishu_concurrency || '4' }}
+          FEISHU_E2E_CONCURRENCY: ${{ inputs.feishu_concurrency || '2' }}
         run: bun run test:midscene:feishu
 
       - name: Upload Feishu Midscene data

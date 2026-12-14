@@ -165,3 +165,52 @@ describe('resolveSessionTranscriptPath — scratch view', () => {
       .toEqual({ path: transcript, kind: 'claude', writableTreeRoot: merged });
   });
 });
+
+
+it('finds a Pi transcript in the profile directory saved by its worker', () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-pi-saved-profile-'));
+  const previous = config.session.dataDir;
+  try {
+    config.session.dataDir = root;
+    const sessionId = '11111111-1111-4111-8111-111111111111';
+    const cliSessionId = '22222222-2222-4222-8222-222222222222';
+    const profile = join(root, 'pi-profile');
+    mkdirSync(join(root, 'sessions'), { recursive: true });
+    mkdirSync(profile);
+    writeFileSync(join(root, 'sessions', sessionId + '.pi-transcript-dir'), JSON.stringify(profile));
+    const path = join(profile, `2026-12-03T01-00-00-000Z_${cliSessionId}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: 'session', id: cliSessionId, cwd: root }) + '\n');
+
+    expect(resolveSessionTranscriptPath({ cliId: 'pi', sessionId, cliSessionId, cwd: root }))
+      .toEqual({ kind: 'pi', path });
+  } finally {
+    config.session.dataDir = previous;
+    __resetTranscriptResolverCacheForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe('Codex frozen home transcript lookup', () => {
+  it('reads only the owning session home, without cross-home fallback', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-codex-home-'));
+    const sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    try {
+      const profile = join(root, 'actual');
+      vi.stubEnv('CODEX_HOME', join(root, 'default'));
+      const day = join(profile, 'sessions', '2026', '12', '07');
+      mkdirSync(day, { recursive: true });
+      const path = join(day, `rollout-2026-12-07T21-00-00-${sid}.jsonl`);
+      writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: sid } }) + '\n');
+      sessions.set('custom', { larkAppId: 'cli_owner', cliConfigDir: profile });
+      const q = { cliId: 'codex' as const, sessionId: 'custom', cliSessionId: sid, larkAppId: 'cli_owner' };
+      expect(resolveSessionTranscriptPath(q)).toEqual({ path, kind: 'codex' });
+      expect(resolveSessionTranscriptPath({ ...q, larkAppId: 'cli_other' })).toBeNull();
+      sessions.set('custom', { larkAppId: 'cli_owner', cliConfigDir: join(root, 'missing') });
+      vi.stubEnv('CODEX_HOME', profile);
+      expect(resolveSessionTranscriptPath(q)).toBeNull();
+    } finally {
+      sessions.clear(); vi.unstubAllEnvs(); __resetTranscriptResolverCacheForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

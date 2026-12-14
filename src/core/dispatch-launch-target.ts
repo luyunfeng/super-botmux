@@ -189,10 +189,11 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       failOperation(created, 'BAD_REQUEST');
       return fail('BAD_REQUEST', 'target defaults require an authenticated topic start without caller delegation');
     }
-    if (targetDefaults && targetPolicy &&
-        (!targetPolicy.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
+    if (targetDefaults && (targetPolicy || created.kickoff.payload.topicStart?.shared) &&
+        (!targetPolicy?.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
       failOperation(created, 'POLICY_DENIED');
-      return fail('POLICY_DENIED', 'target launch policy does not allow this source');
+      return fail('POLICY_DENIED', !targetPolicy ? 'dispatchLaunchPolicy is not configured'
+        : !targetPolicy.enabled ? 'dispatchLaunchPolicy is disabled' : 'source is not in dispatchLaunchPolicy.allowedSourceAppIds');
     }
     const resolved = request.requestedOverride === null ? { ok: true as const, effective: null } : resolveDispatchLaunchOverride({
       cliId: deps.target.cliId, requested: request.requestedOverride,
@@ -322,6 +323,18 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (operation.kickoff.payload.topicStart && operation.sourceProofVerified !== true) {
       operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
+    }
+    if (operation.kickoff.payload.topicStart?.shared) {
+      const currentPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
+      if (!currentPolicy?.enabled || !currentPolicy.allowedSourceAppIds.includes(operation.sourceLarkAppId)) {
+        // Persist the terminal operation, but return a concrete failure envelope
+        // so the source/CLI labels this as a fresh start refusal (stage=start)
+        // and keeps the actionable reason instead of collapsing it to a resume.
+        failOperation(operation, 'POLICY_DENIED');
+        return fail('POLICY_DENIED', !currentPolicy ? 'dispatchLaunchPolicy is not configured'
+          : !currentPolicy.enabled ? 'dispatchLaunchPolicy is disabled'
+          : 'source is not in dispatchLaunchPolicy.allowedSourceAppIds');
+      }
     }
     if (expired(operation, deps.now())) {
       operation = failOperation(operation, 'OPERATION_EXPIRED');

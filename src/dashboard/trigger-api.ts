@@ -1,13 +1,21 @@
-import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { type VerifiedWebhookUser } from '../platform/webhook-user.js';
+import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
+import { webhookCredentialProofHeader, webhookChatScopeHeader } from '../platform/webhook-user.js';
+import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
+import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
   type TriggerLogTarget,
 } from '../services/trigger-log-store.js';
+import {
+  PEER_FORWARD_EXECUTED_REPLICA_HEADER,
+  PEER_FORWARD_FORWARDED_HEADER,
+} from '../services/durable-peer-forward.js';
+import type { TriggerPeerRouter } from './trigger-peer-routing.js';
 import { jsonRes } from './http.js';
 import { logger } from '../utils/logger.js';
 
@@ -35,6 +43,7 @@ export function newTriggerId(): string {
 
 export type TriggerApiDeps = {
   proxyToDaemon: (larkAppId: string, daemonPath: string, init: RequestInit) => Promise<Response>;
+  peerRouter?: TriggerPeerRouter;
 };
 
 export type TriggerDispatchLogContext = {
@@ -54,7 +63,8 @@ export async function queryTriggerResult(
   const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
   let upstream: Response;
   try {
-    upstream = await deps.proxyToDaemon(botId, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, {
+    const remote = await deps.peerRouter?.queryTriggerResult({ sessionId, triggerId, expectedBotId: botId });
+    upstream = remote ? new Response(remote.bodyText, { status: remote.status }) : await deps.proxyToDaemon(botId, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, {
       method: 'GET',
     });
   } catch (error: any) {
@@ -104,7 +114,8 @@ export async function dispatchTriggerRequest(
   body: TriggerRequest,
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
-  webhookUser?: { email: string; credentialProof?: string },
+  webhookUser?: VerifiedWebhookUser,
+  connectorAgent?: ConnectorAgent,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
   // carrying host-only fields use /api/trigger/host, and requests carrying
@@ -118,29 +129,35 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
+  const hasEnv = body.options?.env !== undefined;
+  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
   const ownerUnion = body.actorUnionId !== undefined;
   let daemonPath = '/api/trigger';
   if (webhookUser) daemonPath = '/api/trigger/webhook-user';
   else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
   else if (hostFields) daemonPath = '/api/trigger/host';
   else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
+  if (connectorAgent) daemonPath = webhookUser ? '/api/trigger/webhook-user-agent' : '/api/trigger/webhook-agent';
+  if (requiresTemplateProtocol(connectorAgent)) daemonPath = webhookUser ? '/api/trigger/webhook-user-template' : '/api/trigger/webhook-template';
+  const trigger = webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body;
   let upstream: Response;
   try {
     upstream = await deps.proxyToDaemon(botId, daemonPath, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        ...(webhookUser?.chatScope !== undefined ? { [webhookChatScopeHeader]: JSON.stringify(webhookUser.chatScope) } : {}),
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
       },
-      body: JSON.stringify(webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body),
+      // Connector configuration travels outside the public request and its durable retry hash.
+      body: JSON.stringify(connectorAgent ? { trigger, agent: connectorAgent } : trigger),
     });
   } catch (error: any) {
     upstream = new Response(JSON.stringify({
       ok: false,
       triggerId: newTriggerId(),
       errorCode: 'daemon_offline',
-      error: error?.message ?? 'target daemon is unavailable',
+      error: hasEnv ? 'target daemon is unavailable' : error?.message ?? 'target daemon is unavailable',
     }), { status: 502, headers: { 'content-type': 'application/json' } });
   }
   const text = await upstream.text();
@@ -156,14 +173,15 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  if ((webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
+  if ((connectorAgent || webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
     // An older daemon has no such route. Its router 404 carries no
     // errorCode; a current daemon's session_not_found DOES, so do not mask that
     // legitimate target failure as an upgrade problem.
     upstream = new Response(JSON.stringify({
       ok: false,
       errorCode: 'daemon_upgrade_required',
-      error: webhookUser
+      error: connectorAgent ? 'target daemon does not support webhook agent selection; upgrade it before using this connector'
+        : webhookUser
         ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
         : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
@@ -220,15 +238,45 @@ export async function handleDashboardTriggerApi(
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error });
   }
 
-  if (!allowOwnerActor && hasTriggerIdentityClaim(raw)) {
-    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
+  if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
   }
-  const valid = validateTriggerRequest(raw);
+  const valid = validateTriggerRequest(raw, false, allowOwnerActor);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
   const body = valid.request;
-  const result = await dispatchTriggerRequest(body, deps);
-  return jsonRes(res, result.status, result.body);
+  if (!deps.peerRouter) {
+    const result = await dispatchTriggerRequest(body, deps);
+    return jsonRes(res, result.status, result.body);
+  }
+
+  const abortController = new AbortController();
+  const onAborted = (): void => {
+    abortController.abort(new Error('client_aborted'));
+  };
+  const onResClose = (): void => {
+    if (!res.writableEnded) abortController.abort(new Error('client_closed'));
+  };
+  req.on('aborted', onAborted);
+  res.on('close', onResClose);
+  try {
+    const routed = await deps.peerRouter.dispatch({
+      request: body,
+      allowOwnerActor,
+      signal: abortController.signal,
+    });
+    if (res.writableEnded || res.headersSent || res.destroyed) return;
+    if (routed.forwarded) {
+      res.setHeader(PEER_FORWARD_FORWARDED_HEADER, '1');
+      if (routed.executedReplicaId) {
+        res.setHeader(PEER_FORWARD_EXECUTED_REPLICA_HEADER, routed.executedReplicaId);
+      }
+    }
+    return jsonRes(res, routed.status, routed.body);
+  } finally {
+    req.off('aborted', onAborted);
+    res.off('close', onResClose);
+  }
 }
 
 export async function rejectActorOnDeniedTrigger(req: IncomingMessage, res: ServerResponse): Promise<boolean> {

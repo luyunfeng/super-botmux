@@ -139,8 +139,12 @@ export type AskResult =
        *  execution_ended (native gateway asks only): the exact turn execution that
        *  asked — turn, dispatch attempt and worker generation — is no longer
        *  live (the turn finished, its worker was replaced, or the daemon
-       *  restarted), so the gateway can no longer show or deliver the ask. */
-      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended';
+       *  restarted), so the gateway can no longer show or deliver the ask.
+       *  permission_origin_changed (hook permission asks only): the session,
+       *  worker or turn that asked changed before the answer was returned, so
+       *  the answer is not applied. */
+      failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
+        | 'permission_origin_changed' | 'click_only_card_not_interactive';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -150,6 +154,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
+  'permission_origin_changed', 'click_only_card_not_interactive',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -251,6 +256,10 @@ export interface CreateAskInput {
    *  'explicit' = `botmux ask buttons`, etc.). Namespaces the identity so an
    *  explicit ask can never re-claim a hook ask's card. Defaults to 'hook'. */
   originKind?: string;
+  /** Daemon-derived from the authenticated session's hook adapter. False keeps
+   *  ordinary CoCo/OpenCode allow/deny-shaped questions out of permission-only
+   *  fail-closed paths. Never accepted from CLI JSON. */
+  permissionRequest?: boolean;
   /** DAEMON-COMPUTED authoritative persistence gate (codex P1-4): does the
    *  authenticated issuing session's FROZEN backend survive a daemon restart
    *  (tmux/herdr/zellij/zmx = yes; pty = no)? The broker persists + resumes ONLY
@@ -259,6 +268,10 @@ export interface CreateAskInput {
    *  record that can never be re-claimed. Undefined → treated as false (fail
    *  closed: don't persist when the backend is unknown). */
   backendSurvivesRestart?: boolean;
+  /** Daemon-only live-origin fence for a hook permission answer. Never accepted
+   *  from IPC or persisted: a restored dormant permission card has no live
+   *  execution to approve and must stay fail-closed. */
+  permissionOriginIsCurrent?: () => boolean;
   /** 问题列表，调用方保证每问 `options.length ≥ 2（input 或 inputMode=text 时为空）` 且 key 唯一。 */
   questions: ReadonlyArray<AskQuestion>;
   /** Relative timeout in milliseconds. Zero means no deadline, only for a
@@ -270,6 +283,12 @@ export interface CreateAskInput {
   /** Exact responder for system approvals. Explicit agent asks additionally
    * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` (e.g. from `--answerer-label`),
+   *  used in unauthorized-click rejection toasts when set. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask. Defaults to true when omitted;
+   *  when false, the card omits the reply-in-thread hint and text replies never settle it. */
+  allowTextReply?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
    *  带点名的 ask 走独立卡：嵌进回复卡是 PATCH，不会触发通知。 */
@@ -290,6 +309,8 @@ export interface PendingAsk {
   /** Broker origin, exposed only to daemon/card routing so host-owned choice
    * cards can decline arbitrary free-text replies instead of swallowing them. */
   originKind?: string;
+  /** Daemon-derived permission identity; see CreateAskInput.permissionRequest. */
+  permissionRequest?: boolean;
   /** Anti-replay nonce embedded in each button's action value. Click events
    *  whose nonce doesn't match → treated as stale (e.g. card from a previous
    *  daemon process before restart). */
@@ -307,6 +328,10 @@ export interface PendingAsk {
   /** Exact responder for system approvals; ordinary explicit asks also admit
    * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` shown in unauthorized toasts. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask (defaults to true when omitted). */
+  allowTextReply?: boolean;
   /** Runtime-only presentation of the host-verified task owner. Never accepted
    * from IPC or persisted as authority; the broker resolves it on every answer. */
   ownerAnswererOpenId?: string;
@@ -420,15 +445,23 @@ export interface AskCardDispatcher {
  */
 export class AskDispatchError extends Error {
   readonly retryable: boolean;
+  /** Stable machine-readable reason (e.g. `click_only_card_not_interactive`),
+   *  propagated to the terminal AskResult failureCode for callers that can act. */
+  readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
    *  broker does not record it as a delivery failure. Only the native gateway
    *  dispatcher sets this; every other failure is reported as before. */
   readonly releasedBySettle: boolean;
-  constructor(message: string, retryable: boolean, options: { releasedBySettle?: boolean } = {}) {
+  constructor(
+    message: string,
+    retryable: boolean,
+    options: { releasedBySettle?: boolean; code?: string } = {},
+  ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
+    this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
   }
 }

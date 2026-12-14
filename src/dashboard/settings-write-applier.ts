@@ -30,12 +30,19 @@ import {
   writeScheduleBotGrantConfig,
   writeGlobalTaskRoutingConfig,
   patchGlobalTaskRoutingConfig,
+  writeGlobalLarkOpenApiBaseUrls,
+  type LarkOpenApiBaseUrls,
   type ScheduleBotGrant,
   SESSION_CLEANUP_HOUR_OPTIONS,
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
   type SessionCleanupGlobalConfig,
   type SessionCleanupHours,
 } from '../global-config.js';
+import {
+  BOT_LOOP_BREAKER_LIMIT_MAX,
+  BOT_LOOP_BREAKER_LIMIT_MIN,
+  type BotLoopBreakerConfig,
+} from '../core/bot-loop-breaker-config.js';
 import {
   installCodexNotifierHook,
   isCodexNotifierHookInstalled,
@@ -45,9 +52,11 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant, overlappingScheduleBotGrants } from '../core/schedule-bot-grant.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from '../services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from '../services/provider-recovery-policy.js';
+import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
+import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -59,9 +68,23 @@ export interface ResolvedDashboardSettingsView {
   groupNamePrefix: string;
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for bot-to-bot serial queueing (#4583). Default ON;
+   *  only an explicit stored `false` shows the switch off. Per-bot
+   *  `botToBotSerialInput` tri-state overrides it. */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
+  /** Backing root for per-session TMPDIR; '' = historical user cache. */
+  sessionTmpRoot: string;
+  /** 0/OFF keeps every active session's scratch; positive = opt-in idle days. */
+  sessionTmpIdleMaxDays: number;
+  /** User-owned per-brand OpenAPI origins; empty string means unset. */
+  larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard: boolean;
+  taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -144,6 +167,8 @@ export interface ResolvedDashboardSettingsView {
    *  `ephemeral`) and whether their handoffs carry the initiator's identity
    *  (default off). */
   workflow: { enabled: boolean; nodeExecutor?: 'ephemeral' | 'bot'; handoffIdentity?: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default (TTL + idle keep-alive);
    *  null = not configured (off). Bots override it field by field. */
   promptCache: PromptCacheConfig | null;
@@ -158,7 +183,7 @@ export interface ResolvedDashboardSettingsView {
     olderThanHours: SessionCleanupHours;
     intervalMinutes: number;
   };
-  /** Machine-wide multi-topic orchestration switch. Default ON. The nested
+  /** Machine-wide multi-topic orchestration switch. Default OFF. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
   /** Machine-wide task-routing config; enabled defaults false. */
@@ -223,6 +248,8 @@ export interface SettingsWriteApplierDeps {
   writeGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof writeGlobalTaskRoutingConfig>;
   /** Atomically patch explicit fields against the latest on-disk taskRouting block. */
   patchGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof patchGlobalTaskRoutingConfig>;
+  /** Strict locked write of per-brand OpenAPI origins. */
+  writeGlobalLarkOpenApiBaseUrls: (patch: { feishu?: unknown; lark?: unknown }) => LarkOpenApiBaseUrls;
   /** Atomic write of maintenance-level fields (autoUpdate / autoRestart). */
   mergeMaintenanceConfig: (patch: MaintenanceConfig) => MaintenanceConfig;
   /** Set global UI locale (null = clear). Fans out to daemons via IPC. */
@@ -274,6 +301,7 @@ export function defaultSettingsWriteApplierDeps(
     writeScheduleBotGrantConfig,
     writeGlobalTaskRoutingConfig,
     patchGlobalTaskRoutingConfig,
+    writeGlobalLarkOpenApiBaseUrls,
     mergeMaintenanceConfig,
     setGlobalLocale,
     parseMaintenancePatch,
@@ -303,9 +331,15 @@ export type ApplySettingsWriteResult =
 export type ApplySettingsWriteError =
   | 'invalid_groupNamePrefix'
   | 'invalid_groupOwnerNotice'
+  | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
+  | 'invalid_sessionTmpRoot'
+  | 'invalid_sessionTmpIdleMaxDays'
   | 'invalid_publicReadOnly'
+  | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_taskProgressInCard'
+  | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
   | 'invalid_localCliOpenMode'
   | 'invalid_chatBotDiscovery'
@@ -363,6 +397,7 @@ export type ApplySettingsWriteError =
   | 'invalid_workflow_enabled'
   | 'invalid_workflow_nodeExecutor'
   | 'invalid_workflow_handoffIdentity'
+  | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
   | 'invalid_sessionCleanup'
@@ -370,9 +405,15 @@ export type ApplySettingsWriteError =
   | 'invalid_sessionCleanup_archiveCodex'
   | 'invalid_sessionCleanup_olderThanHours'
   | 'invalid_sessionCleanup_intervalMinutes'
+  | 'invalid_botLoopBreaker'
+  | 'invalid_botLoopBreaker_enabled'
+  | 'invalid_botLoopBreaker_limit'
   | 'invalid_scheduleTimeZone'
   | 'invalid_oauthRedirectBase'
   | 'invalid_httpProxy'
+  | 'invalid_larkOpenApiBaseUrls'
+  | 'invalid_larkOpenApiBaseUrls_feishu'
+  | 'invalid_larkOpenApiBaseUrls_lark'
   | 'invalid_whiteboard'
   | 'invalid_whiteboard_enabled'
   | 'invalid_lang'
@@ -519,6 +560,18 @@ export async function applySettingsWrite(
     groupOwnerNoticePatch = obj.groupOwnerNotice ? null : false;
   }
 
+  // Bot-to-bot serial queue global default (#4583 companion switch). Same
+  // default-ON storage convention: an explicit `false` persists, `true`
+  // removes the top-level key so untouched installs keep the legacy behaviour
+  // and a future default change still reaches them.
+  let botToBotSerialInputPatch: false | null | undefined;
+  if ('botToBotSerialInput' in obj) {
+    if (typeof obj.botToBotSerialInput !== 'boolean') {
+      return { ok: false, error: 'invalid_botToBotSerialInput' };
+    }
+    botToBotSerialInputPatch = obj.botToBotSerialInput ? null : false;
+  }
+
   // The directory must already exist: a typo would otherwise have the next
   // `git worktree add` create it, on whatever disk holds its nearest parent.
   // Unwritable would fail every later `git worktree add`.
@@ -538,6 +591,21 @@ export async function applySettingsWrite(
     }
   }
 
+  let sessionTmpRootPatch: string | null | undefined;
+  if ('sessionTmpRoot' in obj) {
+    const validated = validateSessionTmpRootWrite(obj.sessionTmpRoot);
+    if (!validated.ok) return { ok: false, error: 'invalid_sessionTmpRoot' };
+    sessionTmpRootPatch = validated.value;
+  }
+
+  let sessionTmpIdleMaxDaysPatch: number | null | undefined;
+  if ('sessionTmpIdleMaxDays' in obj) {
+    if (!isValidSessionTmpIdleMaxDays(obj.sessionTmpIdleMaxDays)) {
+      return { ok: false, error: 'invalid_sessionTmpIdleMaxDays' };
+    }
+    sessionTmpIdleMaxDaysPatch = obj.sessionTmpIdleMaxDays === 0 ? null : obj.sessionTmpIdleMaxDays;
+  }
+
   const patch: DashboardGlobalConfig = {};
   if ('publicReadOnly' in obj) {
     if (typeof obj.publicReadOnly !== 'boolean') {
@@ -545,11 +613,32 @@ export async function applySettingsWrite(
     }
     patch.publicReadOnly = obj.publicReadOnly;
   }
+  if ('trustLocalPeer' in obj) {
+    if (typeof obj.trustLocalPeer !== 'boolean') {
+      return { ok: false, error: 'invalid_trustLocalPeer' };
+    }
+    patch.trustLocalPeer = obj.trustLocalPeer;
+  }
   if ('openTerminalInFeishu' in obj) {
     if (typeof obj.openTerminalInFeishu !== 'boolean') {
       return { ok: false, error: 'invalid_openTerminalInFeishu' };
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
+  }
+  if ('taskProgressInCard' in obj) {
+    if (typeof obj.taskProgressInCard !== 'boolean') {
+      return { ok: false, error: 'invalid_taskProgressInCard' };
+    }
+    patch.taskProgressInCard = obj.taskProgressInCard;
+  }
+  if ('taskProgressMinSteps' in obj) {
+    if (typeof obj.taskProgressMinSteps !== 'number'
+      || !Number.isInteger(obj.taskProgressMinSteps)
+      || obj.taskProgressMinSteps < 2
+      || obj.taskProgressMinSteps > 10) {
+      return { ok: false, error: 'invalid_taskProgressMinSteps' };
+    }
+    patch.taskProgressMinSteps = obj.taskProgressMinSteps;
   }
   if ('enableLocalCliOpen' in obj) {
     if (typeof obj.enableLocalCliOpen !== 'boolean') {
@@ -939,6 +1028,44 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if ('botLoopBreaker' in obj) {
+    // null clears the machine-wide block (back to resolver defaults). Otherwise
+    // merge over the existing block so a partial patch keeps the other field.
+    if (obj.botLoopBreaker === null) {
+      deps.mergeGlobalConfig({ botLoopBreaker: null });
+      touched = true;
+    } else {
+      const raw = obj.botLoopBreaker;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      const blb = raw as Record<string, unknown>;
+      const next: BotLoopBreakerConfig = { ...(deps.readGlobalConfig().botLoopBreaker ?? {}) };
+      if ('enabled' in blb) {
+        if (typeof blb.enabled !== 'boolean') {
+          return { ok: false, error: 'invalid_botLoopBreaker_enabled' };
+        }
+        next.enabled = blb.enabled;
+      }
+      if ('limit' in blb) {
+        if (
+          typeof blb.limit !== 'number'
+          || !Number.isSafeInteger(blb.limit)
+          || blb.limit < BOT_LOOP_BREAKER_LIMIT_MIN
+          || blb.limit > BOT_LOOP_BREAKER_LIMIT_MAX
+        ) {
+          return { ok: false, error: 'invalid_botLoopBreaker_limit' };
+        }
+        next.limit = blb.limit;
+      }
+      if (!('enabled' in blb) && !('limit' in blb)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      deps.mergeGlobalConfig({ botLoopBreaker: next });
+      touched = true;
+    }
+  }
+
   if ('promptCache' in obj) {
     // Whole-block replacement (the Settings form always sends every field it
     // shows); null clears the machine-wide default. Same strict normalizer as
@@ -959,6 +1086,16 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_providerRecovery' };
     }
     deps.mergeGlobalConfig({ providerRecovery: next ?? null });
+    touched = true;
+  }
+
+  if ('executionConcurrency' in obj) {
+    // The form replaces the complete visible global layer; null clears it.
+    let next: ExecutionConcurrencyConfig | undefined;
+    try { next = normalizeExecutionConcurrencyConfig(obj.executionConcurrency); } catch {
+      return { ok: false, error: 'invalid_executionConcurrency' };
+    }
+    deps.mergeGlobalConfig({ executionConcurrency: next ?? null });
     touched = true;
   }
 
@@ -1075,6 +1212,25 @@ export async function applySettingsWrite(
     }
   }
 
+  if ('larkOpenApiBaseUrls' in obj) {
+    const value = obj.larkOpenApiBaseUrls;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
+    }
+    try {
+      // The shared writer validates BOTH supplied brands before acquiring the
+      // lock, so one invalid value cannot partially apply its sibling.
+      deps.writeGlobalLarkOpenApiBaseUrls(value as { feishu?: unknown; lark?: unknown });
+      touched = true;
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'invalid_larkOpenApiBaseUrls_feishu' || code === 'invalid_larkOpenApiBaseUrls_lark') {
+        return { ok: false, error: code };
+      }
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
+    }
+  }
+
   if ('whiteboard' in obj) {
     const raw = obj.whiteboard;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1134,8 +1290,23 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if (botToBotSerialInputPatch !== undefined) {
+    deps.mergeGlobalConfig({ botToBotSerialInput: botToBotSerialInputPatch });
+    touched = true;
+  }
+
   if (worktreeRootPatch !== undefined) {
     deps.mergeGlobalConfig({ worktreeRoot: worktreeRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpRootPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpRoot: sessionTmpRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpIdleMaxDaysPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpIdleMaxDays: sessionTmpIdleMaxDaysPatch });
     touched = true;
   }
 

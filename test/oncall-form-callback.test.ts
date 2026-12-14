@@ -1,3 +1,4 @@
+import { selectOncallCategory } from './helpers/oncall-category.js';
 import { loadOncallPresetOptions } from '../src/services/oncall-preset-options.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,6 +29,8 @@ import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.
 import { larkApiError } from '../src/im/lark/lark-errors.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { botmuxOncallFields, ONCALL_FIELD_LIMIT } from '../src/services/oncall-custom-form.js';
+import { buildOncallFormCard, ONCALL_FORM_CARD_MAX_BYTES } from '../src/im/lark/oncall-form-card.js';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ DefaultCache: class {}, Client: class { request = mocks.identityRequest; } }));
 let dir: string; let fetcher: ReturnType<typeof vi.fn>;
 const source: OncallGroupSource = { appId: 'app', sessionId: 'session', chatId: 'oc_source', rootId: 'om_root', messageId: 'om_reply', questionId: 'om_question', answer: 'answer' };
@@ -40,7 +43,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.invite.mockReset().mockResolvedValue('https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=invite-oc_created');
   dir = mkdtempSync(join(tmpdir(), 'oncall-form-callback-')); mocks.config.session.dataDir = dir;
-  mocks.bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'private_card' };
+  mocks.bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'thread_card' };
   mocks.membership.mockResolvedValue(true); mocks.mode.mockResolvedValue('group'); mocks.sender.mockResolvedValue({ email: 'owner@example.test' });
   mocks.detail.mockResolvedValue({ body: { content: 'question' } }); mocks.ephemeral.mockResolvedValue('om_private');
   mocks.reply.mockResolvedValue('om_public'); mocks.update.mockResolvedValue(undefined); mocks.remove.mockResolvedValue(true); mocks.forward.mockResolvedValue('om_forwarded');
@@ -55,7 +58,13 @@ beforeEach(() => {
   vi.stubEnv('ONCALL_SERVICE_SECRET', 'secret'); fetcher = vi.fn().mockImplementation(async (url: string) => response(url.includes('/workflow/') ? { tenant_id: 12, type_id: 34, config: '[]' } : { region: { cn: [category] } })); vi.stubGlobal('fetch', fetcher);
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
-function draft() { return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question', messageId: 'om_private' }); }
+function draft() { return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question', visibility: 'thread', messageId: 'om_public' }); }
+
+async function choosePublishedCategory(chatId: string) {
+  await selectOncallCategory(mocks.reply.mock.calls.at(-1)![2], 'app', 'ou_owner', chatId,
+    await mocks.reply.mock.results.at(-1)!.value, '34');
+  return JSON.parse(mocks.update.mock.calls.at(-1)![2]);
+}
 
 describe('delivered Oncall cards across intake configuration changes', () => {
   beforeEach(() => {
@@ -64,8 +73,7 @@ describe('delivered Oncall cards across intake configuration changes', () => {
     mocks.bot.config.oncallGroup.forwardMode = 'merge';
   });
   const migratedSource = () => new OncallGroupStore(dir).findSource('app', 'om_dm_entry')!;
-  function submitEvent() {
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+  function submitEvent(card: any) {
     const form = card.body.elements.find((element: any) => element.tag === 'form');
     const value = form.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     const submit = event('oncall_group_form_botmux_submit', { id: value.draftId, version: value.version, messageId: 'om_public' });
@@ -101,7 +109,7 @@ describe('delivered Oncall cards across intake configuration changes', () => {
     const read = fetcher.getMockImplementation()!;
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
       ? Promise.resolve(response({ oncall_flow_id: '123', open_chat_id: 'oc_created' })) : read(url, init));
-    const row = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements.at(-1);
+    const row = (await choosePublishedCategory('oc_dm')).body.elements.at(-1);
     expect(row.columns.map((column: any) => column.elements[0].text.content)).toEqual(['确认发起人工 Oncall', '取消']);
     const value = row.columns[0].elements[0].behaviors[0].value;
     const submit = event(value.action, { id: value.draftId, version: value.version, messageId: 'om_public' });
@@ -138,8 +146,9 @@ describe('delivered Oncall cards across intake configuration changes', () => {
         : { region: { cn: [category] } });
     });
     await handleOncallGroupAction(event('oncall_group_create'), 'app');
-    const submit = submitEvent();
-    const elements = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements;
+    const card = await choosePublishedCategory('oc_dm');
+    const submit = submitEvent(card);
+    const elements = card.body.elements;
     const form = elements.find((element: any) => element.tag === 'form');
     expect(JSON.stringify(form)).not.toContain('oncall_private_summary');
     const choice = form.elements.find((element: any) => element.name === 'oncall_field_1');
@@ -303,7 +312,7 @@ describe('private Oncall intake', () => {
     expect((await handleOncallGroupAction(act('oncall_group_create'), 'app')).toast.type).toBe('info');
     expect(mocks.detail).not.toHaveBeenCalled();
     expect(mocks.reply.mock.calls[0]?.slice(0, 2)).toEqual(['app', dm.messageId]);
-    const formCard = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const formCard = await choosePublishedCategory('oc_dm');
     const form = formCard.body.elements.find((element: { tag: string }) => element.tag === 'form');
     expect(form).toBeUndefined();
     expect(JSON.stringify(formCard)).not.toContain('oncall_private_summary');
@@ -454,7 +463,7 @@ describe('private Oncall intake', () => {
       return response({ region: { cn: [category] } });
     });
     expect((await handleOncallGroupAction(act('oncall_group_create'), 'app')).toast.type).toBe('info');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const [open, cancel] = card.body.elements.at(-1).columns.map((column: any) => column.elements[0].behaviors[0]);
     const page = new URL(new URL(open.default_url).searchParams.get('url')!);
     expect(page.searchParams.get('query')).toBe(expected || '申请人工 Oncall');
@@ -478,6 +487,7 @@ describe('private Oncall intake', () => {
     const forms = new OncallFormStore(dir);
     const open = () => handleOncallGroupAction(act('oncall_group_create'), 'app');
     expect((await open()).toast.type).toBe('info');
+    await choosePublishedCategory('oc_dm');
     const first = forms.pendingNativeSubmissions('app')[0]!;
     const token = first.nativeSubmission!.attempts[0]!.sidebarLink!.token;
     mocks.detail.mockResolvedValue({ items: [{ message_id: 'om_public_question', chat_id: 'oc_source',
@@ -516,7 +526,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.sourceMembers.mockResolvedValue(new Set());
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -541,7 +551,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.sourceMembers.mockReset().mockResolvedValueOnce(new Set(['ou_owner'])).mockResolvedValueOnce(new Set());
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -556,7 +566,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.bot.config.oncallGroup.flowMode = 'direct';
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -614,6 +624,7 @@ describe('personal Oncall form callbacks', () => {
       : { code: 0, data: { user: { user_id: 'real_user', email: 'actual@example.test' } } });
     const callback = event('oncall_group_create'); callback.operator.user_id = 'real_user'; callback.operator.tenant_key = 'tenant';
     await handleOncallGroupAction(callback, 'app');
+    await choosePublishedCategory(source.chatId);
     const d = draft();
     const submit = event('oncall_group_form_submit', d); submit.operator = callback.operator;
     fetcher.mockImplementation(async (url: string, options) => options?.method === 'POST'
@@ -625,16 +636,20 @@ describe('personal Oncall form callbacks', () => {
     expect(post?.[1].headers['x-api-user']).toBe('actual');
     expect(new OncallGroupStore(dir).getRequest(source)?.status).toBe('succeeded');
   });
-  it.each(['topic', 'p2p'])('rejects unsupported %s containers without publishing a form or a ticket', async mode => {
-    mocks.mode.mockResolvedValue(mode);
+  it('rejects unsupported p2p containers without publishing a form or a ticket', async () => {
+    mocks.mode.mockResolvedValue('p2p');
     expect((await handleOncallGroupAction(event('oncall_group_create'), 'app')).toast.type).toBe('error');
-    expect(mocks.ephemeral).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
+    expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.ephemeral).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
   });
-  it('sends the form only to the verified clicker and cancellation never creates a ticket', async () => {
+  it('publishes the thread classification card for both group and topic containers and cancellation never creates a ticket', async () => {
     expect((await handleOncallGroupAction(event('oncall_group_create'), 'app')).toast.type).toBe('info');
-    expect(mocks.ephemeral).toHaveBeenCalledWith('app', 'oc_source', 'ou_owner', expect.any(String));
+    expect(mocks.reply).toHaveBeenCalledWith('app', 'om_reply', expect.any(String), 'interactive', true, expect.any(String));
+    expect(mocks.ephemeral).not.toHaveBeenCalled();
     const d = draft();
-    expect((await handleOncallFormAction(event('oncall_group_form_cancel', d), 'app')).toast.type).toBe('info');
+    const cancelled = await handleOncallFormAction(event('oncall_group_form_cancel', d), 'app');
+    expect(cancelled.toast.type).toBe('info');
+    await cancelled.afterAck();
+    expect(mocks.update).toHaveBeenCalledWith('app', 'om_public', expect.stringContaining('已取消'));
     expect(fetcher.mock.calls.every(call => !call[1]?.method || call[1].method === 'GET')).toBe(true);
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
   });
@@ -649,13 +664,16 @@ describe('personal Oncall form callbacks', () => {
   it('keeps a rejected classified request on the form path instead of using the legacy fixed category', async () => {
     const store = new OncallGroupStore(dir); store.claim(source); store.finish(source, { status: 'failed' }, store.getRequest(source)!.attemptId);
     await handleOncallGroupAction(event('oncall_group_create'), 'app');
-    expect(mocks.ephemeral).toHaveBeenCalledTimes(1);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(mocks.ephemeral).not.toHaveBeenCalled();
     expect(fetcher.mock.calls.every(call => !call[1]?.method || call[1].method === 'GET')).toBe(true);
   });
-  it('allows an authenticated owner to cancel and remove a personal form after the feature is disabled', async () => {
+  it('allows an authenticated owner to cancel a classification form after the feature is disabled', async () => {
     const d = draft(); mocks.bot.config.oncallGroup.enabled = false;
-    expect((await handleOncallFormAction(event('oncall_group_form_cancel', d), 'app')).toast.type).toBe('info');
-    expect(mocks.remove).toHaveBeenCalledWith('app', 'om_private');
+    const cancelled = await handleOncallFormAction(event('oncall_group_form_cancel', d), 'app');
+    expect(cancelled.toast.type).toBe('info');
+    await cancelled.afterAck();
+    expect(mocks.update).toHaveBeenCalledWith('app', 'om_public', expect.stringContaining('已取消'));
     expect(fetcher).not.toHaveBeenCalled();
   });
   it('restores the existing group link after feedback and does not reactivate an older source', () => {
@@ -667,13 +685,19 @@ describe('personal Oncall form callbacks', () => {
     store.registerTurn('app', 'session', 'om_next'); store.recordSource({ ...source, questionId: 'om_next', messageId: 'om_new' });
     expect(reconcileOncallReplyCard('app', source.messageId, restored).body.elements[0].columns.at(-1).elements[0].behaviors[0].default_url).toContain('oc_created');
   });
-  it('restores the prior selection and version when replacement card publication fails', async () => {
-    const d = draft(); mocks.ephemeral.mockRejectedValueOnce(new Error('send failed'));
-    const e = event('oncall_group_form_priority', d); e.action.option = 'P1';
-    expect((await handleOncallFormAction(e, 'app')).toast.type).toBe('error');
-    await new OncallFormStore(dir).use('app', d.id, 'ou_owner', async current => {
-      expect(current.priority).toBe('P2'); expect(current.version).toBe(d.version); expect(current.messageId).toBe('om_private');
-    });
+  it('folds legacy private_card config into thread_card and ignores retired private drafts when reopening', async () => {
+    (mocks.bot.config.oncallGroup as any).formDisplay = 'private_card';
+    const legacy = new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question', visibility: 'private', messageId: 'om_legacy_private' });
+    // Stale action on a retired ephemeral draft is rejected without calling ephemeral APIs.
+    expect((await handleOncallFormAction(event('oncall_group_form_submit', legacy), 'app')).toast.type).toBe('error');
+    // Reopening from the reply card publishes a fresh standard thread card instead of reusing the legacy private draft.
+    const opened = await handleOncallGroupAction(event('oncall_group_create'), 'app');
+    expect(opened.toast.type).toBe('info');
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.ephemeral).not.toHaveBeenCalled();
+    const fresh = draft();
+    expect(fresh.id).not.toBe(legacy.id);
+    expect(fresh.visibility).toBe('thread');
   });
   it('refreshes every card in the session after creating its shared group', async () => {
     const base = { schema: '2.0', body: { elements: [] } };
@@ -844,6 +868,18 @@ describe('topic classification card and group handoff', () => {
     expect(current.visibility).toBe('thread'); expect(current.messageId).toBe('om_public');
     return current;
   }
+  it('waits for an explicit category even when the region has only one option', async () => {
+    const d = await open();
+    const elements = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements;
+    const picker = elements[1].columns[1].elements[0];
+    expect(picker.options).toHaveLength(1);
+    expect(picker.placeholder.content).toBe('请选择问题分类');
+    expect(picker.initial_option).toBeUndefined();
+    expect(elements.at(-1).columns[0].elements[0].disabled).toBe(true);
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/workflow/'))).toBe(false);
+    const submit = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
+    expect(submit.toast.content).toContain('请完成问题区域和分类选择');
+  });
   it('publishes a second ordinary card in the same topic and restricts interaction to its initiator', async () => {
     const d = await open();
     expect(mocks.reply).toHaveBeenCalledWith('app', 'om_reply', expect.any(String), 'interactive', true, d.id);
@@ -927,19 +963,20 @@ describe('preloaded custom-form confirmation', () => {
         config: url.endsWith('/11') ? '[]' : '[{"base":{"key":"custom","type":"input"}}]' }
         : { region: { cn: [category, plain] } }));
     const result = await handleOncallGroupAction(event('oncall_group_create'), 'app'); expect(result.toast.type).toBe('info');
+    await choosePublishedCategory(source.chatId);
     return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category, plain] } },
       region: 'cn', priority: 'P2', description: 'question' });
   }
   const primary = (raw: string) => JSON.parse(raw).body.elements.at(-1).columns[0].elements[0];
   const latest = (d: any) => new OncallFormStore(dir).use('app', d.id, 'ou_owner', async d => ({ ...d }));
   it('publishes the confirmation itself as a native sidebar URL, before any submit callback', async () => {
-    const d = await openPrepared(); const button = primary(mocks.reply.mock.calls[0][2]);
+    const d = await openPrepared(); const button = primary(mocks.update.mock.calls.at(-1)![2]);
     expect(button).toMatchObject({ type: 'primary', disabled: false }); expect(button.behaviors[0].value).toBeUndefined();
     const outer = new URL(button.behaviors[0].default_url); const page = new URL(outer.searchParams.get('url')!);
     expect(outer.searchParams.get('mode')).toBe('sidebar-semi');
     expect(Object.fromEntries(page.searchParams)).toMatchObject({ type: '34', region: 'cn', level: 'P2', query: 'question' });
     expect(d.nativeFormLink).toBe(button.behaviors[0].default_url); expect(d.nativeEntry).toBeUndefined();
-    expect(mocks.reply).toHaveBeenCalledOnce(); expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.reply).toHaveBeenCalledOnce(); expect(mocks.update).toHaveBeenCalledOnce();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect(fetcher.mock.calls.every(call => call[1]?.method !== 'POST')).toBe(true);
   });
@@ -976,11 +1013,11 @@ describe('Botmux custom Oncall form', () => {
   const creates = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
   const plain = { ...category, id: 35, name: 'ordinary', workflow_id: 11 };
   const regional = { ...category, id: 36, name: 'regional', workflow_id: 12 };
-  async function open(workflow: unknown[] = fields, visibility: 'thread' | 'private' = 'thread') {
+  async function open(workflow: unknown[] = fields) {
     Object.assign(mocks.bot.config.oncallGroup, {
-      customFormMode: 'botmux', formDisplay: visibility === 'thread' ? 'thread_card' : 'private_card',
+      customFormMode: 'botmux', formDisplay: 'thread_card',
     });
-    mocks.mode.mockResolvedValue(visibility === 'thread' ? 'topic' : 'group');
+    mocks.mode.mockResolvedValue('topic');
     mocks.thread.mockResolvedValue({ verifiedThread: true, messages: [
       { message_id: source.questionId, create_time: '100' },
       { message_id: source.messageId, create_time: '200' },
@@ -995,14 +1032,15 @@ describe('Botmux custom Oncall form', () => {
       return response({ region: { cn: [category, plain], global: [regional] } });
     });
     expect((await handleOncallGroupAction(event('oncall_group_create'), 'app')).toast.type).toBe('info');
+    await choosePublishedCategory(source.chatId);
     return draftForCurrentSource();
   }
   function draftForCurrentSource() {
     return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } },
       region: 'cn', typeId: 34, priority: 'P2', description: 'question' });
   }
-  function readCard(d: ReturnType<typeof draftForCurrentSource>, updated = false) {
-    const publish = d.visibility === 'thread' ? (updated ? mocks.update : mocks.reply) : mocks.ephemeral;
+  function readCard(d: ReturnType<typeof draftForCurrentSource>) {
+    const publish = d.visibility === 'thread' ? mocks.update : mocks.ephemeral;
     const card = JSON.parse(publish.mock.calls.at(-1)![d.visibility === 'thread' ? 2 : 3]);
     const elements = card.body?.elements ?? card.elements;
     return { draft: d, card: { ...card, elements }, form: elements.find((element: any) => element.tag === 'form') };
@@ -1013,13 +1051,13 @@ describe('Botmux custom Oncall form', () => {
     const result = await handleOncallFormAction(change, 'app');
     expect(result.toast.type).toBe('info');
     await result.afterAck?.();
-    return readCard(draftForCurrentSource(), true);
+    return readCard(draftForCurrentSource());
   }
   const formButtons = (form: any) => form.elements.at(-1).columns.map((column: any) => column.elements[0]);
   it('submits both configured fields once, then publishes the group link and forwards the conversation', async () => {
     const shown = readCard(await open());
     expect(mocks.reply).toHaveBeenCalledOnce();
-    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.update).toHaveBeenCalledOnce();
     expect(creates()).toHaveLength(0);
     expect(shown.card.elements.find((element: any) => element.tag === 'column_set').columns.map((column: any) => column.elements[0].initial_option))
       .toEqual(['cn', '34', 'P2']);
@@ -1047,13 +1085,17 @@ describe('Botmux custom Oncall form', () => {
     expect((await handleOncallFormAction(submit, 'app')).toast.type).toBe('info');
     const finishing = submitted.afterAck();
     try {
-      await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledWith('app', shown.draft.messageId, { acceptWithdrawn: true }));
+      await vi.waitFor(() => {
+        expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === shown.draft.messageId && raw.includes('正在发起人工 Oncall…'))).toBe(true);
+      });
+      expect(mocks.withdraw).not.toHaveBeenCalled();
       expect(new OncallGroupStore(dir).getRequest(source)?.status).toBe('pending');
       expect(mocks.forward).not.toHaveBeenCalled();
     } finally {
       finishCreate(response({ oncall_flow_id: '123', open_chat_id: 'oc_created' }));
       await finishing;
     }
+    expect(mocks.withdraw).toHaveBeenCalledWith('app', shown.draft.messageId, expect.objectContaining({ acceptWithdrawn: true }));
     await handleOncallFormAction(submit, 'app');
     expect(creates()).toHaveLength(1);
     expect(mocks.withdraw).toHaveBeenCalledOnce();
@@ -1066,24 +1108,42 @@ describe('Botmux custom Oncall form', () => {
     expect(mocks.update.mock.calls.some(call => call[1] === source.messageId && call[2].includes('link_token=invite-oc_created'))).toBe(true);
     expect(mocks.forward.mock.calls.map(call => call[1])).toEqual([source.questionId, source.messageId]);
   });
-  it('allows reopening from the original reply after a confirmed create rejection', async () => {
+  it('keeps the form open with error feedback and preserved input after a confirmed create rejection', async () => {
     const d = await open();
     const respond = fetcher.getMockImplementation()!;
     let finishCreate!: (response: Response) => void;
     const pendingCreate = new Promise<Response>(resolve => { finishCreate = resolve; });
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST' ? pendingCreate : respond(url, init));
     const submit = event('oncall_group_form_botmux_submit', d);
-    submit.action.form_value = { oncall_field_0: '结账' };
+    submit.action.form_value = { oncall_field_0: '结账', oncall_field_1: '核算' };
     const accepted = await handleOncallFormAction(submit, 'app');
     const finished = expect(accepted.afterAck()).rejects.toThrow();
-    try { await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledOnce()); }
-    finally { finishCreate(new Response('{}', { status: 400 })); await finished; }
+    try {
+      await vi.waitFor(() => {
+        expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === d.messageId && raw.includes('正在发起人工 Oncall…'))).toBe(true);
+      });
+    } finally {
+      finishCreate(new Response('{}', { status: 400 }));
+      await finished;
+    }
+    expect(mocks.withdraw).not.toHaveBeenCalled();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'failed', formClosePending: false });
+    const latestFormPatch = mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId).at(-1)![2];
+    const restored = JSON.parse(latestFormPatch);
+    expect(latestFormPatch).toContain('建群失败');
+    const restoredForm = restored.body.elements.find((item: any) => item.tag === 'form');
+    expect(restoredForm.elements.find((item: any) => item.name === 'oncall_field_0')).toMatchObject({ default_value: '结账' });
+    expect(restoredForm.elements.find((item: any) => item.name === 'oncall_field_1')).toMatchObject({ default_value: '核算' });
+    expect(restoredForm.elements.at(-1).columns[0].elements[0].disabled).toBeUndefined();
+
+    // Retrying directly on the preserved card succeeds without re-opening or losing data.
+    fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
+      ? Promise.resolve(response({ oncall_flow_id: '124', open_chat_id: 'oc_retried' })) : respond(url, init));
+    const retry = await handleOncallFormAction(submit, 'app');
+    await retry.afterAck();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', openChatId: 'oc_retried', formClosePending: false });
     expect(mocks.withdraw).toHaveBeenCalledOnce();
-    expect(new OncallGroupStore(dir).getRequest(source)?.status).toBe('failed');
-    mocks.reply.mockResolvedValueOnce('om_new_form');
-    expect((await handleOncallGroupAction(event('oncall_group_create'), 'app')).toast.type).toBe('info');
-    expect(draftForCurrentSource().messageId).toBe('om_new_form');
-    expect(creates()).toHaveLength(1);
+    expect(creates()).toHaveLength(2);
   });
   it('reopens the original reply action after the first rejection refresh fails', async () => {
     const d = await open();
@@ -1118,61 +1178,82 @@ describe('Botmux custom Oncall form', () => {
     const formPatches = mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId).length;
     await retryPendingOncallHandoffs('app');
     expect(mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId)).toHaveLength(formPatches);
-    expect(mocks.withdraw).toHaveBeenCalledOnce();
+    expect(mocks.withdraw).not.toHaveBeenCalled();
     expect(shown?.disabled).not.toBe(true);
     expect(shown?.behaviors).toContainEqual({ type: 'callback', value: { action: 'oncall_group_create' } });
     expect(groups.getRequest(source)).toMatchObject({ status: 'failed', cardRefreshPending: false });
     expect(creates()).toHaveLength(1);
   });
-  it('settles a failed form after the first withdrawal fails and stores reopen', async () => {
+  it('restores a failed form via recovery when the post-rejection PATCH transiently fails', async () => {
     const d = await open();
     const respond = fetcher.getMockImplementation()!;
+    const update = mocks.update.getMockImplementation()!;
     let finishCreate!: (response: Response) => void;
     const pendingCreate = new Promise<Response>(resolve => { finishCreate = resolve; });
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST' ? pendingCreate : respond(url, init));
-    mocks.withdraw.mockResolvedValueOnce(false);
     const submit = event('oncall_group_form_botmux_submit', d);
     submit.action.form_value = { oncall_field_0: '结账' };
     const accepted = await handleOncallFormAction(submit, 'app');
     const finishing = accepted.afterAck();
     const rejection = expect(finishing).rejects.toThrow();
-    try { await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledOnce()); }
-    finally { finishCreate(new Response('{}', { status: 400 })); await rejection; }
+    let failedOnce = false;
+    try {
+      await vi.waitFor(() => {
+        expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === d.messageId && raw.includes('正在发起人工 Oncall…'))).toBe(true);
+      });
+      mocks.update.mockImplementation(async (appId, messageId, raw) => {
+        if (messageId === d.messageId && !failedOnce) {
+          failedOnce = true;
+          throw new Error('PATCH temporarily unavailable');
+        }
+        return update(appId, messageId, raw);
+      });
+    } finally {
+      finishCreate(new Response('{}', { status: 400 }));
+      await rejection;
+    }
 
     const groups = new OncallGroupStore(dir);
     expect(groups.getRequest(source)).toMatchObject({ status: 'failed', formClosePending: true });
-    expect(await new OncallFormStore(dir).use('app', d.id, 'ou_owner',
-      async draft => draft.closed, { allowClosed: true })).toBe(true);
     await retryPendingOncallHandoffs('app');
     expect(groups.getRequest(source)).toMatchObject({ status: 'failed', formClosePending: false });
     expect(groups.pendingHandoffs('app')).toEqual([]);
-    expect(mocks.withdraw).toHaveBeenCalledOnce();
-    expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === d.messageId
-      && JSON.parse(raw).body?.elements?.some((element: any) => element.element_id === 'botmux_oncall_form_state'))).toBe(true);
-    expect(creates()).toHaveLength(1);
-
-    const replay = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
-    expect(replay.afterAck).toBeUndefined();
-    expect(mocks.withdraw).toHaveBeenCalledOnce();
+    expect(mocks.withdraw).not.toHaveBeenCalled();
+    const restoredRaw = mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId).at(-1)![2];
+    expect(restoredRaw).toContain('建群失败');
+    expect(restoredRaw).toContain('结账');
     expect(creates()).toHaveLength(1);
   });
   it.each(['MessageWithdrawnError', 'MessageUpdateExpiredError'])('settles failed-form recovery when the persisted card is unchangeable: %s', async errorName => {
     const d = await open();
     const respond = fetcher.getMockImplementation()!;
+    const update = mocks.update.getMockImplementation()!;
     let finishCreate!: (response: Response) => void;
     const pendingCreate = new Promise<Response>(resolve => { finishCreate = resolve; });
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST' ? pendingCreate : respond(url, init));
-    mocks.withdraw.mockResolvedValueOnce(false);
     const submit = event('oncall_group_form_botmux_submit', d);
     submit.action.form_value = { oncall_field_0: '结账' };
     const accepted = await handleOncallFormAction(submit, 'app');
     const finishing = accepted.afterAck();
     const rejection = expect(finishing).rejects.toThrow();
-    try { await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledOnce()); }
-    finally { finishCreate(new Response('{}', { status: 400 })); await rejection; }
+    let failedOnce = false;
+    try {
+      await vi.waitFor(() => {
+        expect(mocks.update.mock.calls.some(([, messageId, raw]) => messageId === d.messageId && raw.includes('正在发起人工 Oncall…'))).toBe(true);
+      });
+      mocks.update.mockImplementation(async (appId, messageId, raw) => {
+        if (messageId === d.messageId && !failedOnce) {
+          failedOnce = true;
+          throw new Error('PATCH temporarily unavailable');
+        }
+        return update(appId, messageId, raw);
+      });
+    } finally {
+      finishCreate(new Response('{}', { status: 400 }));
+      await rejection;
+    }
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'failed', formClosePending: true });
 
-    const update = mocks.update.getMockImplementation()!;
     mocks.update.mockImplementation(async (appId, messageId, raw) => {
       if (messageId === d.messageId) throw Object.assign(Error('unchangeable'), { name: errorName });
       return update(appId, messageId, raw);
@@ -1180,8 +1261,9 @@ describe('Botmux custom Oncall form', () => {
     await retryPendingOncallHandoffs('app');
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'failed', formClosePending: false });
     expect(new OncallGroupStore(dir).pendingHandoffs('app')).toEqual([]);
-    expect(mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId)).toHaveLength(1);
-    expect(mocks.withdraw).toHaveBeenCalledOnce();
+    expect(await new OncallFormStore(dir).use('app', d.id, 'ou_owner',
+      async draft => draft.closed, { allowClosed: true })).toBe(true);
+    expect(mocks.withdraw).not.toHaveBeenCalled();
     expect(creates()).toHaveLength(1);
   });
   it.each([
@@ -1205,13 +1287,16 @@ describe('Botmux custom Oncall form', () => {
     }
     expect(creates()).toHaveLength(1);
   });
-  it('retries retiring the original form after creation if the early withdrawal failed', async () => {
+  it('retries retiring the original form via recovery if post-creation withdrawal failed', async () => {
     const d = await open();
     mocks.withdraw.mockResolvedValueOnce(false);
     const submit = event('oncall_group_form_botmux_submit', d);
     submit.action.form_value = { oncall_field_0: '结账' };
     const accepted = await handleOncallFormAction(submit, 'app');
     await accepted.afterAck();
+    expect(mocks.withdraw).toHaveBeenCalledOnce();
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', formClosePending: true });
+    await retryPendingOncallHandoffs('app');
     expect(mocks.withdraw).toHaveBeenCalledTimes(2);
     expect(creates()).toHaveLength(1);
     expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', formClosePending: false });
@@ -1244,8 +1329,11 @@ describe('Botmux custom Oncall form', () => {
     const stale = await handleOncallFormAction(submit, 'app');
     expect(stale.toast.type).toBe('info');
     const otherRegion = await select(ordinary.draft, 'region', 'global');
-    expect(otherRegion.draft).toMatchObject({ region: 'global', typeId: 36 });
-    expect(otherRegion.form.elements.slice(0, -1)).toMatchObject([{ label: { content: '参考编号' } }]);
+    expect(otherRegion.draft.region).toBe('global');
+    expect(otherRegion.draft.typeId).toBeUndefined();
+    expect(otherRegion.form).toBeUndefined();
+    const regional = await select(otherRegion.draft, 'category', '36');
+    expect(regional.form.elements.slice(0, -1)).toMatchObject([{ label: { content: '参考编号' } }]);
     expect(mocks.update.mock.calls.every(([, messageId]) => messageId === shown.draft.messageId)).toBe(true);
     expect(mocks.reply).toHaveBeenCalledOnce();
     expect(creates()).toHaveLength(0);
@@ -1271,16 +1359,23 @@ describe('Botmux custom Oncall form', () => {
     const changed = await handleOncallFormAction(submit, 'app');
     expect(changed.toast.content).toContain('表单配置已变更');
     await changed.afterAck();
-    const refreshed = readCard(draftForCurrentSource(), true);
+    const refreshed = readCard(draftForCurrentSource());
     expect(refreshed.form).toBeUndefined();
     expect(refreshed.card.body.elements.at(-1).columns[0].elements[0].behaviors[0].default_url).toContain('/client/web_url/open');
     expect(creates()).toHaveLength(0);
   });
   it('keeps the same schema on one card when switching between inline and native categories', async () => {
     const first = await open();
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/workflow/11')) {
+        return response({ tenant_id: 12, type_id: 35, config: JSON.stringify([{ base: { key: 'img', type: 'imageUpload', label: '截图' } }]) });
+      }
+      return respond(url, init);
+    });
     const initial = readCard(first);
-    const native = await select(first, 'priority', 'P0');
-    const next = await select(native.draft, 'priority', 'P2');
+    const native = await select(first, 'category', '35');
+    const next = await select(native.draft, 'category', '34');
     for (const view of [initial, native, next]) {
       expect(view.card.schema).toBe('2.0');
       expect(view.card.body.elements.find((el: any) => el.tag === 'column_set').columns[1].elements[0].options)
@@ -1292,18 +1387,30 @@ describe('Botmux custom Oncall form', () => {
     expect(mocks.update.mock.calls.every(([, id]) => id === first.messageId)).toBe(true);
     expect(creates()).toHaveLength(0);
   });
-  it('switches the same card between linked inputs and native P0 without submitting', async () => {
+  it('keeps P0 inline in the Botmux form, preserves form name on priority switches, and submits P0 with workflow_config', async () => {
     const d = await open();
-    const native = await select(d, 'priority', 'P0');
-    expect(native.form).toBeUndefined();
-    const url = native.card.body.elements.at(-1).columns[0].elements[0].behaviors[0].default_url;
-    const page = new URL(new URL(url).searchParams.get('url')!);
-    expect(page.searchParams.get('level')).toBe('P0');
-    const botmux = await select(native.draft, 'priority', 'P2');
-    expect(botmux.form.elements.filter((element: any) => element.tag === 'input')).toHaveLength(2);
-    expect(botmux.draft.nativeFormLink).toBeUndefined();
-    expect(mocks.reply).toHaveBeenCalledOnce();
-    expect(creates()).toHaveLength(0);
+    const initial = readCard(d);
+    const workflowCallsBefore = fetcher.mock.calls.filter(([url]) => String(url).includes('/workflow/')).length;
+    const p1 = await select(d, 'priority', 'P1');
+    const p0 = await select(p1.draft, 'priority', 'P0');
+    expect(p1.form.name).toBe(initial.form.name);
+    expect(p0.form.name).toBe(initial.form.name);
+    expect(p0.form.elements.filter((element: any) => element.tag === 'input')).toHaveLength(2);
+    expect(p0.draft.nativeFormLink).toBeUndefined();
+    expect(p0.draft.priority).toBe('P0');
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('/workflow/'))).toHaveLength(workflowCallsBefore);
+
+    const submit = event('oncall_group_form_botmux_submit', p0.draft);
+    submit.action.form_value = { oncall_field_0: '核心节点', oncall_field_1: '对公' };
+    const accepted = await handleOncallFormAction(submit, 'app');
+    await accepted.afterAck();
+    expect(creates()).toHaveLength(1);
+    const payload = JSON.parse(creates()[0][1].body);
+    expect(payload.priority).toBe('P0');
+    expect(JSON.parse(payload.workflow_config)).toEqual({
+      biz_id1: { value: '核心节点', name: 'biz_id1', type: 'input' },
+      biz_id2: { value: '对公', name: 'biz_id2', type: 'input' },
+    });
   });
   it('uses the native link for unsupported fields', async () => {
     const d = await open([{ base: { key: 'owner', type: 'person', label: '负责人' } }]);
@@ -1316,6 +1423,28 @@ describe('Botmux custom Oncall form', () => {
       base: { key: `field_${index}`, label: `选项 ${index}`, type: 'select' },
       custom: { customOptions: Array.from({ length: 100 }, (_, value) => ({ value, displayName: '选项'.repeat(30) })) },
     }));
+    const d = await open(workflow);
+    expect(d.botmuxFields).toBeUndefined();
+    expect(d.nativeFormReason).toBeTruthy();
+    expect(d.nativeFormLink).toContain('/client/web_url/open');
+    expect(creates()).toHaveLength(0);
+  });
+  it('falls back before retained submitting and failed cards exceed the capacity budget', async () => {
+    const workflow = Array.from({ length: 20 }, (_, index) => ({
+      base: { key: `field_${index}`, label: `字段 ${index}`, type: 'input' },
+      ...(index === 0 ? { validations: [{ type: 'required', message: 'p'.repeat(72_000) }] } : {}),
+    }));
+    const botmuxFields = botmuxOncallFields(workflow)!;
+    const base = {
+      id: 'capacity', version: 0, formVersion: 0, appId: 'app', ownerOpenId: 'ou_owner', source,
+      choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2',
+      description: 'question', createdAtMs: Date.now(), visibility: 'thread', botmuxFields,
+    } as any;
+    expect(Buffer.byteLength(buildOncallFormCard(base), 'utf8')).toBeLessThanOrEqual(ONCALL_FORM_CARD_MAX_BYTES);
+    base.submittingAttemptId = 'attempt';
+    base.formValues = Object.fromEntries(botmuxFields.map((_, index) => [`oncall_field_${index}`, '\u0001'.repeat(ONCALL_FIELD_LIMIT)]));
+    expect(Buffer.byteLength(buildOncallFormCard(base), 'utf8')).toBeGreaterThan(ONCALL_FORM_CARD_MAX_BYTES);
+
     const d = await open(workflow);
     expect(d.botmuxFields).toBeUndefined();
     expect(d.nativeFormReason).toBeTruthy();
@@ -1380,16 +1509,6 @@ describe('Botmux custom Oncall form', () => {
     expect(creates()).toHaveLength(1);
     expect(JSON.parse(creates()[0][1].body)).not.toHaveProperty('workflow_config');
   });
-  it('replaces the private card without publishing the form to the group', async () => {
-    const d = await open(fields, 'private');
-    expect(readCard(d).form.elements).toHaveLength(3);
-    mocks.ephemeral.mockResolvedValueOnce('om_private_form');
-    const shown = await select(d, 'priority', 'P1');
-    expect(shown.draft.messageId).toBe('om_private_form');
-    expect(shown.form.elements).toHaveLength(3);
-    expect(mocks.reply).not.toHaveBeenCalled();
-    expect(mocks.remove).toHaveBeenCalledWith('app', d.messageId);
-  });
   it('keeps a stale ACK continuation from a failed attempt out of the replacement request', async () => {
     const d = await open();
     const respond = fetcher.getMockImplementation()!;
@@ -1418,48 +1537,139 @@ describe('Botmux custom Oncall form', () => {
     expect(mocks.withdraw).toHaveBeenCalledOnce();
     expect(groups.getRequest(source)).toMatchObject({ status: 'succeeded', formClosePending: false });
   });
-  it('does not let a late withdrawal settle a replacement failed attempt', async () => {
+  it('does not let a late failure continuation settle a replacement failed attempt', async () => {
     const firstDraft = await open();
     const respond = fetcher.getMockImplementation()!;
+    const baseUpdate = mocks.update.getMockImplementation()!;
     const creations: Array<(response: Response) => void> = [];
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
       ? new Promise<Response>(resolve => { creations.push(resolve); }) : respond(url, init));
-    let releaseFirstWithdrawal!: (retired: boolean) => void;
-    mocks.withdraw.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseFirstWithdrawal = resolve; }));
     const firstSubmit = event('oncall_group_form_botmux_submit', firstDraft);
     firstSubmit.action.form_value = { oncall_field_0: 'first' };
     const firstAccepted = await handleOncallFormAction(firstSubmit, 'app');
     expect(creations).toHaveLength(1);
-    const firstError = firstAccepted.afterAck().catch((error: unknown) => error);
-    await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledOnce());
+    let releaseFirstPatch!: () => void;
+    let blockedFirstPatch = false;
+    mocks.update.mockImplementation(async (appId, messageId, raw) => {
+      if (messageId === firstDraft.messageId && !blockedFirstPatch) {
+        blockedFirstPatch = true;
+        await new Promise<void>(resolve => { releaseFirstPatch = resolve; });
+      }
+      return baseUpdate(appId, messageId, raw);
+    });
+    const firstRun = firstAccepted.afterAck().catch((error: unknown) => error);
+    await vi.waitFor(() => expect(releaseFirstPatch).toBeTypeOf('function'));
     creations[0](new Response('{}', { status: 400 }));
     const groups = new OncallGroupStore(dir);
     await vi.waitFor(() => expect(groups.getRequest(source)?.status).toBe('failed'));
 
-    mocks.reply.mockResolvedValueOnce('om_second_form');
-    await handleOncallGroupAction(event('oncall_group_create'), 'app');
-    const secondDraft = draftForCurrentSource();
+    // Release the first attempt's pending PATCH after cancelling & opening a replacement draft.
+    const secondDraftPromise = (async () => {
+      releaseFirstPatch();
+      await firstRun;
+      const cancel = await handleOncallFormAction(event('oncall_group_form_cancel', firstDraft), 'app');
+      await cancel.afterAck?.();
+      mocks.reply.mockResolvedValueOnce('om_second_form');
+      await handleOncallGroupAction(event('oncall_group_create'), 'app');
+      await choosePublishedCategory(source.chatId);
+      return draftForCurrentSource();
+    })();
+    const secondDraft = await secondDraftPromise;
     expect(secondDraft.id).not.toBe(firstDraft.id);
-    mocks.withdraw.mockResolvedValueOnce(false);
     const secondSubmit = event('oncall_group_form_botmux_submit', secondDraft);
     secondSubmit.action.form_value = { oncall_field_0: 'second' };
     const secondAccepted = await handleOncallFormAction(secondSubmit, 'app');
     expect(creations).toHaveLength(2);
+    let failSecondRestore = true;
+    mocks.update.mockImplementation(async (appId, messageId, raw) => {
+      if (messageId === secondDraft.messageId && raw.includes('建群失败') && failSecondRestore) {
+        failSecondRestore = false;
+        throw new Error('transient patch failure');
+      }
+      return baseUpdate(appId, messageId, raw);
+    });
     const secondError = secondAccepted.afterAck().catch((error: unknown) => error);
-    await vi.waitFor(() => expect(mocks.withdraw).toHaveBeenCalledTimes(2));
     creations[1](new Response('{}', { status: 400 }));
     expect(await secondError).toMatchObject({ status: 400 });
     const secondAttempt = groups.getRequest(source)?.attemptId;
-    expect(groups.getRequest(source)).toMatchObject({ status: 'failed', formClosePending: true });
+    expect(groups.getRequest(source)).toMatchObject({ attemptId: secondAttempt, status: 'failed', formClosePending: true });
 
-    releaseFirstWithdrawal(true);
-    expect(await firstError).toMatchObject({ status: 400 });
+    // Re-running the stale first continuation must not disturb the second attempt.
+    await firstAccepted.afterAck();
     expect(groups.getRequest(source)).toMatchObject({ attemptId: secondAttempt, status: 'failed', formClosePending: true });
     await retryPendingOncallHandoffs('app');
     expect(groups.getRequest(source)).toMatchObject({ attemptId: secondAttempt, status: 'failed', formClosePending: false });
-    expect(mocks.update.mock.calls.filter(([, messageId]) => messageId === firstDraft.messageId)).toHaveLength(0);
-    expect(mocks.update.mock.calls.filter(([, messageId]) => messageId === secondDraft.messageId)).toHaveLength(1);
     expect(creates()).toHaveLength(2);
+  });
+  it('fails fast on local form validation without making any external RPCs', async () => {
+    const d = await open();
+    mocks.sender.mockClear();
+    fetcher.mockClear();
+    mocks.thread.mockClear();
+    const submit = event('oncall_group_form_botmux_submit', d);
+    submit.action.form_value = { oncall_field_0: '   ', oncall_field_1: '核算' };
+    const result = await handleOncallFormAction(submit, 'app');
+    expect(result.toast.type).toBe('error');
+    expect(mocks.sender).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(mocks.thread).not.toHaveBeenCalled();
+    expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
+  });
+  it('reuses draft.oncallUsername and ignores display-only wording changes during submit', async () => {
+    const dynamicWorkflow = [
+      { ...input('biz_id1', '流程节点名称', true), helper: { tooltip: { sourceType: 'value', value: '旧提示' } } },
+      input('biz_id2', '业务线'),
+    ];
+    const d = await open(dynamicWorkflow);
+    expect(d.oncallUsername).toBe('owner');
+    mocks.sender.mockClear();
+    // Mutate only display copy (label, placeholder, helper) on platform while user fills the card.
+    dynamicWorkflow[0] = {
+      ...input('biz_id1', '新流程节点名称', true),
+      base: { ...input('biz_id1', '新流程节点名称', true).base, placeholder: '请输入节点' } as any,
+      helper: { tooltip: { sourceType: 'value', value: '新提示文案' } },
+    };
+    const submit = event('oncall_group_form_botmux_submit', d);
+    submit.action.form_value = { oncall_field_0: '月结节点', oncall_field_1: '核算' };
+    const accepted = await handleOncallFormAction(submit, 'app');
+    expect(accepted.toast.type).toBe('info');
+    expect(mocks.sender).not.toHaveBeenCalled();
+    await accepted.afterAck();
+    expect(creates()).toHaveLength(1);
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'succeeded', formClosePending: false });
+  });
+  it('keeps the form retryable on HTTP 200 business error codes instead of locking into unknown', async () => {
+    const d = await open();
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
+      ? Promise.resolve(new Response(JSON.stringify({ code: 40001, msg: 'invalid workflow_config' })))
+      : respond(url, init));
+    const submit = event('oncall_group_form_botmux_submit', d);
+    submit.action.form_value = { oncall_field_0: '错误节点' };
+    const accepted = await handleOncallFormAction(submit, 'app');
+    await expect(accepted.afterAck()).rejects.toMatchObject({ uncertain: false, reason: 'api', apiCode: 40001 });
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'failed', formClosePending: false });
+    expect(mocks.withdraw).not.toHaveBeenCalled();
+    const restoredRaw = mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId).at(-1)![2];
+    expect(restoredRaw).toContain('建群失败');
+    expect(restoredRaw).toContain('错误节点');
+  });
+  it('closes the form with an uncertain notice on create timeout without allowing duplicate submission', async () => {
+    const d = await open();
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
+      ? Promise.reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))
+      : respond(url, init));
+    const submit = event('oncall_group_form_botmux_submit', d);
+    submit.action.form_value = { oncall_field_0: '结账' };
+    const accepted = await handleOncallFormAction(submit, 'app');
+    await expect(accepted.afterAck()).rejects.toMatchObject({ uncertain: true, reason: 'timeout' });
+    expect(new OncallGroupStore(dir).getRequest(source)).toMatchObject({ status: 'unknown', formClosePending: false });
+    expect(await new OncallFormStore(dir).use('app', d.id, 'ou_owner',
+      async draft => draft.closed, { allowClosed: true })).toBe(true);
+    const statusRaw = mocks.update.mock.calls.filter(([, messageId]) => messageId === d.messageId).at(-1)![2];
+    expect(statusRaw).toContain('建群结果待确认');
+    expect(creates()).toHaveLength(1);
   });
   it('points a closed thread card at the reply-card retry after a confirmed rejection', async () => {
     const d = await open();
@@ -1482,13 +1692,13 @@ describe('Botmux custom Oncall form', () => {
 
 describe('classified native Oncall form handoff', () => {
   const nativeAppLink = (tenant = 12) => `https://applink.feishu.cn/client/web_url/open?url=${encodeURIComponent(`https://oncall.example.test/chat?tenant=${tenant}&type=None&region=None`)}`;
-  function nativeDraft(visibility: 'thread' | 'private') {
-    mocks.bot.config.oncallGroup.formDisplay = visibility === 'thread' ? 'thread_card' : 'private_card';
-    mocks.reply.mockResolvedValue('om_native_public'); mocks.ephemeral.mockResolvedValue('om_native_private');
+  function nativeDraft() {
+    mocks.bot.config.oncallGroup.formDisplay = 'thread_card';
+    mocks.reply.mockResolvedValue('om_native_public');
     return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source,
       choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P1',
-      description: '完整的问题描述与上下文'.repeat(20), visibility,
-      messageId: visibility === 'thread' ? 'om_public' : 'om_private' });
+      description: '完整的问题描述与上下文'.repeat(20), visibility: 'thread',
+      messageId: 'om_public' });
   }
   function nativePlatform(link = nativeAppLink()) {
     fetcher.mockImplementation(async (url: string) => response(url.includes('/workflow/')
@@ -1498,8 +1708,9 @@ describe('classified native Oncall form handoff', () => {
   }
   async function current(d: any) { return new OncallFormStore(dir).use('app', d.id, 'ou_owner', async value => ({ ...value })); }
   const nativeButton = (card: any) => card.body.elements.at(-1).columns[0].elements[0];
-  it.each(['thread', 'private'] as const)('replaces the classification card with a prefilled entry after ACK for %s without claiming a ticket', async visibility => {
-    const d = nativeDraft(visibility); nativePlatform();
+  it('replaces the classification card with a prefilled entry after ACK for thread without claiming a ticket', async () => {
+    const visibility = 'thread' as const;
+    const d = nativeDraft(); nativePlatform();
     const result = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
     expect(result.toast.type).toBe('info'); expect(mocks.update).not.toHaveBeenCalled(); expect(mocks.ephemeral).not.toHaveBeenCalled();
     await result.afterAck();
@@ -1526,7 +1737,7 @@ describe('classified native Oncall form handoff', () => {
     }
   });
   it.each(['cancel', 'disable', 'target', 'claimed'] as const)('retires or rejects the entry when %s happens before ACK work runs', async intervention => {
-    const d = nativeDraft('thread'); nativePlatform();
+    const d = nativeDraft(); nativePlatform();
     const result = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
     if (intervention === 'cancel') await handleOncallFormAction(event('oncall_group_form_cancel', await current(d)), 'app');
     if (intervention === 'disable') mocks.bot.config.oncallGroup.enabled = false;
@@ -1546,7 +1757,7 @@ describe('classified native Oncall form handoff', () => {
     expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.ephemeral).not.toHaveBeenCalled();
   });
   it('retries a public PATCH with the same classification message and saved native link', async () => {
-    const d = nativeDraft('thread'); nativePlatform();
+    const d = nativeDraft(); nativePlatform();
     const first = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
     mocks.update.mockRejectedValueOnce(new Error('receipt lost'));
     await expect(first.afterAck()).rejects.toThrow();
@@ -1558,13 +1769,13 @@ describe('classified native Oncall form handoff', () => {
     expect((await current(d)).version).toBe(1);
   });
   it('refuses an invalid native URL without publishing or changing the draft', async () => {
-    const d = nativeDraft('thread'); nativePlatform(nativeAppLink(99));
+    const d = nativeDraft(); nativePlatform(nativeAppLink(99));
     expect((await handleOncallFormAction(event('oncall_group_form_submit', d), 'app')).toast.type).toBe('error');
     expect((await current(d)).nativeMessageIds).toBeUndefined(); expect((await current(d)).version).toBe(0);
     expect(mocks.update).not.toHaveBeenCalled(); expect(mocks.ephemeral).not.toHaveBeenCalled();
   });
   it('rejects cross-user and in-place policy changes while preparing the native URL', async () => {
-    const d = nativeDraft('thread'); nativePlatform();
+    const d = nativeDraft(); nativePlatform();
     expect((await handleOncallFormAction(event('oncall_group_form_submit', d, 'ou_other'), 'app')).toast.type).toBe('error'); expect(fetcher).not.toHaveBeenCalled();
     fetcher.mockImplementation(async (url: string) => {
       if (url.includes('/tools/')) { mocks.bot.config.oncallGroup.enabled = false; return response({ lark_dialog_url: nativeAppLink() }); }

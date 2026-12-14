@@ -5,6 +5,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -36,22 +37,56 @@ afterEach(async () => {
   tempDirs.clear();
 });
 
+// Timing budgets for the real Worker + PTY chain in this scenario. The case
+// spawns `node --import tsx` against src/worker.ts (a large module graph plus
+// the native node-pty binding), drives a fake TraeX through PTY redraws and
+// the per-session rollout bridge, and waits on the post-terminal composer
+// fence: a 1s bridge tick, the IdleDetector's fixed quiescence window and a
+// renderer flush barrier all sit on the critical path. The old 20s default
+// was sized on an idle host; under the Bun full shard's 4-way isolated
+// concurrency on a saturated runner the serialized cold-start/tick/
+// quiescence/fence tail exceeded 20s in repeated CI waves while the chain
+// itself converged on rerun (tracked in #4531). The caps only bound a stuck
+// chain; every wait returns on its deterministic signal. The two short
+// delivery guards keep their structural discrimination: a wrongly held
+// follow-up deadlocks the gated scenario and still fails. Budgets follow the
+// repo's real-worker convention (#4538 uses 60s startup / 30s event / 120s
+// case; the shared claude-worker-harness waitFor defaults to 45s); this
+// scenario has nine sequential stages and two composer-fence cycles, so its
+// case ceiling is set just below the Bun runner's 180s per-test timeout.
+const STARTUP_READY_TIMEOUT_MS = 60_000;
+const COMPOSER_FENCE_TIMEOUT_MS = 60_000;
+const STAGE_TIMEOUT_MS = 45_000;
+const IMMEDIATE_DELIVERY_TIMEOUT_MS = 20_000;
+// Below the Bun shard runner's `--timeout=180000` per-test ceiling and used
+// as the per-test timeout override under Vitest (unit project default 30s).
+const CASE_TIMEOUT_MS = 170_000;
+const POLL_INTERVAL_MS = 25;
+
 async function waitFor(
   child: ChildProcess,
   predicate: () => boolean,
   logs: string[],
   description: string,
-  timeoutMs = 20_000,
+  timeoutMs: number = STAGE_TIMEOUT_MS,
+  snapshot?: () => string,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before ${description}\n${logs.join('')}`);
+      throw new Error(`worker exited before ${description} (pid=${child.pid}, exitCode=${child.exitCode ?? '-'}, signal=${child.signalCode ?? '-'})\n${logs.join('')}`);
     }
-    await new Promise(resolveWait => setTimeout(resolveWait, 25));
+    await new Promise(resolveWait => setTimeout(resolveWait, POLL_INTERVAL_MS));
   }
-  throw new Error(`timed out waiting for ${description}\n${logs.join('')}`);
+  const elapsedMs = Date.now() - startedAt;
+  throw new Error(
+    `timed out waiting for ${description} after ${elapsedMs}ms (budget ${timeoutMs}ms; `
+    + `pid=${child.pid}, exitCode=${child.exitCode ?? 'running'}, signal=${child.signalCode ?? '-'})`
+    + (snapshot ? `\n--- stage signals ---\n${snapshot()}` : '')
+    + `\n--- worker output ---\n${logs.join('')}`,
+  );
 }
 
 function line(value: unknown): string {
@@ -167,6 +202,9 @@ if (process.argv[2] === 'app-server') {
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
+    // Append task_complete at the exact OSC-idle callback boundary. Polling for
+    // this log usually misses the renderer-await window and tests another path.
+    let completeMainOnProgramStatusIdle: (() => void) | undefined;
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: {
@@ -184,8 +222,32 @@ if (process.argv[2] === 'app-server') {
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
     children.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
-    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stdout?.on('data', chunk => {
+      logs.push(chunk.toString());
+      if (chunk.toString().includes('Prompt detected (idle) source=program-status') && completeMainOnProgramStatusIdle) {
+        const callback = completeMainOnProgramStatusIdle;
+        completeMainOnProgramStatusIdle = undefined;
+        callback();
+      }
+    });
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+
+    // Compact stage state attached to every timeout error so a saturated-CI
+    // red names the exact chain step and the observed protocol signals.
+    const stageSnapshot = () => {
+      const counts = new Map<string, number>();
+      for (const message of messages) counts.set(message.type, (counts.get(message.type) ?? 0) + 1);
+      let triggerValue = '-';
+      try {
+        triggerValue = readFileSync(triggerPath, 'utf8').trim() || '(empty)';
+      } catch { /* trigger file not written yet */ }
+      let submissionCount = -1;
+      try {
+        submissionCount = readSubmissions(submissionsPath).length;
+      } catch { /* a partial append is possible while the fake writes */ }
+      return `messages=${[...counts.entries()].map(([type, count]) => `${type}:${count}`).join(',') || '-'} `
+        + `submissions=${submissionCount} trigger=${triggerValue}`;
+    };
 
     child.send({
       type: 'init',
@@ -218,7 +280,8 @@ if (process.argv[2] === 'app-server') {
       () => messages.some(m => m.type === 'prompt_ready'),
       logs,
       'initial prompt readiness',
-      30_000,
+      STARTUP_READY_TIMEOUT_MS,
+      stageSnapshot,
     );
 
     // Phase 1: Main turn T1 runs and completes, releasing activeTurnAuthority.
@@ -232,23 +295,45 @@ if (process.argv[2] === 'app-server') {
       () => readSubmissions(submissionsPath).length === 1,
       logs,
       'main turn submitted',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
     );
     const t1 = '00000000-0000-7000-8000-000000000101';
     const submittedMain = readSubmissions(submissionsPath)[0]!.text;
     appendFileSync(
       rolloutPath,
       line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: t1, root_turn_id: t1 } })
-        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: submittedMain, images: [], local_images: [], turn_id: t1 } })
-        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: t1, last_agent_message: 'subagent started' } }),
+        + line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: submittedMain, images: [], local_images: [], turn_id: t1 } }),
     );
     const readyBeforeT1End = messages.filter(m => m.type === 'prompt_ready').length;
+    // Deterministic #4856 ordering: OSC done + the static composer reach the
+    // worker first; task_complete lands only after the OSC idle handler starts.
+    // Its input flush then clears the fence while the static ready recheck is
+    // still waiting for the same renderer, without any subsequent PTY redraw.
+    const logsBeforeComposer1 = logs.length;
+    completeMainOnProgramStatusIdle = () => {
+      appendFileSync(
+        rolloutPath,
+        line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: t1, last_agent_message: 'subagent started' } }),
+      );
+    };
     writeFileSync(triggerPath, 'composer-1');
+    await waitFor(
+      child,
+      () => logs.slice(logsBeforeComposer1).some(line => line.includes('Prompt detected (idle) source=program-status')),
+      logs,
+      'OSC done and composer idle handler entered',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
+    );
     await waitFor(
       child,
       () => messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_main' && m.status === 'completed')
         && messages.filter(m => m.type === 'prompt_ready').length > readyBeforeT1End,
       logs,
       'main turn completed and composer ready',
+      COMPOSER_FENCE_TIMEOUT_MS,
+      stageSnapshot,
     );
 
     // Phase 2: Subagent callback wakes TRAE natively (nested task_started with root_turn_id=t1, no user message, OSC working).
@@ -267,6 +352,8 @@ if (process.argv[2] === 'app-server') {
         || line.includes('Explicit busy marker detected')),
       logs,
       'worker observes native continuation working transition',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
     );
 
     // Phase 3: Ordinary user follow-up arrives WHILE native continuation t2 is still actively running.
@@ -281,7 +368,8 @@ if (process.argv[2] === 'app-server') {
       () => readSubmissions(submissionsPath).some(s => s.text.includes('follow-up during subagent continuation')),
       logs,
       'follow-up submitted immediately during active native continuation',
-      8_000,
+      IMMEDIATE_DELIVERY_TIMEOUT_MS,
+      stageSnapshot,
     );
     const followupText = readSubmissions(submissionsPath)[1]!.text;
     appendFileSync(
@@ -298,6 +386,8 @@ if (process.argv[2] === 'app-server') {
         && messages.filter(m => m.type === 'prompt_ready').length > readyBeforeT2End,
       logs,
       'follow-up reply attributed and settled',
+      COMPOSER_FENCE_TIMEOUT_MS,
+      stageSnapshot,
     );
 
     // Phase 4 (Regression guard): Turn 3 finishes via task_complete WITHOUT composer redraw and WITHOUT native continuation.
@@ -312,6 +402,8 @@ if (process.argv[2] === 'app-server') {
       () => readSubmissions(submissionsPath).length === 3,
       logs,
       'turn three submitted',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
     );
     const t3 = '00000000-0000-7000-8000-000000000103';
     const turnThreeText = readSubmissions(submissionsPath)[2]!.text;
@@ -326,6 +418,8 @@ if (process.argv[2] === 'app-server') {
       () => messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_three' && m.status === 'completed'),
       logs,
       'turn three terminal without composer redraw',
+      STAGE_TIMEOUT_MS,
+      stageSnapshot,
     );
 
     child.send({
@@ -342,8 +436,9 @@ if (process.argv[2] === 'app-server') {
       () => readSubmissions(submissionsPath).some(s => s.text.includes('turn four waits for composer')),
       logs,
       'turn four delivered after composer redraw',
-      8_000,
+      IMMEDIATE_DELIVERY_TIMEOUT_MS,
+      stageSnapshot,
     );
     expect(readSubmissions(submissionsPath)).toHaveLength(4);
-  }, 60_000);
+  }, CASE_TIMEOUT_MS);
 });
