@@ -57,6 +57,11 @@ function isCodexNativeComposerHint(body: string): boolean {
   return normalized === 'Ask Codex to do anything' || CODEX_0146_COMPOSER_HINTS.has(normalized);
 }
 
+function isCodexComposerBorderRow(row: string): boolean {
+  const trimmed = row.trim();
+  return trimmed.length >= 3 && /^[\u2500\u2501\u2550]+$/.test(trimmed);
+}
+
 export function codexEmptyComposerFooter(
   state: ReturnType<NonNullable<PtyHandle['captureInputState']>> | undefined,
   opts: CodexNativeComposerOptions = {},
@@ -82,8 +87,10 @@ export function codexEmptyComposerFooter(
   // Match native state rows, not words inside transcript prose or tool output.
   const below = lines.slice(state.cursor.y + 1);
   // Both layouts are native: an inline status/hints row, or a separate status
-  // row followed by hints. Stay in the adjacent footer band, never scrollback.
-  const footer = below.slice(0, 4).filter(row => row.trim());
+  // row followed by hints. Codex 0.177+ also draws a horizontal rule directly
+  // below the composer before the status/hints rows. Stay in the adjacent
+  // footer band, never scrollback.
+  const footer = below.slice(0, 4).filter(row => row.trim() && !isCodexComposerBorderRow(row));
   // Busy/loading evidence is meaningful only next to the live composer. The
   // same words can remain in scrollback after capacity recovers (or appear in
   // ordinary transcript prose); scanning the whole viewport would then make a
@@ -181,7 +188,7 @@ export function codexSessionRenameSurface(
   }
   const wanted = composerTextKey(command);
   for (let end = composer + 1; end < rows.length; end++) {
-    if (codexNativeFooterRows(rows.slice(end).filter(row => row.trim())) === undefined) continue;
+    if (codexNativeFooterRows(rows.slice(end).filter(row => row.trim() && !isCodexComposerBorderRow(row))) === undefined) continue;
     const composerText = rows[composer]!.replace(/^\s*[›»]/, '').trim();
     // With the cursor still at Home, unfamiliar continuation rows may be new
     // native chrome. Once the cursor proves multiline input, judge those rows.
